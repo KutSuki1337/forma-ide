@@ -1,0 +1,23 @@
+/target/
+/qa/artifacts/
+*.tmp
+# Local credentials, profiles, and dumps never belong to the project.
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+*.key
+.credentials/
+.local-profile/
+*.sqlite-wal
+*.sqlite-shm
+*.dmp
+*.core
+# The technical brief and all Markdown stay outside version control.
+*.[mM][dD]
+*.[mM][aA][rR][kK][dD][oO][wW][nN]
+/docs/
+/qa/artifacts/
+**/__pycache__/
