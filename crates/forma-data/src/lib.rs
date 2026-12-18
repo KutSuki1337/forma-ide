@@ -13,6 +13,7 @@ pub mod schema_compare;
 pub mod schema_migration;
 pub mod select_builder;
 pub mod sql_completion;
+pub mod strict_read_only;
 pub mod table_inspector;
 pub mod table_viewer;
 pub mod typed_csv;
@@ -139,7 +140,9 @@ pub struct SqliteSession {
 }
 
 impl SqliteSession {
-    /// Never creates a database. Opens an existing regular file, not a URI.
+    /// Opens an existing regular file, not a URI. SQLite can still create WAL
+    /// coordination files. For an explicit standalone-snapshot policy, use
+    /// [`strict_read_only::Reader`].
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         Self::open(path.as_ref(), false)
     }
@@ -176,10 +179,14 @@ impl SqliteSession {
         } else {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         };
-        let mut conn = Connection::open_with_flags(
+        let conn = Connection::open_with_flags(
             path,
             mode | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        Self::initialize_connection(conn, writable)
+    }
+
+    fn initialize_connection(mut conn: Connection, writable: bool) -> Result<Self> {
         conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;

@@ -103,23 +103,25 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, m: &Model, paint: Paint<'_>) {
                     );
                 }
             }
-            if bounds.left == bounds.right {
+            if f.editor_capture && bounds.left == bounds.right {
                 let real = at_x(region.start_cell);
                 f.scene.box_(Rect::new(real, y + 3., 1., h - 6.), 0., AMBER);
             }
             let edge = at_x(b.mark.active.column);
-            f.scene.box_(
-                Rect::new(
-                    edge,
-                    y + 1.,
-                    if row == b.mark.active.row { 2. } else { 1. },
-                    h - 2.,
-                ),
-                0.,
-                CARET,
-            );
-            if row == b.mark.active.row {
-                f.caret = Rect::new(edge, y, 2., h);
+            if f.editor_capture {
+                f.scene.box_(
+                    Rect::new(
+                        edge,
+                        y + 1.,
+                        if row == b.mark.active.row { 2. } else { 1. },
+                        h - 2.,
+                    ),
+                    0.,
+                    CARET,
+                );
+                if row == b.mark.active.row {
+                    f.caret = Rect::new(edge, y, 2., h);
+                }
             }
         }
         let Some((byte, text)) = column::line(&m.doc, row) else {
@@ -246,6 +248,8 @@ mod tests {
         let x = l.code_x();
         let y = l.editor.y + 9.;
         let f = Frame {
+            terminal_size: None,
+            editor_capture: true,
             find_field: None,
             review_max: 0,
             cell_step: 9.,

@@ -1,3 +1,5 @@
+#[path = "shell_terminal.rs"]
+mod terminal_io;
 use crate::bytes::{self, Grid, Page};
 use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
 use crate::folding::{SourcePosition, Status as FoldStatus};
@@ -6,6 +8,7 @@ use crate::regex_find::{Direction as RxDirection, Finder as RxFinder};
 use crate::symbols::{self, Picker};
 use crate::tabs::{Strip, TabId, Tabs};
 use crate::tasks::{self, Tasks};
+use crate::terminal_panel;
 use crate::{
     layout::Layout,
     model::{self, Cmd, Field, Loaded, Menu, Model, Next, Overlay, Prompt},
@@ -24,6 +27,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use terminal_io::Composition;
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
@@ -165,6 +169,7 @@ pub fn snapshot(
         view::Workspace {
             tabs: &Strip::single(&m),
             tasks: &Tasks::default(),
+            terminal: &terminal_panel::Panel::default(),
             picker: None,
             regex: None,
             replace: None,
@@ -238,6 +243,9 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let mut app = Shell::new(tx, path, highlighter, picker, fold_jobs, replace, rx);
     let result = events.run_app(&mut app);
     let error = app.fatal.take();
+    // Normal window close waits in the event loop. This is only the bounded
+    // fallback after native destruction or a fatal renderer/event-loop error.
+    app.terminal.finish_after_loop();
     drop(app);
     io.join()
         .map_err(|_| "file worker terminated unexpectedly")?;
@@ -259,6 +267,9 @@ struct Shell {
     jobs: mpsc::SyncSender<Job>,
     tabs: Tabs,
     tasks: Tasks,
+    terminal: terminal_panel::Panel,
+    term_ime: Composition,
+    resume_terminal_after_close_cancel: bool,
     highlighter: Hub,
     picker: Picker,
     fold_jobs: fold_jobs::Jobs,
@@ -300,6 +311,9 @@ impl Shell {
             jobs,
             tabs: Tabs::new(),
             tasks: Tasks::default(),
+            terminal: terminal_panel::Panel::default(),
+            term_ime: Composition::default(),
+            resume_terminal_after_close_cancel: false,
             highlighter,
             picker,
             fold_jobs,
@@ -339,7 +353,11 @@ impl Shell {
             self.m.sidebar,
             self.m.doc.line_count(),
         )
-        .with_tasks(self.tasks.open || matches!(self.m.overlay, Some(Overlay::Replace)))
+        .with_tasks(
+            self.tasks.open
+                || self.terminal.open
+                || matches!(self.m.overlay, Some(Overlay::Replace)),
+        )
     }
     fn notify(&self) {
         if let Some(w) = &self.window {
@@ -371,6 +389,8 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.terminal_focus(false);
+        self.terminal.discard_setup();
         self.rx.close();
         self.find_drag = false;
         self.replace.close();
@@ -403,6 +423,9 @@ impl Shell {
         ));
     }
     fn start_next(&mut self, this: Next, el: &ActiveEventLoop, discard: bool) {
+        if matches!(self.m.overlay, Some(Overlay::TerminalClosing)) {
+            return;
+        }
         if self.m.busy {
             self.m.err(self.m.lang.t(
                 "A file operation is still running",
@@ -411,6 +434,15 @@ impl Shell {
             ));
             return;
         }
+        if matches!(this, Next::Exit) && !discard {
+            if !matches!(self.m.overlay, Some(Overlay::Confirm(Next::Exit))) {
+                self.resume_terminal_after_close_cancel = self.in_terminal();
+            }
+        } else {
+            self.resume_terminal_after_close_cancel = false;
+        }
+        self.terminal_focus(false);
+        self.terminal.discard_setup();
         self.m.overlay = None;
         self.interaction.focus = None;
         self.m.preedit.clear();
@@ -453,9 +485,19 @@ impl Shell {
                 self.switched();
             }
             Next::Exit => {
-                if (self.tabs.has_dirty(&self.m) || self.tasks.busy()) && !discard {
+                if (self.tabs.has_dirty(&self.m) || self.tasks.busy() || self.terminal.busy())
+                    && !discard
+                {
                     self.m.overlay = Some(Overlay::Confirm(Next::Exit));
                     self.interaction.focus = Some(Cmd::Cancel);
+                    return;
+                }
+                if self.terminal.busy() {
+                    self.show_terminal();
+                    self.terminal.stop();
+                    self.m.overlay = Some(Overlay::TerminalClosing);
+                    self.interaction.focus = Some(Cmd::Cancel);
+                    self.notify();
                     return;
                 }
                 let paths = self.tabs.cleared_paths(&self.m);
@@ -1001,7 +1043,7 @@ impl Shell {
             self.notify();
             return;
         }
-        if !self.m.can(c) || !self.tasks.can(c) {
+        if !self.m.can(c) || !self.tasks.can(c) || !self.terminal.can(c) {
             return;
         }
         use Cmd::*;
@@ -1070,17 +1112,46 @@ impl Shell {
                 self.picker.open(self.tabs.active(), &self.m);
             }
             SymbolRow(i) => self.pick(i),
+            TerminalPanel => {
+                if self.terminal.open {
+                    self.hide_terminal();
+                } else {
+                    self.show_terminal();
+                }
+            }
+            TerminalPrepare => {
+                self.show_terminal();
+                self.terminal_focus(false);
+                self.terminal.discard_setup();
+                self.prompt(Prompt::TerminalProgram);
+            }
+            TerminalStop => {
+                self.show_terminal();
+                self.terminal.stop();
+            }
+            TerminalCapture => self.terminal_focus(!self.terminal.capture),
+            TerminalApprove => self.terminal_start(),
+            TerminalUp | TerminalDown => self.terminal_scroll(if c == TerminalUp { 1 } else { -1 }),
             TaskPanel => {
+                if self.terminal.open {
+                    self.hide_terminal();
+                }
                 self.tasks.open = !self.tasks.open;
                 self.interaction.focus = None;
                 self.frame = None;
             }
             RunTask => {
+                if self.terminal.open {
+                    self.hide_terminal();
+                }
                 self.tasks.open = true;
                 self.tasks.quiet_draft();
                 self.prompt(Prompt::Program);
             }
             TestTask => {
+                if self.terminal.open {
+                    self.hide_terminal();
+                }
                 self.tasks.open = true;
                 self.tasks.quiet_draft();
                 let path = self
@@ -1201,6 +1272,8 @@ impl Shell {
                 }
             }
             Cancel => {
+                let resume_terminal = matches!(self.m.overlay, Some(Overlay::Confirm(Next::Exit)))
+                    && std::mem::take(&mut self.resume_terminal_after_close_cancel);
                 if self.rx.on() {
                     self.rx.close();
                     self.m.notice = Some((
@@ -1223,9 +1296,13 @@ impl Shell {
                 }
                 self.picker.close();
                 self.tasks.quiet_draft();
+                self.terminal.discard_setup();
                 self.m.overlay = None;
                 self.m.preedit.clear();
                 self.interaction.focus = None;
+                if resume_terminal {
+                    self.terminal_focus(true);
+                }
             }
             Discard => {
                 if let Some(Overlay::Confirm(n)) = self.m.overlay.take() {
@@ -1235,7 +1312,7 @@ impl Shell {
             MenuRow(n) => {
                 if let Some(Overlay::Menu(menu, _)) = self.m.overlay.as_ref() {
                     if let Some(cmd) = menu.commands().get(n).copied() {
-                        if self.m.can(cmd) && self.tasks.can(cmd) {
+                        if self.m.can(cmd) && self.tasks.can(cmd) && self.terminal.can(cmd) {
                             self.m.overlay = None;
                             self.interaction.focus = None;
                             self.command(cmd, el);
@@ -1263,6 +1340,9 @@ impl Shell {
                         }
                         match kind {
                             Prompt::Symbols => {}
+                            Prompt::TerminalProgram | Prompt::TerminalDirectory => {
+                                self.term_field(kind, field)
+                            }
                             Prompt::Program
                             | Prompt::Arguments
                             | Prompt::WorkingDir
@@ -1293,7 +1373,13 @@ impl Shell {
                             }
                         }
                     }
-                    Some(Overlay::Confirm(_) | Overlay::TaskReview | Overlay::Replace) => {}
+                    Some(
+                        Overlay::Confirm(_)
+                        | Overlay::TaskReview
+                        | Overlay::TerminalReview
+                        | Overlay::TerminalClosing
+                        | Overlay::Replace,
+                    ) => {}
                     Some(Overlay::Menu(k, n)) => {
                         if let Some(cmd) = k.commands().get(n) {
                             self.command(*cmd, el);
@@ -1301,8 +1387,11 @@ impl Shell {
                     }
                     None => {}
                 }
-                self.interaction.focus =
-                    matches!(self.m.overlay, Some(Overlay::TaskReview)).then_some(Cmd::Cancel);
+                self.interaction.focus = matches!(
+                    self.m.overlay,
+                    Some(Overlay::TaskReview | Overlay::TerminalReview)
+                )
+                .then_some(Cmd::Cancel);
             }
         }
         if matches!(c, Undo | Redo | ZoomIn | ZoomOut | ZoomReset | Submit) {
@@ -1444,7 +1533,7 @@ impl Shell {
         }
     }
     fn key(&mut self, e: KeyEvent, el: &ActiveEventLoop) {
-        if e.state != ElementState::Pressed {
+        if e.state != ElementState::Pressed || self.terminal_key(&e, el) {
             return;
         }
         let shift = self.mods.shift_key();
@@ -1454,6 +1543,32 @@ impl Shell {
             self.mods.control_key() && !self.mods.alt_key()
         };
         let k = e.logical_key.as_ref();
+        if matches!(
+            self.m.overlay,
+            Some(Overlay::TerminalReview | Overlay::TerminalClosing)
+        ) {
+            let review = matches!(self.m.overlay, Some(Overlay::TerminalReview));
+            if !e.repeat {
+                match k {
+                    Key::Named(NamedKey::Escape) => self.command(Cmd::Cancel, el),
+                    Key::Named(NamedKey::Tab | NamedKey::ArrowLeft | NamedKey::ArrowRight)
+                        if review =>
+                    {
+                        self.interaction.focus =
+                            Some(if self.interaction.focus == Some(Cmd::TerminalApprove) {
+                                Cmd::Cancel
+                            } else {
+                                Cmd::TerminalApprove
+                            });
+                    }
+                    Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                        self.command(self.interaction.focus.unwrap_or(Cmd::Cancel), el)
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         let find = matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Find, _)));
         let find_replace_shortcut = find
             && cmd
@@ -1952,6 +2067,19 @@ impl Shell {
         let p = self.interaction.pointer;
         let hit = self.frame.as_ref().and_then(|f| f.hit(p));
         if state == ElementState::Pressed {
+            if self.m.overlay.is_none() && self.terminal.open {
+                let zone = self.layout().tasks;
+                if !zone.contains(p.0, p.1) {
+                    self.terminal_focus(false);
+                } else if hit.is_none() {
+                    if self.terminal.busy() {
+                        self.terminal_focus(true);
+                    }
+                    self.interaction.pressed = None;
+                    self.notify();
+                    return;
+                }
+            }
             self.interaction.focus = None;
             self.interaction.pressed = hit.filter(|h| h.enabled).map(|h| h.cmd);
             if hit.is_none()
@@ -2072,6 +2200,7 @@ impl Shell {
             view::Workspace {
                 tabs: &self.tabs.strip(&self.m),
                 tasks: &self.tasks,
+                terminal: &self.terminal,
                 regex: Some(&self.rx),
                 picker: Some(&self.picker),
                 replace: Some(&self.replace),
@@ -2083,6 +2212,9 @@ impl Shell {
             size.height,
             scale,
         );
+        if let Some(tty_size) = f.terminal_size {
+            self.terminal.resize(tty_size);
+        }
         let c = f.caret.scaled(scale);
         window.set_ime_cursor_area(
             PhysicalPosition::new(c.x.round() as i32, c.y.round() as i32),
@@ -2319,7 +2451,8 @@ impl ApplicationHandler<Complete> for Shell {
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
             WindowEvent::Focused(false) => {
                 self.mods = ModifiersState::empty();
-                self.m.preedit.clear();
+                self.term_ime.invalidate();
+                self.clear_preedit();
                 self.drag = false;
                 self.scroll_drag = false;
                 self.extra_drag = None;
@@ -2347,19 +2480,17 @@ impl ApplicationHandler<Complete> for Shell {
                 self.notify();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
-                self.m.preedit.clear();
-                self.input(&s);
-                let l = self.layout();
-                self.m.reveal(l);
+                self.commit_ime(&s);
                 self.title();
                 self.notify();
             }
             WindowEvent::Ime(Ime::Preedit(s, _)) => {
-                self.m.preedit = s;
+                self.preedit(s);
                 self.notify();
             }
             WindowEvent::Ime(Ime::Disabled) => {
-                self.m.preedit.clear();
+                self.term_ime = Composition::default();
+                self.clear_preedit();
                 self.notify();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -2402,8 +2533,20 @@ impl ApplicationHandler<Complete> for Shell {
                     .tasks
                     .contains(self.interaction.pointer.0, self.interaction.pointer.1)
                 {
-                    self.tasks
-                        .move_scroll(rows > 0., rows.abs().ceil() as usize);
+                    if self.terminal.open {
+                        let visible = terminal_panel::Geometry::new(self.layout().tasks).rows();
+                        self.terminal.scroll(
+                            visible,
+                            if rows < 0. {
+                                rows.floor() as i64
+                            } else {
+                                rows.ceil() as i64
+                            },
+                        );
+                    } else {
+                        self.tasks
+                            .move_scroll(rows > 0., rows.abs().ceil() as usize);
+                    }
                     self.notify();
                     return;
                 }
@@ -2457,6 +2600,26 @@ impl ApplicationHandler<Complete> for Shell {
         if self.tasks.poll() && self.tasks.open {
             self.notify();
         }
+        let term = self.terminal.poll(now);
+        if term.redraw {
+            self.notify();
+        }
+        if let Some(verified) = term.closed {
+            if matches!(self.m.overlay, Some(Overlay::TerminalClosing)) {
+                self.m.overlay = None;
+                self.interaction.focus = None;
+                if verified {
+                    self.start_next(Next::Exit, el, true);
+                } else {
+                    self.m.err(self.m.lang.t(
+                        "Terminal stop could not be verified. Window left open.",
+                        "Остановка терминала не подтверждена. Окно оставлено открытым.",
+                        "未能确认终端已停止，窗口保持打开。",
+                    ));
+                }
+                self.notify();
+            }
+        }
         if !self.journal_pending && !self.m.busy {
             if let Some((deadline, id)) = self.tabs.next_journal(&self.m) {
                 if now >= deadline {
@@ -2489,6 +2652,7 @@ impl ApplicationHandler<Complete> for Shell {
             .into_iter()
             .chain(self.anim_at)
             .chain(task_check)
+            .chain(self.terminal.deadline())
             .chain(self.highlighter.deadline())
             .min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));

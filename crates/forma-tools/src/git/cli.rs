@@ -3,9 +3,11 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::{display_patch, DiffSide, GitRepo, HunkSide};
+use super::{
+    display_patch, BranchHead, DiffSide, GitRepo, HunkSide, Tracking, DEFAULT_BRANCH_LIMIT,
+};
 
-const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git log REPO [COUNT]\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git hunk-preview REPO --stage|--unstage -- RELATIVE_FILE\n       forma-ide git hunk-apply REPO --stage|--unstage NUMBER --confirm TOKEN -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
+const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git branches REPO [--limit N]\n       forma-ide git log REPO [COUNT]\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git hunk-preview REPO --stage|--unstage -- RELATIVE_FILE\n       forma-ide git hunk-apply REPO --stage|--unstage NUMBER --confirm TOKEN -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
 
 pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
     if matches!(args,[flag] if flag=="-h" || flag=="--help") {
@@ -34,6 +36,56 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
                     write!(out, "{} -> ", from.display())?;
                 }
                 writeln!(out, "{}", entry.path.display())?;
+            }
+        }
+        (Some("branches"), [] | [_, _]) => {
+            let limit = match tail {
+                [] => DEFAULT_BRANCH_LIMIT,
+                [flag, value] if flag == "--limit" => {
+                    let Some(limit) = value.to_str().and_then(|value| value.parse().ok()) else {
+                        return usage();
+                    };
+                    limit
+                }
+                _ => return usage(),
+            };
+            let listing = GitRepo::open(Path::new(dir))?.branches(limit)?;
+            let mut out = io::stdout().lock();
+            match listing.head {
+                BranchHead::Attached { branch, oid } => {
+                    writeln!(out, "HEAD: {} ({oid})", branch.display_branch())?
+                }
+                BranchHead::Detached { oid } => writeln!(out, "HEAD: detached ({oid})")?,
+                BranchHead::Unborn { branch } => {
+                    writeln!(out, "HEAD: {} (unborn)", branch.display_branch())?
+                }
+            }
+            for branch in listing.branches {
+                let selected = if branch.current { '*' } else { ' ' };
+                write!(
+                    out,
+                    "{selected} {}\t{}",
+                    branch.reference.display_branch(),
+                    branch.oid
+                )?;
+                if let Some(target) = branch.symbolic_target {
+                    write!(out, "\tsymbolic: {}", target.display())?;
+                }
+                if let Some(upstream) = branch.upstream {
+                    write!(out, "\tupstream: {}", upstream.reference.display())?;
+                    match upstream.tracking {
+                        Tracking::Exact { ahead, behind } => {
+                            write!(out, "\tahead: {ahead}\tbehind: {behind}")?
+                        }
+                        Tracking::Unavailable(reason) => {
+                            write!(out, "\tahead/behind unavailable: {}", reason.label())?
+                        }
+                    }
+                }
+                writeln!(out)?;
+            }
+            if listing.more {
+                writeln!(out, "Limit reached; more local branches exist.")?;
             }
         }
         (Some("log"), [] | [_]) => {

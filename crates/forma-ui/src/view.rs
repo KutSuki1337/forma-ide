@@ -6,6 +6,8 @@ mod find_view;
 mod replacement_view;
 #[path = "view_symbols.rs"]
 mod symbol_view;
+#[path = "view_terminal.rs"]
+mod terminal_view;
 #[path = "view_tasks.rs"]
 mod tool_pane;
 use crate::{
@@ -33,6 +35,8 @@ pub struct Row {
     pub run: Rc<Run>,
 }
 pub struct Frame {
+    pub terminal_size: Option<forma_tools::terminal::TerminalSize>,
+    pub editor_capture: bool,
     pub find_field: Option<(Rect, f32, Rc<Run>)>,
     pub cell_step: f32,
     pub review_max: usize,
@@ -357,6 +361,7 @@ pub struct Workspace<'a> {
     pub paint: crate::highlights::Paint<'a>,
     pub tabs: &'a crate::tabs::Strip,
     pub tasks: &'a crate::tasks::Tasks,
+    pub terminal: &'a crate::terminal_panel::Panel,
 }
 pub fn build(
     m: &Model,
@@ -376,13 +381,17 @@ pub fn build(
         m.sidebar,
         m.doc.line_count(),
     )
-    .with_tasks(tasks.open || matches!(m.overlay, Some(Overlay::Replace)));
+    .with_tasks(
+        tasks.open || workspace.terminal.open || matches!(m.overlay, Some(Overlay::Replace)),
+    );
     let cell_step = (t
         .shape("0", Face::Code, CODE_SIZE * m.zoom, LINE * m.zoom, scale)
         .width
         / scale)
         .max(1.);
     let mut f = Frame {
+        terminal_size: None,
+        editor_capture: !workspace.terminal.capture,
         find_field: None,
         cell_step,
         review_max: 0,
@@ -518,8 +527,17 @@ pub fn build(
         for (y, c, k, active) in [
             (l.rail.y + 10., Cmd::Sidebar, Icon::Panel, l.sidebar.w > 0.),
             (l.rail.y + 52., Cmd::Find, Icon::Search, false),
+            (
+                l.rail.y + 94.,
+                Cmd::TerminalPanel,
+                Icon::Terminal,
+                workspace.terminal.open || workspace.terminal.busy(),
+            ),
             (l.rail.bottom() - 45., Cmd::Language, Icon::Globe, false),
         ] {
+            if c == Cmd::TerminalPanel && y + 37. >= l.rail.bottom() - 45. {
+                continue;
+            }
             let r = Rect::new(5., y, 38., 36.);
             if active {
                 f.scene.box_(r, 5., HIGHLIGHT);
@@ -725,8 +743,12 @@ pub fn build(
         Rect::new(0., l.toolbar.bottom() - 1., width, 1.),
         BORDER,
     );
-    if tasks.open && !matches!(m.overlay, Some(Overlay::Replace)) {
-        tool_pane::pane(&mut f, t, m, tasks, i, dt);
+    if !matches!(m.overlay, Some(Overlay::Replace)) {
+        if workspace.terminal.open {
+            terminal_view::pane(&mut f, t, m, i, dt, workspace.terminal);
+        } else if tasks.open {
+            tool_pane::pane(&mut f, t, m, tasks, i, dt);
+        }
     }
     rect_rule(&mut f.scene, Rect::new(0., l.status.y, width, 1.), BORDER);
     status(&mut f, t, m, workspace.paint.state);
@@ -961,7 +983,7 @@ fn editor(
             })
             .unwrap_or_default();
         t.draw(&mut f.scene, code_x, y, &run, CODE, &spans);
-        if m.overlay.is_none() {
+        if f.editor_capture && m.overlay.is_none() {
             for &(_, column) in extra_positions
                 .iter()
                 .filter(|(r, c)| *r == num && *c >= m.first_col)
@@ -983,10 +1005,10 @@ fn editor(
                     .unwrap_or(run.width)
                     / s;
             f.caret = Rect::new(x, y + 2., 1.5, row_h - 4.);
-            if m.overlay.is_none() {
+            if f.editor_capture && m.overlay.is_none() {
                 f.scene.box_(f.caret, 0., CARET);
             }
-            if !m.preedit.is_empty() && m.overlay.is_none() {
+            if f.editor_capture && !m.preedit.is_empty() && m.overlay.is_none() {
                 let pre = t.shape(&m.preedit, Face::Code, fs, row_h, s);
                 let w = pre.width / s;
                 f.scene.box_(Rect::new(x + 2., y, w, row_h), 1., RAISED);
@@ -1424,6 +1446,23 @@ fn overlay_view(
             }
         }
         Overlay::TaskReview => tool_pane::review(f, t, m, tasks, i, dt),
+        Overlay::TerminalReview => terminal_view::review(
+            f,
+            t,
+            m,
+            i,
+            dt,
+            workspace.terminal,
+            Rect::new(left, top.min((l.bounds.h - 154.).max(0.)), w, 153.),
+        ),
+        Overlay::TerminalClosing => terminal_view::closing(
+            f,
+            t,
+            m,
+            i,
+            dt,
+            Rect::new(left, top.min((l.bounds.h - 112.).max(0.)), w, 108.),
+        ),
         Overlay::Menu(menu, idx) => {
             let entries = menu.commands();
             let num = (((l.bounds.h - top - 55.) / 29.).floor() as usize).clamp(1, entries.len());
@@ -1464,7 +1503,7 @@ fn overlay_view(
                     w - 12.,
                     28.,
                 );
-                let allow = m.can(c) && tasks.can(c);
+                let allow = m.can(c) && tasks.can(c) && workspace.terminal.can(c);
                 let highlighted = (*idx == n) || r.contains(i.pointer.0, i.pointer.1);
                 if highlighted {
                     f.scene.box_(r, 4., HOVER);
@@ -1482,6 +1521,7 @@ fn overlay_view(
                     Cmd::Language => Icon::Globe,
                     Cmd::Close => Icon::Close,
                     Cmd::Sidebar => Icon::Panel,
+                    Cmd::TerminalPanel | Cmd::TerminalPrepare | Cmd::TerminalStop => Icon::Terminal,
                     _ => Icon::Keyboard,
                 };
                 icon(
@@ -1532,6 +1572,7 @@ fn overlay_view(
             let c = match p {
                 Prompt::Symbols => Cmd::Symbols,
                 Prompt::Program | Prompt::Arguments | Prompt::WorkingDir => Cmd::RunTask,
+                Prompt::TerminalProgram | Prompt::TerminalDirectory => Cmd::TerminalPrepare,
                 Prompt::Manifest | Prompt::Cargo => Cmd::TestTask,
                 Prompt::Open => Cmd::Open,
                 Prompt::SaveAs => Cmd::SaveAs,
@@ -1547,6 +1588,16 @@ fn overlay_view(
                         "Program · absolute executable path",
                         "Программа: абсолютный путь",
                         "程序：可执行文件绝对路径",
+                    ),
+                    Prompt::TerminalProgram => lang.t(
+                        "Terminal · executable path",
+                        "Терминал: путь к программе",
+                        "终端：可执行文件路径",
+                    ),
+                    Prompt::TerminalDirectory => lang.t(
+                        "Terminal · working directory",
+                        "Терминал: рабочая папка",
+                        "终端：工作目录",
                     ),
                     Prompt::Arguments => lang.t(
                         "Arguments · JSON array, no credentials",
@@ -1575,7 +1626,12 @@ fn overlay_view(
             let field_r = Rect::new(left + 16., top + 43., w - 32., 34.);
             f.scene.border(field_r, 6., 1., AMBER, CHROME);
             let h = field_r.h;
-            let run = t.shape(&field.value, Face::Code, 13., h, f.scene.scale);
+            let private = matches!(p, Prompt::TerminalProgram | Prompt::TerminalDirectory);
+            let run = if private {
+                Rc::new(t.shape_once(&field.value, Face::Code, 13., h, f.scene.scale))
+            } else {
+                t.shape(&field.value, Face::Code, 13., h, f.scene.scale)
+            };
             let ci = field.value[..field.cursor].chars().count();
             let ai = field.value[..field.anchor].chars().count();
             let cx = run.carets.get(ci).copied().unwrap_or(run.width) / f.scene.scale;
@@ -1595,7 +1651,12 @@ fn overlay_view(
                     r#"["one argument", "--flag"]"#
                 } else if matches!(
                     p,
-                    Prompt::Program | Prompt::WorkingDir | Prompt::Cargo | Prompt::Manifest
+                    Prompt::Program
+                        | Prompt::WorkingDir
+                        | Prompt::Cargo
+                        | Prompt::Manifest
+                        | Prompt::TerminalProgram
+                        | Prompt::TerminalDirectory
                 ) {
                     lang.t("Absolute path", "Абсолютный путь", "绝对路径")
                 } else if *p == Prompt::ByteOffset {
@@ -1631,18 +1692,23 @@ fn overlay_view(
             f.caret = Rect::new(x + cx, field_r.y + 6., 1.5, h - 12.);
             f.scene.box_(f.caret, 0., CARET);
             if !m.preedit.is_empty() {
-                label(
-                    t,
-                    &mut f.scene,
-                    x + cx + 2.,
-                    field_r.y,
-                    field_r.w - 16.,
-                    h,
-                    &m.preedit,
-                    Face::Code,
-                    13.,
-                    CARET,
-                );
+                if private {
+                    let run = t.shape_once(&m.preedit, Face::Code, 13., h, f.scene.scale);
+                    t.draw(&mut f.scene, x + cx + 2., field_r.y, &run, CARET, &[]);
+                } else {
+                    label(
+                        t,
+                        &mut f.scene,
+                        x + cx + 2.,
+                        field_r.y,
+                        field_r.w - 16.,
+                        h,
+                        &m.preedit,
+                        Face::Code,
+                        13.,
+                        CARET,
+                    );
+                }
             }
             f.scene.full_clip();
             let submit = button(
@@ -1681,14 +1747,29 @@ fn overlay_view(
             );
         }
         Overlay::Confirm(next) => {
-            let closing_task = matches!(next, crate::model::Next::Exit) && tasks.busy();
+            let closing_terminal =
+                matches!(next, crate::model::Next::Exit) && workspace.terminal.busy();
+            let closing_task =
+                matches!(next, crate::model::Next::Exit) && (tasks.busy() || closing_terminal);
             let popup = Rect::new(left, top, w, 136.);
             f.scene.border(popup, 12., 1., EDGE, MODAL);
             bold(
                 t,
                 f,
                 Rect::new(left + 16., top + 8., w - 32., 31.),
-                if closing_task {
+                if closing_terminal && tasks.busy() {
+                    lang.t(
+                        "Closing stops terminal and task",
+                        "Закрытие остановит терминал и задачу",
+                        "关闭将停止终端和任务",
+                    )
+                } else if closing_terminal {
+                    lang.t(
+                        "Closing will stop the terminal",
+                        "Закрытие остановит терминал",
+                        "关闭将停止终端",
+                    )
+                } else if closing_task {
                     lang.t(
                         "Closing will stop the task",
                         "Закрытие остановит задачу",

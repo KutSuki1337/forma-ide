@@ -143,6 +143,26 @@ impl Text {
         if let Some(r) = self.runs.get(&key) {
             return r.clone();
         }
+        let run = Rc::new(self.shape_once(text, face, size, height, scale));
+        // Each entry is one bounded visible fragment or a short chrome label.
+        if self.runs.len() >= 512 {
+            self.runs.clear();
+        }
+        self.runs.insert(key, run.clone());
+        run
+    }
+    /// Terminal transcript and setup fields never become text cache keys.
+    /// Glyph atlas entries are individual font masks, not readable lines.
+    pub fn shape_once(
+        &mut self,
+        text: &str,
+        face: Face,
+        size: f32,
+        height: f32,
+        scale: f32,
+    ) -> Run {
+        let px = size * scale;
+        let lh = height * scale;
         let mut buf = Buffer::new(&mut self.fonts, Metrics::new(px, lh));
         let attrs = Attrs::new()
             .family(if face == Face::Code {
@@ -186,17 +206,11 @@ impl Text {
                 }
             }
         }
-        let run = Rc::new(Run {
+        Run {
             glyphs,
             width,
             carets,
-        });
-        // Each entry is one bounded visible fragment or a short chrome label.
-        if self.runs.len() >= 512 {
-            self.runs.clear();
         }
-        self.runs.insert(key, run.clone());
-        run
     }
     fn slot(&mut self, k: CacheKey) -> Option<Slot> {
         if let Some(s) = self.slots.get(&k) {

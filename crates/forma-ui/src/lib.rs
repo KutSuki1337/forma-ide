@@ -16,6 +16,7 @@ mod shell;
 mod symbols;
 mod tabs;
 mod tasks;
+mod terminal_panel;
 mod text;
 mod theme;
 mod view;

@@ -103,6 +103,13 @@ pub enum Cmd {
     ByteGoto,
     BytePrev,
     ByteNext,
+    TerminalPanel,
+    TerminalPrepare,
+    TerminalStop,
+    TerminalCapture,
+    TerminalApprove,
+    TerminalUp,
+    TerminalDown,
     TaskPanel,
     RunTask,
     TestTask,
@@ -221,6 +228,25 @@ impl Cmd {
                 "展开当前行",
             ),
             SymbolRow(_) | FoldRow(_) => "",
+            TerminalPanel => l.t("Terminal panel", "Панель терминала", "终端面板"),
+            TerminalPrepare => l.t("Set up terminal…", "Настроить терминал…", "设置终端…"),
+            TerminalStop => l.t("Stop terminal", "Остановить терминал", "停止终端"),
+            TerminalCapture => l.t(
+                "Focus terminal input",
+                "Фокус ввода терминала",
+                "聚焦终端输入",
+            ),
+            TerminalApprove => l.t("Start terminal", "Запустить терминал", "启动终端"),
+            TerminalUp => l.t(
+                "Earlier terminal output",
+                "Предыдущий вывод терминала",
+                "较早终端输出",
+            ),
+            TerminalDown => l.t(
+                "Later terminal output",
+                "Следующий вывод терминала",
+                "较晚终端输出",
+            ),
             TaskPanel => l.t(
                 "Run & Tests panel",
                 "Панель запуска и тестов",
@@ -260,6 +286,10 @@ impl Cmd {
             (Unfold, false) => "Ctrl+Shift+]",
             (Symbols, true) => "⇧ ⌘ O",
             (Symbols, false) => "Ctrl+Shift+O",
+            (TerminalPanel, true) => "⇧ ⌘ J",
+            (TerminalPanel, false) => "Ctrl+Shift+J",
+            (TerminalPrepare, _) => "F9",
+            (TerminalStop, _) => "Shift+F9",
             (TaskPanel, true) => "⇧ ⌘ R",
             (TaskPanel, false) => "Ctrl+Shift+R",
             (RunTask, _) => "Ctrl+F5",
@@ -335,7 +365,15 @@ impl Menu {
                 ColumnPad,
             ],
             Self::View => &[
-                Sidebar, TaskPanel, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
+                Sidebar,
+                TaskPanel,
+                TerminalPanel,
+                ByteGoto,
+                ZoomIn,
+                ZoomOut,
+                ZoomReset,
+                Language,
+                Motion,
             ],
             Self::All => &[
                 Open,
@@ -358,6 +396,9 @@ impl Menu {
                 StopTask,
                 CopyTask,
                 ClearTask,
+                TerminalPanel,
+                TerminalPrepare,
+                TerminalStop,
                 TaskUp,
                 TaskDown,
                 ByteGoto,
@@ -382,6 +423,8 @@ pub enum Next {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Prompt {
+    TerminalProgram,
+    TerminalDirectory,
     Symbols,
     Program,
     Arguments,
@@ -451,6 +494,8 @@ pub enum Overlay {
     Prompt(Prompt, Field),
     Confirm(Next),
     TaskReview,
+    TerminalReview,
+    TerminalClosing,
 }
 #[derive(Default, Clone)]
 struct Selection {

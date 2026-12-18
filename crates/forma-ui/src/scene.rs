@@ -105,6 +105,7 @@ impl Scene {
 // Separate paths are split explicitly; glyph characters are never used as icons.
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Terminal,
     Play,
     Stop,
     Test,
@@ -142,6 +143,11 @@ pub fn icon(s: &mut Scene, k: Icon, r: Rect, c: Ink) {
         }
     };
     match k {
+        Icon::Terminal => {
+            path(&[(3., 5.), (21., 5.), (21., 19.), (3., 19.), (3., 5.)]);
+            path(&[(6., 9.), (9., 12.), (6., 15.)]);
+            path(&[(12., 15.), (17., 15.)]);
+        }
         Icon::Play => path(&[(6., 4.), (20., 12.), (6., 20.), (6., 4.)]),
         Icon::Stop => path(&[(5., 5.), (19., 5.), (19., 19.), (5., 19.), (5., 5.)]),
         Icon::Test => {

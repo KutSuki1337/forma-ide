@@ -4,6 +4,7 @@
 //! clean/smudge/process filters. This is not a filesystem sandbox: Git still
 //! interprets the trusted repository's ordinary object/configuration format.
 
+mod branches;
 mod cli;
 mod commit;
 mod hunk;
@@ -11,6 +12,10 @@ mod index;
 mod parse;
 mod secrets;
 
+pub use branches::{
+    BranchHead, BranchListing, GitRef, LocalBranch, Tracking, TrackingUnavailable, Upstream,
+    DEFAULT_BRANCH_LIMIT, MAX_BRANCH_LIMIT,
+};
 pub use cli::cli;
 pub use commit::{CommitPreview, CommitReceipt};
 pub use hunk::{GitHunk, HunkChange, HunkPreview, HunkRange, HunkSide};
