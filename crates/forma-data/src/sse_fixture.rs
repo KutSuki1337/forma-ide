@@ -409,8 +409,33 @@ mod tests {
     fn one_regular_fixture_and_no_url_stdin_or_traversal() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let fixture = root.join("Эскиз с пробелами.sse");
+        #[cfg(windows)]
+        let (root, verbatim_root) = {
+            use std::path::{Component, PathBuf, Prefix};
+
+            // canonicalize resolves temp-directory aliases, but on Windows it
+            // gives ordinary drives the rejected extended-length prefix.
+            // Convert only this owned test directory, not inspector input.
+            assert!(
+                matches!(root.components().next(), Some(Component::Prefix(prefix))
+                    if matches!(prefix.kind(), Prefix::VerbatimDisk(_))),
+                "expected an extended-length local drive for the test directory"
+            );
+            let ordinary = PathBuf::from(root.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+            assert!(
+                ordinary.canonicalize().is_ok_and(|same| same == root),
+                "ordinary test path must identify the owned temp directory"
+            );
+            (ordinary, root)
+        };
+        let name = "Эскиз с пробелами.sse";
+        let fixture = root.join(name);
         fs::write(&fixture, b"data: fixture\n\n").unwrap();
+        #[cfg(windows)]
+        assert_eq!(
+            inspect_file(verbatim_root.join(name)),
+            Err(Error::InvalidPath)
+        );
         let initial = fs::metadata(&fixture).unwrap().modified().unwrap();
         assert_eq!(inspect_file(&fixture).unwrap().events.len(), 1);
         assert_eq!(fs::read(&fixture).unwrap(), b"data: fixture\n\n");
