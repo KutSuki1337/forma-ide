@@ -1,9 +1,12 @@
 //! A local, inert copy of one native form. No file, program, asset or callback
 //! is part of this schema or of a layout edit.
 use crate::layout::Rect;
-use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+use serde::de::{value::MapAccessDeserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::VecDeque, fmt, marker::PhantomData, path::Path};
+mod stack;
+pub(crate) use stack::Direction;
+use stack::Stack;
 
 pub(crate) const MAX_BYTES: usize = 32 * 1024;
 const MAX_NODES: usize = 32;
@@ -77,10 +80,7 @@ impl Node {
         (self.x, self.y)
     }
     fn clamp(&self, x: f32, y: f32) -> (u16, u16) {
-        (
-            x.round().clamp(0., f32::from(WIDTH - self.width)) as u16,
-            y.round().clamp(0., f32::from(HEIGHT - self.height)) as u16,
-        )
+        clamp(self.width, self.height, x, y)
     }
     fn valid(&self) -> bool {
         self.id != 0
@@ -95,6 +95,27 @@ impl Node {
                     || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             })
     }
+}
+fn clamp(width: u16, height: u16, x: f32, y: f32) -> (u16, u16) {
+    (
+        x.round().clamp(0., f32::from(WIDTH - width)) as u16,
+        y.round().clamp(0., f32::from(HEIGHT - height)) as u16,
+    )
+}
+
+// Probe only the discriminant without materializing a map. A second typed
+// parse enforces the exact selected version, including every nested key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    format: String,
+    version: u32,
+    #[serde(rename = "canvas")]
+    _canvas: IgnoredAny,
+    #[serde(rename = "components")]
+    _components: Option<IgnoredAny>,
+    #[serde(rename = "stack")]
+    _stack: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -133,17 +154,34 @@ struct Drag {
     mouse_start: (f32, f32),
 }
 
+#[derive(Clone, Copy)]
+enum Edit {
+    Move(Move),
+    Reorder {
+        id: u16,
+        other: u16,
+        before: usize,
+        after: usize,
+    },
+}
+
+enum Baseline {
+    Flat(Vec<(u16, u16)>),
+    Stack { point: (u16, u16), order: Vec<u16> },
+}
+
 pub(crate) struct Panel {
     nodes: Vec<Node>, // paint order, back to front
-    baseline: Vec<(u16, u16)>,
+    stack: Option<Stack>,
+    baseline: Baseline,
     pub(crate) selection: Option<u16>,
     pub(crate) preview: bool,
     // Some(exit_application) while asking to discard this copy.
     pub(crate) confirm: Option<bool>,
     pub(crate) no_tab: bool,
     drag: Option<Drag>,
-    undo: VecDeque<Move>,
-    redo: Vec<Move>,
+    undo: VecDeque<Edit>,
+    redo: Vec<Edit>,
 }
 
 impl Panel {
@@ -151,6 +189,22 @@ impl Panel {
         if text.len() > MAX_BYTES {
             return Err(Error::Size);
         }
+        let Object(header) =
+            serde_json::from_str::<Object<Header>>(text).map_err(|_| Error::Wire)?;
+        if header.format != FORMAT {
+            return Err(Error::Version);
+        }
+        match header.version {
+            VERSION => Self::parse_flat(text),
+            stack::VERSION => {
+                let (s, nodes) = stack::parse(text)?;
+                Ok(Self::new(nodes, Some(s)))
+            }
+            _ => Err(Error::Version),
+        }
+    }
+
+    fn parse_flat(text: &str) -> Result<Self, Error> {
         let Object(wire) = serde_json::from_str::<Object<Wire>>(text).map_err(|_| Error::Wire)?;
         if wire.format != FORMAT || wire.version != VERSION {
             return Err(Error::Version);
@@ -171,10 +225,21 @@ impl Panel {
             }
             nodes.push(node);
         }
-        let baseline = nodes.iter().map(Node::point).collect();
-        let selection = nodes.first().map(|n| n.id);
-        Ok(Self {
+        Ok(Self::new(nodes, None))
+    }
+
+    fn new(nodes: Vec<Node>, stack: Option<Stack>) -> Self {
+        let baseline = match stack {
+            Some(s) => Baseline::Stack {
+                point: s.point(),
+                order: nodes.iter().map(|n| n.id).collect(),
+            },
+            None => Baseline::Flat(nodes.iter().map(Node::point).collect()),
+        };
+        let selection = stack.map(|s| s.id).or_else(|| nodes.first().map(|n| n.id));
+        Self {
             nodes,
+            stack,
             baseline,
             selection,
             preview: false,
@@ -183,20 +248,24 @@ impl Panel {
             drag: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
-        })
+        }
     }
 
     pub(crate) fn export(&self) -> Result<String, Error> {
-        let mut json = serde_json::to_string_pretty(&Output {
-            format: FORMAT,
-            version: VERSION,
-            canvas: Canvas {
-                width: WIDTH,
-                height: HEIGHT,
-            },
-            components: &self.nodes,
-        })
-        .map_err(|_| Error::Wire)?;
+        let mut json = if let Some(s) = &self.stack {
+            stack::export(s, &self.nodes)?
+        } else {
+            serde_json::to_string_pretty(&Output {
+                format: FORMAT,
+                version: VERSION,
+                canvas: Canvas {
+                    width: WIDTH,
+                    height: HEIGHT,
+                },
+                components: &self.nodes,
+            })
+            .map_err(|_| Error::Wire)?
+        };
         json.push('\n');
         if json.len() > MAX_BYTES {
             return Err(Error::Size);
@@ -207,16 +276,35 @@ impl Panel {
     pub(crate) fn nodes(&self) -> &[Node] {
         &self.nodes
     }
-    pub(crate) fn displayed(&self, n: &Node) -> (u16, u16) {
+    fn draft(&self, id: u16, committed: (u16, u16)) -> (u16, u16) {
         self.drag
-            .filter(|d| d.action.id == n.id)
-            .map_or(n.point(), |d| d.action.after)
+            .filter(|d| d.action.id == id)
+            .map_or(committed, |d| d.action.after)
+    }
+    pub(crate) fn displayed_stack(&self) -> Option<Stack> {
+        self.stack.map(|mut s| {
+            (s.x, s.y) = self.draft(s.id, s.point());
+            s
+        })
+    }
+    pub(crate) fn displayed(&self, n: &Node) -> (u16, u16) {
+        if let Some(s) = self.displayed_stack() {
+            return s.child_origin(&self.nodes, n.id).unwrap_or(s.point());
+        }
+        self.draft(n.id, n.point())
     }
     pub(crate) fn dirty(&self) -> bool {
-        self.nodes
-            .iter()
-            .map(Node::point)
-            .ne(self.baseline.iter().copied())
+        match &self.baseline {
+            Baseline::Flat(points) => self
+                .nodes
+                .iter()
+                .map(Node::point)
+                .ne(points.iter().copied()),
+            Baseline::Stack { point, order } => {
+                self.stack.map(Stack::point) != Some(*point)
+                    || self.nodes.iter().map(|n| n.id).ne(order.iter().copied())
+            }
+        }
     }
     pub(crate) fn can_undo(&self) -> bool {
         !self.undo.is_empty()
@@ -236,22 +324,42 @@ impl Panel {
             return;
         }
         self.cancel_drag();
-        let found = self.nodes.iter().rev().find(|n| {
-            Rect::new(
-                f32::from(n.x),
-                f32::from(n.y),
-                f32::from(n.width),
-                f32::from(n.height),
-            )
-            .contains(p.0, p.1)
-        });
-        self.selection = found.map(|n| n.id);
-        self.drag = found.map(|n| Drag {
+        if let Some(s) = self.stack {
+            self.selection = None;
+            if contains(s.point(), s.width, s.height, p) {
+                if let Some(n) = self
+                    .nodes
+                    .iter()
+                    .rev()
+                    .find(|n| contains(self.displayed(n), n.width, n.height, p))
+                {
+                    // A child is selected, never given free coordinates.
+                    self.selection = Some(n.id);
+                } else {
+                    self.select_drag(s.id, s.point(), p);
+                }
+            }
+            return;
+        }
+        let found = self
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| contains(n.point(), n.width, n.height, p));
+        self.selection = None;
+        if let Some(n) = found {
+            self.select_drag(n.id, n.point(), p);
+        }
+    }
+
+    fn select_drag(&mut self, id: u16, at: (u16, u16), p: (f32, f32)) {
+        self.selection = Some(id);
+        self.drag = Some(Drag {
             mouse_start: p,
             action: Move {
-                id: n.id,
-                before: n.point(),
-                after: n.point(),
+                id,
+                before: at,
+                after: at,
             },
         });
     }
@@ -261,9 +369,19 @@ impl Panel {
             return;
         }
         if let Some(d) = &mut self.drag {
-            if let Some(n) = self.nodes.iter().find(|n| n.id == d.action.id) {
+            let size = if let Some(s) = self.stack {
+                (s.id == d.action.id).then_some((s.width, s.height))
+            } else {
+                self.nodes
+                    .iter()
+                    .find(|n| n.id == d.action.id)
+                    .map(|n| (n.width, n.height))
+            };
+            if let Some((w, h)) = size {
                 let (x, y) = d.action.before;
-                d.action.after = n.clamp(
+                d.action.after = clamp(
+                    w,
+                    h,
                     f32::from(x) + p.0 - d.mouse_start.0,
                     f32::from(y) + p.1 - d.mouse_start.1,
                 );
@@ -273,7 +391,7 @@ impl Panel {
 
     pub(crate) fn finish_drag(&mut self) {
         if let Some(d) = self.drag.take() {
-            self.commit(d.action);
+            self.commit(Edit::Move(d.action));
         }
     }
 
@@ -285,44 +403,125 @@ impl Panel {
         if self.preview || self.dragging() || self.nodes.is_empty() {
             return;
         }
-        let count = self.nodes.len();
+        let count = self.nodes.len() + usize::from(self.stack.is_some());
+        let mut ids = self
+            .stack
+            .map(|s| s.id)
+            .into_iter()
+            .chain(self.nodes.iter().map(|n| n.id));
         let at = self
             .selection
-            .and_then(|id| self.nodes.iter().position(|n| n.id == id));
+            .and_then(|id| ids.clone().position(|n| n == id));
         let at = match (at, back) {
             (None, false) => 0,
             (None, true) => count - 1,
             (Some(i), false) => (i + 1) % count,
             (Some(i), true) => (i + count - 1) % count,
         };
-        self.selection = Some(self.nodes[at].id);
+        self.selection = ids.nth(at);
     }
     pub(crate) fn nudge(&mut self, dx: i16, dy: i16) {
         if self.preview || self.dragging() || self.confirm.is_some() {
             return;
         }
+        if let Some(s) = self.stack {
+            if self.selection == Some(s.id) {
+                self.commit(Edit::Move(Move {
+                    id: s.id,
+                    before: s.point(),
+                    after: clamp(
+                        s.width,
+                        s.height,
+                        f32::from(s.x) + f32::from(dx),
+                        f32::from(s.y) + f32::from(dy),
+                    ),
+                }));
+            } else if let Some((before, n)) = self
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| Some(n.id) == self.selection)
+            {
+                let step = isize::from(s.movement_axis(dx, dy).signum());
+                let after = before.saturating_add_signed(step).min(self.nodes.len() - 1);
+                self.commit(Edit::Reorder {
+                    id: n.id,
+                    other: self.nodes[after].id,
+                    before,
+                    after,
+                });
+            }
+            return;
+        }
         if let Some(n) = self.nodes.iter().find(|n| Some(n.id) == self.selection) {
-            self.commit(Move {
+            self.commit(Edit::Move(Move {
                 id: n.id,
                 before: n.point(),
                 after: n.clamp(
                     f32::from(n.x) + f32::from(dx),
                     f32::from(n.y) + f32::from(dy),
                 ),
-            });
+            }));
         }
     }
-    fn place(&mut self, id: u16, point: (u16, u16)) {
-        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == id) {
-            (n.x, n.y) = point;
-            self.selection = Some(id);
-        }
+
+    fn apply(&mut self, action: Edit, forward: bool) -> bool {
+        let id = match action {
+            Edit::Move(Move { id, before, after }) => {
+                let (expected, point) = if forward {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                if expected == point {
+                    return false;
+                }
+                if let Some(s) = &mut self.stack {
+                    if s.id != id || s.point() != expected {
+                        return false;
+                    }
+                    (s.x, s.y) = point;
+                } else {
+                    let Some(n) = self
+                        .nodes
+                        .iter_mut()
+                        .find(|n| n.id == id && n.point() == expected)
+                    else {
+                        return false;
+                    };
+                    (n.x, n.y) = point;
+                }
+                id
+            }
+            Edit::Reorder {
+                id,
+                other,
+                before,
+                after,
+            } => {
+                let (from, to) = if forward {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                if self.stack.is_none()
+                    || from.abs_diff(to) != 1
+                    || self.nodes.get(from).is_none_or(|n| n.id != id)
+                    || self.nodes.get(to).is_none_or(|n| n.id != other)
+                {
+                    return false;
+                }
+                self.nodes.swap(from, to);
+                id
+            }
+        };
+        self.selection = Some(id);
+        true
     }
-    fn commit(&mut self, action: Move) {
-        if action.before == action.after {
+    fn commit(&mut self, action: Edit) {
+        if !self.apply(action, true) {
             return;
         }
-        self.place(action.id, action.after);
         if self.undo.len() == HISTORY {
             self.undo.pop_front();
         }
@@ -332,18 +531,26 @@ impl Panel {
     }
     pub(crate) fn undo(&mut self) {
         self.cancel_drag();
-        if let Some(m) = self.undo.pop_back() {
-            self.place(m.id, m.before);
-            self.redo.push(m);
+        if let Some(m) = self.undo.back().copied() {
+            if self.apply(m, false) {
+                self.undo.pop_back();
+                self.redo.push(m);
+            }
         }
     }
     pub(crate) fn redo(&mut self) {
         self.cancel_drag();
-        if let Some(m) = self.redo.pop() {
-            self.place(m.id, m.after);
-            self.undo.push_back(m);
+        if let Some(m) = self.redo.last().copied() {
+            if self.apply(m, true) {
+                self.redo.pop();
+                self.undo.push_back(m);
+            }
         }
     }
+}
+
+fn contains(p: (u16, u16), w: u16, h: u16, point: (f32, f32)) -> bool {
+    Rect::new(f32::from(p.0), f32::from(p.1), f32::from(w), f32::from(h)).contains(point.0, point.1)
 }
 
 /// One logical layout for painting and pointer projection, regardless of
@@ -393,11 +600,14 @@ impl Geometry {
         })
     }
     pub(crate) fn component(self, p: (u16, u16), n: &Node) -> Rect {
+        self.area(p, n.width, n.height)
+    }
+    pub(crate) fn area(self, p: (u16, u16), width: u16, height: u16) -> Rect {
         Rect::new(
             self.board.x + f32::from(p.0) * self.fit,
             self.board.y + f32::from(p.1) * self.fit,
-            f32::from(n.width) * self.fit,
-            f32::from(n.height) * self.fit,
+            f32::from(width) * self.fit,
+            f32::from(height) * self.fit,
         )
     }
     pub(crate) fn fit(self) -> f32 {
@@ -405,5 +615,7 @@ impl Geometry {
     }
 }
 
+#[cfg(test)]
+mod stack_tests;
 #[cfg(test)]
 mod tests;

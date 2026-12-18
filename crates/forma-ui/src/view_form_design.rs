@@ -2,7 +2,7 @@
 //! There are controls for the designer, not for executing form events.
 use super::{label, Cmd, Face, Frame, Hit, Interact, Lang, Rect, Text};
 use crate::{
-    form_design::{Geometry, Kind, Panel},
+    form_design::{Direction, Geometry, Kind, Panel},
     theme::*,
 };
 
@@ -170,6 +170,7 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
 
     f.scene.clip(g.board);
     f.scene.box_(g.board, 0., EDITOR);
+    let stack = panel.displayed_stack();
     if !panel.preview {
         let step = 24. * g.fit();
         for n in 1..20 {
@@ -184,6 +185,19 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
                 Rect::new(g.board.x, g.board.y + n as f32 * step, g.board.w, 1.),
                 0.,
                 CHROME,
+            );
+        }
+        if let Some(s) = stack {
+            let r = g.area((s.x, s.y), s.width, s.height);
+            f.scene.box_(r, 0., CHROME);
+            outline(
+                f,
+                r,
+                if panel.selection == Some(s.id) {
+                    AMBER_HOVER
+                } else {
+                    EDGE
+                },
             );
         }
     }
@@ -231,6 +245,27 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
             "Только предпросмотр · Без действий",
             "仅视觉预览 · 不执行操作",
         )
+    } else if let Some(s) = stack {
+        if panel.selection.is_some_and(|id| id != s.id) {
+            match s.direction {
+                Direction::Row => lang.t(
+                    "Row stack · Left/Right moves this child earlier/later",
+                    "Ряд · Влево/вправо меняет порядок элемента",
+                    "横向排列 · 左右方向键调整子组件顺序",
+                ),
+                Direction::Column => lang.t(
+                    "Column stack · Up/Down moves this child earlier/later",
+                    "Колонка · Вверх/вниз меняет порядок элемента",
+                    "纵向排列 · 上下方向键调整子组件顺序",
+                ),
+            }
+        } else {
+            lang.t(
+                "Stack · Drag its padding, or select a child to reorder",
+                "Контейнер · Перетащите за отступ или выберите элемент для перестановки",
+                "布局容器 · 拖动留白移动，或选择子组件调整顺序",
+            )
+        }
     } else {
         lang.t(
             "480 × 320 · Drag or use arrows · JSON opens in a new tab",

@@ -33,9 +33,9 @@ impl Shell {
                         "Forma 表单 JSON 超过 32 KiB",
                     ),
                     form_design::Error::Version => l.t(
-                        "Only native Forma Form v1 is supported",
-                        "Поддерживается только родная форма Forma v1",
-                        "仅支持原生 Forma 表单 v1",
+                        "Only native Forma Form v1 and v2 are supported",
+                        "Поддерживаются только родные формы Forma v1 и v2",
+                        "仅支持原生 Forma 表单 v1 和 v2",
                     ),
                     form_design::Error::Bounds => l.t(
                         "Invalid form size, component bounds, IDs or captions",

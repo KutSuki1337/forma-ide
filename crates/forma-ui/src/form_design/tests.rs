@@ -45,7 +45,7 @@ fn strict_named_wire_rejects_duplicate_keys_sequences_id_bounds_callbacks_and_co
         Err(Error::Wire)
     ));
     assert!(matches!(
-        Panel::parse(&SAMPLE.replace("\"version\":1", "\"version\":2")),
+        Panel::parse(&SAMPLE.replace("\"version\":1", "\"version\":9")),
         Err(Error::Version)
     ));
     for (from, to) in [
