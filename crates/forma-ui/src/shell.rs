@@ -1,0 +1,1121 @@
+use crate::bytes::{self, Grid, Page};
+use crate::{
+    layout::Layout,
+    model::{self, Cmd, Field, Loaded, Menu, Model, Next, Overlay, Prompt},
+    render::{raster, Presenter},
+    text::Text,
+    view::{self, Frame, Interact},
+};
+use forma_recovery::Journal;
+use forma_text::Document;
+use std::{
+    error::Error,
+    fs::File,
+    io::BufWriter,
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc},
+    thread,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{Key, ModifiersState, NamedKey},
+    window::{CursorIcon, Window, WindowId},
+};
+
+type ResultBox<T> = Result<T, Box<dyn Error>>;
+enum Job {
+    Page(Arc<forma_text::PagedDocument>, u64, u64),
+    Open(PathBuf, bool),
+    Save(Document, Option<PathBuf>, bool),
+    Journal(Document, Arc<[u8]>, u64),
+    Clear(PathBuf),
+}
+struct Saved {
+    doc: Document,
+    base: Arc<[u8]>,
+    warning: Option<String>,
+}
+enum Complete {
+    Page(Result<Page, String>),
+    Open(Result<Loaded, String>),
+    Save(Result<Saved, String>),
+    Journal(u64, Result<(), String>),
+    Warning(String),
+}
+fn worker(rx: mpsc::Receiver<Job>, proxy: EventLoopProxy<Complete>) {
+    for job in rx {
+        let msg = match job {
+            Job::Page(f, top, at) => Complete::Page(Page::window(f, top, at)),
+            Job::Open(path, recover) => Complete::Open(model::load_file(&path, recover)),
+            Job::Save(mut doc, path, clear) => {
+                let old = doc.path().map(Path::to_owned);
+                let result = (|| -> Result<Saved, String> {
+                    let base = doc.to_bytes().map_err(|e| e.to_string())?.into();
+                    if let Some(path) = path {
+                        doc.save_as(path)
+                    } else {
+                        doc.save()
+                    }
+                    .map_err(|e| e.to_string())?;
+                    let warning = if clear {
+                        old.and_then(|p| {
+                            Journal::for_document(p)
+                                .and_then(|j| j.clear())
+                                .err()
+                                .map(|e| e.to_string())
+                        })
+                    } else {
+                        None
+                    };
+                    Ok(Saved { doc, base, warning })
+                })();
+                Complete::Save(result)
+            }
+            Job::Journal(doc, base, ver) => {
+                let result = (|| -> Result<(), String> {
+                    let p = doc.path().ok_or("missing file path")?;
+                    let j = Journal::for_document(p).map_err(|e| e.to_string())?;
+                    if doc.is_dirty() {
+                        let bytes = doc.to_bytes().map_err(|e| e.to_string())?;
+                        j.capture(&base, &bytes)
+                    } else {
+                        j.clear()
+                    }
+                    .map_err(|e| e.to_string())
+                })();
+                Complete::Journal(ver, result)
+            }
+            Job::Clear(p) => {
+                if let Err(e) = Journal::for_document(p).and_then(|j| j.clear()) {
+                    Complete::Warning(e.to_string())
+                } else {
+                    continue;
+                }
+            }
+        };
+        // Finish queued writes/clears even if the native event loop already exited.
+        let _ = proxy.send_event(msg);
+    }
+}
+/// Render the same Carbon scene without a display; no window or GPU is implied.
+/// Snapshot export does not replay recovery files or modify the source document.
+pub fn snapshot(
+    path: Option<&Path>,
+    out: &Path,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> ResultBox<()> {
+    if width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > 33_177_600
+        || !scale.is_finite()
+        || !(0.75..=3.).contains(&scale)
+    {
+        return Err("invalid snapshot size or scale".into());
+    }
+    let mut m = Model::new();
+    if let Some(p) = path {
+        m.load(model::load_file(p, false).map_err(|_| "could not open snapshot input")?);
+    }
+    let mut t = Text::new();
+    let mut interaction = Interact::default();
+    let f = view::build(&m, &mut interaction, &mut t, width, height, scale);
+    let mut pixels = vec![0u32; (u64::from(width) * u64::from(height)) as usize];
+    raster(&f.scene, &t.atlas, &mut pixels);
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for p in pixels {
+        rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+    }
+    // Avoid clobbering source or an existing unrelated file via an export.
+    let mut encoder = png::Encoder::new(
+        BufWriter::new(
+            File::create_new(out).map_err(|_| "snapshot needs an unused writable destination")?,
+        ),
+        width,
+        height,
+    );
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|_| "could not start PNG output")?;
+    writer
+        .write_image_data(&rgb)
+        .map_err(|_| "could not write image pixels")?;
+    writer.finish().map_err(|_| "could not finish PNG output")?;
+    Ok(())
+}
+pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
+    let events = EventLoop::<Complete>::with_user_event()
+        .build()
+        .map_err(|_| "cannot start the native window loop; check the display session")?;
+    events.set_control_flow(ControlFlow::Wait);
+    let (tx, rx) = mpsc::sync_channel(6);
+    let proxy = events.create_proxy();
+    let io = thread::Builder::new()
+        .name("forma-file-io".into())
+        .spawn(move || worker(rx, proxy))
+        .map_err(|_| "cannot start the file worker")?;
+    let mut app = Shell::new(tx, path);
+    let result = events.run_app(&mut app);
+    let error = app.fatal.take();
+    drop(app);
+    io.join()
+        .map_err(|_| "file worker terminated unexpectedly")?;
+    result.map_err(|_| "native event loop failed")?;
+    if let Some(e) = error {
+        Err(e.into())
+    } else {
+        Ok(())
+    }
+}
+struct Shell {
+    m: Model,
+    t: Option<Text>,
+    interaction: Interact,
+    window: Option<Arc<Window>>,
+    renderer: Option<Presenter>,
+    frame: Option<Frame>,
+    initial: Option<PathBuf>,
+    jobs: mpsc::SyncSender<Job>,
+    clear_after_open: Option<PathBuf>,
+    journal_pending: bool,
+    page_pending: bool,
+    copy_after_page: bool,
+    mods: ModifiersState,
+    drag: bool,
+    scroll_drag: bool,
+    clipboard: Option<arboard::Clipboard>,
+    forced_scale: Option<f32>,
+    anim_at: Option<Instant>,
+    fatal: Option<String>,
+    pixel_scroll: f32,
+}
+impl Shell {
+    fn new(jobs: mpsc::SyncSender<Job>, path: Option<PathBuf>) -> Self {
+        Self {
+            m: Model::new(),
+            t: None,
+            interaction: Default::default(),
+            window: None,
+            renderer: None,
+            frame: None,
+            initial: path,
+            jobs,
+            clear_after_open: None,
+            journal_pending: false,
+            page_pending: false,
+            copy_after_page: false,
+            mods: ModifiersState::empty(),
+            drag: false,
+            scroll_drag: false,
+            clipboard: None,
+            forced_scale: std::env::var("FORMA_SCALE")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && (0.75..=3.).contains(v)),
+            anim_at: None,
+            fatal: None,
+            pixel_scroll: 0.,
+        }
+    }
+    fn scale(&self) -> f32 {
+        self.forced_scale
+            .unwrap_or_else(|| self.window.as_ref().map_or(1., |v| v.scale_factor() as f32))
+    }
+    fn layout(&self) -> Layout {
+        let scale = self.scale();
+        let (w, h) = self.window.as_ref().map_or((1180, 720), |w| {
+            (w.inner_size().width, w.inner_size().height)
+        });
+        Layout::new(
+            w as f32 / scale,
+            h as f32 / scale,
+            self.m.sidebar,
+            self.m.doc.line_count(),
+        )
+    }
+    fn notify(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+    fn title(&self) {
+        if let Some(w) = &self.window {
+            let name = self.m.title();
+            let star = if self.m.doc.is_dirty() { "*" } else { "" };
+            w.set_title(&format!("{name}{star} · Forma IDE"));
+        }
+    }
+    fn submit(&mut self, job: Job) -> bool {
+        match self.jobs.try_send(job) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.m.err(self.m.lang.t(
+                    "File queue is busy, try again",
+                    "Очередь файлов занята, повторите действие",
+                    "文件队列繁忙，请重试",
+                ));
+                false
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.m.err("File worker stopped");
+                false
+            }
+        }
+    }
+    fn start_next(&mut self, this: Next, el: &ActiveEventLoop, discard: bool) {
+        if self.m.busy {
+            self.m.err(self.m.lang.t(
+                "A file operation is still running",
+                "Дождитесь окончания операции с файлом",
+                "文件操作仍在进行",
+            ));
+            return;
+        }
+        if self.m.doc.is_dirty() && !discard {
+            self.m.overlay = Some(Overlay::Confirm(this));
+            self.interaction.focus = Some(Cmd::Cancel);
+            return;
+        }
+        let old = if discard && self.m.journal_ok {
+            self.m.doc.path().map(Path::to_owned)
+        } else {
+            None
+        };
+        self.m.overlay = None;
+        self.interaction.focus = None;
+        self.m.preedit.clear();
+        match this {
+            Next::Open(p) => {
+                // Keep the old buffer and its journal until the replacement
+                // has opened. Explicitly reopening the same dirty path with
+                // Discard must not replay the just-discarded recovery.
+                let same = old.as_ref().is_some_and(|v| v == &p);
+                if self.submit(Job::Open(p, !same)) {
+                    self.clear_after_open = old;
+                    self.m.busy = true;
+                    self.m.open_pending = true;
+                    self.m.notice = None;
+                }
+            }
+            Next::New => {
+                if let Some(p) = old {
+                    self.submit(Job::Clear(p));
+                }
+                self.m.fresh();
+            }
+            Next::Exit => {
+                if let Some(p) = old {
+                    self.submit(Job::Clear(p));
+                }
+                el.exit();
+            }
+        }
+    }
+    fn save(&mut self, to: Option<PathBuf>) {
+        if self.m.busy {
+            return;
+        }
+        if to.is_none() && self.m.doc.path().is_none() {
+            self.prompt(Prompt::SaveAs);
+            return;
+        }
+        if self.submit(Job::Save(self.m.doc.clone(), to, self.m.journal_ok)) {
+            self.m.busy = true;
+            self.m.notice = None;
+        }
+    }
+    fn seek_page(&mut self, target: u64, anchor_top: bool) {
+        if self.m.busy {
+            return;
+        }
+        let layout = self.layout();
+        let Some(p) = self.m.page.as_mut() else {
+            return;
+        };
+        let at = target.min(p.len().saturating_sub(1));
+        let g = Grid::new(layout, self.m.zoom, p.len());
+        let top = g.view_for(p.top, at, anchor_top);
+        if p.set_cached(top, at, g.count()) {
+            self.m.notice = None;
+            self.notify();
+            return;
+        }
+        let file = p.file.clone();
+        if self.submit(Job::Page(file, top, at)) {
+            self.m.busy = true;
+            self.page_pending = true;
+            self.m.notice = None;
+        }
+    }
+    fn relative_page(&mut self, delta: i64) {
+        if let Some(p) = &self.m.page {
+            let at = p.selected.saturating_add_signed(delta);
+            self.seek_page(at, false);
+        }
+    }
+    fn copy_byte(&mut self) {
+        if let Some(b) = self.m.page.as_ref().and_then(|p| p.byte(p.selected)) {
+            if let Err(e) = self
+                .clipboard()
+                .and_then(|c| c.set_text(format!("{b:02X}")).map_err(|e| e.to_string()))
+            {
+                self.m.err(e);
+            }
+        }
+    }
+    fn prompt(&mut self, p: Prompt) {
+        self.m.preedit.clear();
+        self.interaction.focus = None;
+        self.m.overlay = Some(Overlay::Prompt(p, Field::default()));
+    }
+    fn command(&mut self, c: Cmd, el: &ActiveEventLoop) {
+        if !self.m.can(c) {
+            return;
+        }
+        use Cmd::*;
+        match c {
+            New => self.start_next(Next::New, el, false),
+            Open => self.prompt(Prompt::Open),
+            Save => self.save(None),
+            SaveAs => self.prompt(Prompt::SaveAs),
+            Undo => self.m.history(true),
+            Redo => self.m.history(false),
+            Find => self.prompt(Prompt::Find),
+            ByteGoto => self.prompt(Prompt::ByteOffset),
+            BytePrev | ByteNext => {
+                if let Some(p) = &self.m.page {
+                    let count = Grid::new(self.layout(), self.m.zoom, p.len()).count() as i64;
+                    self.relative_page(if c == BytePrev { -count } else { count });
+                }
+            }
+            Sidebar => self.m.sidebar = !self.m.sidebar,
+            Palette | FileMenu | EditMenu | ViewMenu => {
+                let k = match c {
+                    FileMenu => Menu::File,
+                    EditMenu => Menu::Edit,
+                    ViewMenu => Menu::View,
+                    _ => Menu::All,
+                };
+                self.m.overlay = Some(Overlay::Menu(k, 0));
+                self.interaction.focus = None;
+            }
+            ZoomIn => self.m.zoom = (self.m.zoom + 0.125).min(2.5),
+            ZoomOut => self.m.zoom = (self.m.zoom - 0.125).max(0.75),
+            ZoomReset => self.m.zoom = 1.,
+            Language => self.m.lang = self.m.lang.next(),
+            Motion => {
+                self.m.reduced = !self.m.reduced;
+                self.m.notice = Some((
+                    if self.m.reduced {
+                        self.m.lang.t(
+                            "Reduced motion enabled",
+                            "Анимация отключена",
+                            "已启用减少动态效果",
+                        )
+                    } else {
+                        self.m
+                            .lang
+                            .t("Motion enabled", "Анимация включена", "已启用动态效果")
+                    }
+                    .into(),
+                    false,
+                ));
+            }
+            Close => self.start_next(Next::Exit, el, false),
+            OpenFile(idx) => {
+                if let Some(p) = self.m.files.get(idx).cloned() {
+                    if Some(p.as_path()) != self.m.path() {
+                        self.start_next(Next::Open(p), el, false);
+                    }
+                }
+            }
+            Cancel => {
+                self.m.overlay = None;
+                self.m.preedit.clear();
+                self.interaction.focus = None;
+            }
+            Discard => {
+                if let Some(Overlay::Confirm(n)) = self.m.overlay.take() {
+                    self.start_next(n, el, true);
+                }
+            }
+            MenuRow(n) => {
+                if let Some(Overlay::Menu(menu, _)) = self.m.overlay.as_ref() {
+                    if let Some(cmd) = menu.commands().get(n).copied() {
+                        if self.m.can(cmd) {
+                            self.m.overlay = None;
+                            self.interaction.focus = None;
+                            self.command(cmd, el);
+                        }
+                    }
+                }
+            }
+            Submit => {
+                match self.m.overlay.take() {
+                    Some(Overlay::Prompt(kind, field)) => {
+                        self.m.preedit.clear();
+                        if field.value.is_empty() {
+                            self.prompt(kind);
+                            return;
+                        }
+                        match kind {
+                            Prompt::Open => {
+                                self.start_next(Next::Open(PathBuf::from(field.value)), el, false)
+                            }
+                            Prompt::SaveAs => self.save(Some(PathBuf::from(field.value))),
+                            Prompt::Find => self.m.find(&field.value),
+                            Prompt::ByteOffset => {
+                                if let Some(p) = &self.m.page {
+                                    match bytes::parse_address(&field.value, p.len()) {
+                                        Ok(at) => self.seek_page(at, true),
+                                        Err(()) => {
+                                            self.m.err(self.m.lang.t(
+                                                "Offset must be inside the file",
+                                                "Смещение должно быть внутри файла",
+                                                "偏移必须在文件范围内",
+                                            ));
+                                            self.m.overlay = Some(Overlay::Prompt(kind, field));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Overlay::Confirm(_)) => {}
+                    Some(Overlay::Menu(k, n)) => {
+                        if let Some(cmd) = k.commands().get(n) {
+                            self.command(*cmd, el);
+                        }
+                    }
+                    None => {}
+                }
+                self.interaction.focus = None;
+            }
+        }
+        let l = self.layout();
+        self.m.reveal(l);
+        self.title();
+        self.notify();
+    }
+    fn clipboard(&mut self) -> Result<&mut arboard::Clipboard, String> {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+        }
+        self.clipboard
+            .as_mut()
+            .ok_or_else(|| "clipboard unavailable".into())
+    }
+    fn clip_key(&mut self, k: &str) -> bool {
+        if !matches!(k, "x" | "v" | "c" | "a") {
+            return false;
+        }
+        let field = matches!(self.m.overlay, Some(Overlay::Prompt(..)));
+        if !field && self.m.overlay.is_some() {
+            return false;
+        }
+        if !field && self.m.page.is_some() {
+            if k == "c" {
+                if self.page_pending {
+                    self.copy_after_page = true;
+                } else {
+                    self.copy_byte();
+                }
+            }
+            return true;
+        }
+        if k == "v" {
+            match self
+                .clipboard()
+                .and_then(|c| c.get_text().map_err(|e| e.to_string()))
+            {
+                Ok(v) => self.input(&v),
+                Err(e) => self.m.err(e),
+            }
+        } else if k == "a" {
+            if let Some(Overlay::Prompt(_, f)) = &mut self.m.overlay {
+                f.anchor = 0;
+                f.cursor = f.value.len();
+            } else {
+                self.m.anchor = 0;
+                self.m.cursor = self.m.doc.len_bytes();
+            }
+        } else {
+            let value = if let Some(Overlay::Prompt(_, f)) = &self.m.overlay {
+                Some(f.value[f.range()].to_owned())
+            } else {
+                self.m.doc.slice(self.m.range()).ok()
+            };
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                match self
+                    .clipboard()
+                    .and_then(|c| c.set_text(v).map_err(|e| e.to_string()))
+                {
+                    Ok(()) if k == "x" => self.input(""),
+                    Err(e) => self.m.err(e),
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+    fn input(&mut self, s: &str) {
+        self.interaction.focus = None;
+        match &mut self.m.overlay {
+            Some(Overlay::Prompt(_, f)) => f.insert(s),
+            Some(_) => {}
+            None => self.m.insert(s),
+        }
+    }
+    fn cycle_focus(&mut self, back: bool) {
+        if let Some(f) = &self.frame {
+            let cmds: Vec<_> = f.hits.iter().filter(|h| h.enabled).map(|h| h.cmd).collect();
+            let index = self
+                .interaction
+                .focus
+                .and_then(|c| cmds.iter().position(|v| *v == c));
+            self.interaction.focus = if back {
+                match index {
+                    Some(0) => None,
+                    Some(i) => cmds.get(i - 1).copied(),
+                    None => cmds.last().copied(),
+                }
+            } else {
+                match index {
+                    Some(i) => cmds.get(i + 1).copied(),
+                    None => cmds.first().copied(),
+                }
+            };
+        }
+    }
+    fn key(&mut self, e: KeyEvent, el: &ActiveEventLoop) {
+        if e.state != ElementState::Pressed {
+            return;
+        }
+        let shift = self.mods.shift_key();
+        let cmd = if cfg!(target_os = "macos") {
+            self.mods.super_key()
+        } else {
+            self.mods.control_key() && !self.mods.alt_key()
+        };
+        let k = e.logical_key.as_ref();
+        if k == Key::Named(NamedKey::Escape) {
+            self.command(Cmd::Cancel, el);
+            return;
+        }
+        if !self.m.preedit.is_empty() {
+            return;
+        }
+        if k == Key::Named(NamedKey::F6) {
+            self.cycle_focus(shift);
+            self.notify();
+            return;
+        }
+        if k == Key::Named(NamedKey::F1) {
+            self.command(Cmd::Palette, el);
+            return;
+        }
+        if let Key::Character(ch) = k {
+            if cmd {
+                let key = ch.to_lowercase();
+                if self.clip_key(&key) {
+                    return;
+                }
+                if self.m.overlay.is_some() {
+                    return;
+                }
+                let c = match key.as_str() {
+                    "o" => Some(Cmd::Open),
+                    "s" if shift => Some(Cmd::SaveAs),
+                    "s" => Some(Cmd::Save),
+                    "n" => Some(Cmd::New),
+                    "b" => Some(Cmd::Sidebar),
+                    "z" if shift => Some(Cmd::Redo),
+                    "z" => Some(Cmd::Undo),
+                    "y" => Some(Cmd::Redo),
+                    "f" => Some(Cmd::Find),
+                    "g" => Some(Cmd::ByteGoto),
+                    "k" => Some(Cmd::Palette),
+                    "q" => Some(Cmd::Close),
+                    "+" | "=" => Some(Cmd::ZoomIn),
+                    "-" => Some(Cmd::ZoomOut),
+                    "0" => Some(Cmd::ZoomReset),
+                    _ => None,
+                };
+                if let Some(c) = c {
+                    self.command(c, el);
+                }
+                return;
+            }
+        }
+        if let Some(Overlay::Menu(menu, n)) = &mut self.m.overlay {
+            match k {
+                Key::Named(NamedKey::ArrowDown | NamedKey::Tab) => {
+                    let l = menu.commands().len();
+                    *n = if shift {
+                        (*n + l - 1) % l
+                    } else {
+                        (*n + 1) % l
+                    };
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    let l = menu.commands().len();
+                    *n = (*n + l - 1) % l;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let n = *n;
+                    self.command(Cmd::MenuRow(n), el);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(self.m.overlay, Some(Overlay::Confirm(_))) {
+            match k {
+                Key::Named(NamedKey::Tab | NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                    self.interaction.focus = Some(if self.interaction.focus == Some(Cmd::Discard) {
+                        Cmd::Cancel
+                    } else {
+                        Cmd::Discard
+                    })
+                }
+                Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                    self.command(self.interaction.focus.unwrap_or(Cmd::Cancel), el)
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(c) = self.interaction.focus {
+            if matches!(k, Key::Named(NamedKey::Enter | NamedKey::Space)) {
+                self.interaction.focus = None;
+                self.command(c, el);
+                return;
+            }
+        }
+        if let Some(Overlay::Prompt(_, f)) = &mut self.m.overlay {
+            match k {
+                Key::Named(NamedKey::Enter) => self.command(Cmd::Submit, el),
+                Key::Named(NamedKey::Backspace) => f.backspace(true),
+                Key::Named(NamedKey::Delete) => f.backspace(false),
+                Key::Named(NamedKey::ArrowLeft) => f.go(f.left(), shift),
+                Key::Named(NamedKey::ArrowRight) => f.go(f.right(), shift),
+                Key::Named(NamedKey::Home) => f.go(0, shift),
+                Key::Named(NamedKey::End) => f.go(f.value.len(), shift),
+                _ if !cmd => {
+                    if let Some(s) = e
+                        .text
+                        .as_deref()
+                        .filter(|s| !s.chars().any(char::is_control))
+                    {
+                        f.insert(s);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(p) = &self.m.page {
+            let g = Grid::new(self.layout(), self.m.zoom, p.len());
+            match k {
+                Key::Named(NamedKey::Home) => self.seek_page(0, false),
+                Key::Named(NamedKey::End) => self.seek_page(p.len().saturating_sub(1), false),
+                Key::Named(NamedKey::ArrowLeft) => self.relative_page(-1),
+                Key::Named(NamedKey::ArrowRight) => self.relative_page(1),
+                Key::Named(NamedKey::ArrowUp) => self.relative_page(-(g.cols as i64)),
+                Key::Named(NamedKey::ArrowDown) => self.relative_page(g.cols as i64),
+                Key::Named(NamedKey::PageUp) => self.command(Cmd::BytePrev, el),
+                Key::Named(NamedKey::PageDown) => self.command(Cmd::ByteNext, el),
+                _ => {}
+            }
+            return;
+        }
+        match k {
+            Key::Named(NamedKey::ArrowLeft) => self.m.move_h(true, shift),
+            Key::Named(NamedKey::ArrowRight) => self.m.move_h(false, shift),
+            Key::Named(NamedKey::ArrowUp) => self.m.move_v(-1, shift),
+            Key::Named(NamedKey::ArrowDown) => self.m.move_v(1, shift),
+            Key::Named(NamedKey::PageUp) => self
+                .m
+                .move_v(-(self.layout().rows(self.m.zoom) as i64).max(1), shift),
+            Key::Named(NamedKey::PageDown) => {
+                self.m.move_v(self.layout().rows(self.m.zoom) as i64, shift)
+            }
+            Key::Named(NamedKey::Home) => self.m.home_end(false, cmd, shift),
+            Key::Named(NamedKey::End) => self.m.home_end(true, cmd, shift),
+            Key::Named(NamedKey::Backspace) => self.m.erase(true),
+            Key::Named(NamedKey::Delete) => self.m.erase(false),
+            Key::Named(NamedKey::Enter) => self.input("\n"),
+            Key::Named(NamedKey::Tab) if !shift => self.input("\t"),
+            _ if !cmd && !self.mods.super_key() => {
+                if let Some(s) = e
+                    .text
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                {
+                    self.input(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn pointer_move(&mut self, x: f32, y: f32) {
+        self.interaction.pointer = (x, y);
+        if self.scroll_drag {
+            self.scroll_to(y);
+        } else if self.drag {
+            if let Some((r, c)) = self.frame.as_ref().and_then(|f| f.position(x, y)) {
+                if let Some(p) = self.m.doc.offset_at(r, c) {
+                    self.m.select_to(p, true);
+                }
+            }
+        }
+        let icon = if self.frame.as_ref().and_then(|f| f.hit((x, y))).is_some() {
+            CursorIcon::Pointer
+        } else if self.m.overlay.is_none() && self.layout().editor.contains(x, y) {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
+        };
+        if let Some(w) = &self.window {
+            w.set_cursor(icon);
+        }
+        self.notify();
+    }
+    fn scroll_to(&mut self, y: f32) {
+        let l = self.layout();
+        let max = self.m.doc.line_count().saturating_sub(
+            (l.editor.h / (crate::theme::LINE * self.m.zoom))
+                .floor()
+                .max(1.) as u64,
+        );
+        self.m.first_row = (f64::from(((y - l.editor.y) / l.editor.h.max(1.)).clamp(0., 1.))
+            * max as f64)
+            .round() as u64;
+    }
+    fn pointer(&mut self, state: ElementState, el: &ActiveEventLoop) {
+        let p = self.interaction.pointer;
+        let hit = self.frame.as_ref().and_then(|f| f.hit(p));
+        if state == ElementState::Pressed {
+            self.interaction.focus = None;
+            self.interaction.pressed = hit.filter(|h| h.enabled).map(|h| h.cmd);
+            if hit.is_none() && self.m.overlay.is_none() && self.m.page.is_some() {
+                if let Some(address) = self.frame.as_ref().and_then(|f| {
+                    f.byte_cells
+                        .iter()
+                        .find(|(r, _)| r.contains(p.0, p.1))
+                        .map(|(_, a)| *a)
+                }) {
+                    self.seek_page(address, false);
+                }
+            } else if hit.is_none() && self.m.overlay.is_none() {
+                let l = self.layout();
+                if l.editor.contains(p.0, p.1)
+                    && p.0 >= l.editor.right() - 11.
+                    && self.m.doc.line_count() > l.rows(self.m.zoom) as u64
+                {
+                    self.scroll_drag = true;
+                    self.scroll_to(p.1);
+                } else if let Some((r, c)) = self.frame.as_ref().and_then(|f| f.position(p.0, p.1))
+                {
+                    if let Some(pos) = self.m.doc.offset_at(r, c) {
+                        self.m.select_to(pos, self.mods.shift_key());
+                        self.drag = true;
+                    }
+                }
+            }
+        } else {
+            self.drag = false;
+            self.scroll_drag = false;
+            let pressed = self.interaction.pressed.take();
+            if let Some(cmd) = pressed {
+                if hit.is_some_and(|h| h.cmd == cmd && h.enabled) {
+                    self.command(cmd, el);
+                }
+            }
+        }
+        self.notify();
+    }
+    fn redraw(&mut self, el: &ActiveEventLoop) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let scale = self.scale();
+        let Some(text) = &mut self.t else { return };
+        let f = view::build(
+            &self.m,
+            &mut self.interaction,
+            text,
+            size.width,
+            size.height,
+            scale,
+        );
+        let c = f.caret.scaled(scale);
+        window.set_ime_cursor_area(
+            PhysicalPosition::new(c.x.round() as i32, c.y.round() as i32),
+            PhysicalSize::new(c.w.max(1.) as u32, c.h.max(1.) as u32),
+        );
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if renderer.present(&f.scene, text, &window).is_err() {
+            if matches!(renderer, Presenter::Gpu(_)) {
+                eprintln!("forma: GPU presentation unavailable: switching to software rendering");
+                self.renderer = None;
+                match Presenter::cpu(window.clone()) {
+                    Ok(mut v) => match v.present(&f.scene, text, &window) {
+                        Ok(()) => self.renderer = Some(v),
+                        Err(_) => {
+                            self.fatal = Some("software presentation unavailable".into());
+                            el.exit();
+                        }
+                    },
+                    Err(_) => {
+                        self.fatal = Some("software presentation unavailable".into());
+                        el.exit();
+                    }
+                }
+            } else {
+                self.fatal = Some("software presentation unavailable".into());
+                el.exit();
+            }
+        }
+        self.anim_at = f
+            .animating
+            .then(|| Instant::now() + Duration::from_millis(12));
+        self.frame = Some(f);
+    }
+}
+impl ApplicationHandler<Complete> for Shell {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Forma IDE")
+            .with_inner_size(LogicalSize::new(1180., 740.))
+            .with_min_inner_size(LogicalSize::new(280., 200.));
+        let result = (|| -> ResultBox<()> {
+            let window = Arc::new(el.create_window(attrs)?);
+            window.set_ime_allowed(true);
+            self.renderer = Some(Presenter::new(window.clone())?);
+            self.window = Some(window);
+            self.t = Some(Text::new());
+            Ok(())
+        })();
+        if result.is_err() {
+            self.fatal = Some("native window or graphics initialization failed".into());
+            el.exit();
+            return;
+        }
+        if let Some(p) = self.initial.take() {
+            self.start_next(Next::Open(p), el, false);
+        }
+        self.title();
+        self.notify();
+    }
+    fn user_event(&mut self, _: &ActiveEventLoop, msg: Complete) {
+        match msg {
+            Complete::Open(v) => {
+                self.m.busy = false;
+                self.m.open_pending = false;
+                let old = self.clear_after_open.take();
+                match v {
+                    Ok(v) => {
+                        self.m.load(v);
+                        if let Some(p) = old {
+                            self.submit(Job::Clear(p));
+                        }
+                    }
+                    Err(e) => self.m.err(e),
+                }
+            }
+            Complete::Save(v) => {
+                self.m.busy = false;
+                match v {
+                    Ok(v) => {
+                        if self.m.doc.adopt_saved_baseline(&v.doc) {
+                            self.m.base = v.base;
+                            if let Some(p) = self.m.doc.path().map(Path::to_owned) {
+                                if !self.m.files.contains(&p) {
+                                    self.m.files = vec![p];
+                                }
+                            }
+                            self.m.journal_at = (self.m.journal_ok && self.m.doc.is_dirty())
+                                .then(|| Instant::now() + Duration::from_millis(25));
+                            self.m.notice = v.warning.map(|e| (e, true));
+                        } else {
+                            self.m
+                                .err("The saved document no longer matches this buffer");
+                        }
+                    }
+                    Err(e) => self.m.err(e),
+                }
+            }
+            Complete::Journal(ver, v) => {
+                self.journal_pending = false;
+                if self.m.generation == ver {
+                    if let Err(e) = v {
+                        self.m.err(e);
+                    }
+                }
+            }
+            Complete::Page(v) => {
+                self.m.busy = false;
+                self.page_pending = false;
+                match v {
+                    Ok(p) => {
+                        self.m.page = Some(p);
+                        if self.copy_after_page {
+                            self.copy_byte();
+                        }
+                    }
+                    Err(e) => self.m.err(e),
+                }
+                self.copy_after_page = false;
+            }
+            Complete::Warning(v) => self.m.err(v),
+        }
+        self.title();
+        self.notify();
+    }
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.window.as_ref().is_none_or(|w| w.id() != id) {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                self.start_next(Next::Exit, el, false);
+                self.notify();
+            }
+            WindowEvent::Destroyed => el.exit(),
+            WindowEvent::RedrawRequested => self.redraw(el),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.notify(),
+            WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
+            WindowEvent::Focused(false) => {
+                self.mods = ModifiersState::empty();
+                self.m.preedit.clear();
+                self.drag = false;
+                self.scroll_drag = false;
+                self.interaction.pressed = None;
+                self.notify();
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                self.key(event, el);
+                if self.m.overlay.is_none() {
+                    let l = self.layout();
+                    self.m.reveal(l);
+                }
+                self.title();
+                self.notify();
+            }
+            WindowEvent::Ime(Ime::Commit(s)) => {
+                self.m.preedit.clear();
+                self.input(&s);
+                let l = self.layout();
+                self.m.reveal(l);
+                self.title();
+                self.notify();
+            }
+            WindowEvent::Ime(Ime::Preedit(s, _)) => {
+                self.m.preedit = s;
+                self.notify();
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.m.preedit.clear();
+                self.notify();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let s = self.scale();
+                self.pointer_move(position.x as f32 / s, position.y as f32 / s);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.interaction.pointer = (-100., -100.);
+                self.notify();
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => self.pointer(state, el),
+            WindowEvent::MouseWheel { delta, .. } if self.m.overlay.is_none() => {
+                let (dx, rows) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x * 3., y * 3.),
+                    MouseScrollDelta::PixelDelta(p) => (
+                        p.x as f32 / (9. * self.scale()),
+                        p.y as f32 / (crate::theme::LINE * self.m.zoom * self.scale()),
+                    ),
+                };
+                self.pixel_scroll -= rows;
+                let step = self.pixel_scroll.trunc() as i64;
+                self.pixel_scroll -= step as f32;
+                if let Some(p) = &self.m.page {
+                    let g = Grid::new(self.layout(), self.m.zoom, p.len());
+                    self.relative_page(step.saturating_mul(g.cols as i64));
+                    self.notify();
+                    return;
+                }
+                let l = self.layout();
+                let max = self.m.doc.line_count().saturating_sub(
+                    (l.editor.h / (crate::theme::LINE * self.m.zoom))
+                        .floor()
+                        .max(1.) as u64,
+                );
+                self.m.first_row = self.m.first_row.saturating_add_signed(step).min(max);
+                self.m.first_col = self
+                    .m
+                    .first_col
+                    .saturating_add_signed(-(dx.round() as i64))
+                    .min(self.m.doc.len_bytes());
+                self.notify();
+            }
+            WindowEvent::DroppedFile(p) => {
+                self.start_next(Next::Open(p), el, false);
+                self.notify();
+            }
+            _ => {}
+        }
+    }
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let now = Instant::now();
+        if !self.journal_pending && !self.m.busy && self.m.journal_at.is_some_and(|d| now >= d) {
+            self.m.journal_at = None;
+            if self.m.journal_ok && self.m.doc.path().is_some() {
+                if self.submit(Job::Journal(
+                    self.m.doc.clone(),
+                    self.m.base.clone(),
+                    self.m.generation,
+                )) {
+                    self.journal_pending = true;
+                } else {
+                    self.m.journal_at = Some(now + Duration::from_millis(180));
+                }
+            }
+        }
+        if self.anim_at.is_some_and(|d| now >= d) {
+            self.anim_at = None;
+            self.notify();
+        }
+        let journal = if self.journal_pending || self.m.busy {
+            None
+        } else {
+            self.m.journal_at
+        };
+        let next = journal.into_iter().chain(self.anim_at).min();
+        el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}

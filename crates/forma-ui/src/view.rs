@@ -1,0 +1,1359 @@
+use crate::{
+    layout::{Layout, Rect},
+    model::{Cmd, Lang, Menu, Model, Overlay, Prompt},
+    scene::{icon, Icon, Scene},
+    text::{rust_spans, Face, Run, Text},
+    theme::*,
+};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub rect: Rect,
+    pub cmd: Cmd,
+    pub enabled: bool,
+}
+pub struct Row {
+    pub rect: Rect,
+    pub x: f32,
+    pub row: u64,
+    pub col: u64,
+    pub run: Rc<Run>,
+}
+pub struct Frame {
+    pub byte_cells: Vec<(Rect, u64)>,
+    pub scene: Scene,
+    pub layout: Layout,
+    pub hits: Vec<Hit>,
+    pub rows: Vec<Row>,
+    pub caret: Rect,
+    pub animating: bool,
+}
+impl Frame {
+    pub fn hit(&self, p: (f32, f32)) -> Option<Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .copied()
+            .find(|h| h.rect.contains(p.0, p.1))
+    }
+    pub fn position(&self, x: f32, y: f32) -> Option<(u64, u64)> {
+        if !self.layout.editor.contains(x, y) {
+            return None;
+        }
+        let r = self
+            .rows
+            .iter()
+            .find(|r| r.rect.contains(x, y))
+            .or_else(|| self.rows.last())?;
+        Some((r.row, r.col + r.run.hit((x - r.x) * self.scene.scale)))
+    }
+}
+#[derive(Default)]
+struct Spring {
+    amount: f32,
+    velocity: f32,
+}
+pub struct Interact {
+    pub pointer: (f32, f32),
+    pub pressed: Option<Cmd>,
+    pub focus: Option<Cmd>,
+    springs: HashMap<Cmd, Spring>,
+    previous: Instant,
+}
+impl Default for Interact {
+    fn default() -> Self {
+        Self {
+            pointer: (-100., -100.),
+            pressed: None,
+            focus: None,
+            springs: HashMap::new(),
+            previous: Instant::now(),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum Style {
+    Plain,
+    Button,
+    Active,
+}
+#[allow(clippy::too_many_arguments)]
+fn button(
+    f: &mut Frame,
+    m: &Model,
+    i: &mut Interact,
+    delta: f32,
+    r: Rect,
+    c: Cmd,
+    style: Style,
+    block: bool,
+) -> Rect {
+    let enabled = m.can(c);
+    let hover = !block && enabled && r.contains(i.pointer.0, i.pointer.1);
+    let pressed = hover && i.pressed == Some(c);
+    f.hits.push(Hit {
+        rect: r,
+        cmd: c,
+        enabled,
+    });
+    let target = if pressed {
+        -0.032
+    } else if hover {
+        0.018
+    } else {
+        0.
+    };
+    let sp = i.springs.entry(c).or_default();
+    if m.reduced {
+        sp.amount = 0.;
+        sp.velocity = 0.;
+    } else {
+        let steps = (delta / 0.008).ceil().max(1.) as usize;
+        let dt = delta / steps as f32;
+        for _ in 0..steps {
+            let force = (target - sp.amount) * 690. - sp.velocity * 39.;
+            sp.velocity += force * dt;
+            sp.amount += sp.velocity * dt;
+        }
+        let unsettled = (sp.amount - target).abs() > 0.0004 || sp.velocity.abs() > 0.008;
+        if unsettled {
+            f.animating = true;
+        } else {
+            sp.amount = target;
+            sp.velocity = 0.;
+        }
+    }
+    let body = r.inset(-r.w * sp.amount / 2., -r.h * sp.amount / 2.);
+    if hover && !pressed && !m.reduced {
+        f.scene.box_(
+            Rect::new(body.x, body.y + 1.5, body.w, body.h),
+            5.,
+            Ink(0, 0, 0, 50),
+        );
+    }
+    let (fill, edge) = if pressed {
+        (PRESS, EDGE)
+    } else if hover {
+        (HOVER, EDGE)
+    } else {
+        match style {
+            Style::Button => (RAISED, BORDER),
+            Style::Active => (HOVER, BORDER),
+            Style::Plain => (BACK, BACK),
+        }
+    };
+    if hover || !matches!(style, Style::Plain) {
+        f.scene.border(body, 5., 1., edge, fill);
+    }
+    if !block && i.focus == Some(c) {
+        let v = body.inset(1., 1.);
+        for (a, b) in [
+            ([v.x + 2., v.y], [v.right() - 2., v.y]),
+            (
+                [v.x + 2., v.bottom() - 1.],
+                [v.right() - 2., v.bottom() - 1.],
+            ),
+            ([v.x, v.y + 2.], [v.x, v.bottom() - 2.]),
+            (
+                [v.right() - 1., v.y + 2.],
+                [v.right() - 1., v.bottom() - 2.],
+            ),
+        ] {
+            f.scene.line(a, b, 1.3, AMBER);
+        }
+    }
+    body
+}
+#[allow(clippy::too_many_arguments)]
+fn label(
+    t: &mut Text,
+    s: &mut Scene,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    txt: &str,
+    face: Face,
+    size: f32,
+    c: Ink,
+) -> f32 {
+    if w < 4. || h <= 0. {
+        return 0.;
+    }
+    let run = t.shape(txt, face, size, h, s.scale);
+    if run.width <= w * s.scale {
+        t.draw(s, x, y, &run, c, &[]);
+        return run.width / s.scale;
+    }
+    let dots = t.shape("…", face, size, h, s.scale);
+    if dots.width > w * s.scale {
+        return 0.;
+    }
+    let max = w * s.scale - dots.width;
+    let n = run
+        .carets
+        .iter()
+        .skip(1)
+        .take_while(|v| **v <= max)
+        .count()
+        .min(txt.chars().count());
+    let mut cut: String = txt.chars().take(n).collect();
+    cut.push('…');
+    let short = t.shape(&cut, face, size, h, s.scale);
+    t.draw(s, x, y, &short, c, &[]);
+    short.width / s.scale
+}
+fn ui(t: &mut Text, f: &mut Frame, r: Rect, v: &str, c: Ink) -> f32 {
+    label(t, &mut f.scene, r.x, r.y, r.w, r.h, v, Face::Ui, UI_SIZE, c)
+}
+fn bold(t: &mut Text, f: &mut Frame, r: Rect, v: &str, c: Ink) -> f32 {
+    label(
+        t,
+        &mut f.scene,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        v,
+        Face::Medium,
+        UI_SIZE,
+        c,
+    )
+}
+fn ico(f: &mut Frame, k: Icon, r: Rect, size: f32, c: Ink) {
+    icon(
+        &mut f.scene,
+        k,
+        Rect::new(r.x + (r.w - size) / 2., r.y + (r.h - size) / 2., size, size),
+        c,
+    );
+}
+fn file_ink(path: &std::path::Path) -> Ink {
+    match path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+    {
+        "rs" => RUST,
+        "toml" | "yaml" | "yml" => KEYWORD,
+        "md" | "txt" => TYPE,
+        "json" => STRING,
+        _ => SECONDARY,
+    }
+}
+fn file_icon(path: &std::path::Path) -> Icon {
+    match path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+    {
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "css" | "html" => Icon::Code,
+        _ => Icon::File,
+    }
+}
+fn syntax_name(m: &Model) -> &'static str {
+    if m.doc
+        .path()
+        .is_some_and(|p| p.extension().is_some_and(|e| e == "rs"))
+    {
+        "Rust"
+    } else {
+        m.lang.t("Plain text", "Текст", "纯文本")
+    }
+}
+fn section(f: &mut Frame, t: &mut Text, x: f32, y: f32, w: f32, name: &str) {
+    icon(
+        &mut f.scene,
+        Icon::Down,
+        Rect::new(x, y + 5., 14., 14.),
+        MUTED,
+    );
+    bold(t, f, Rect::new(x + 20., y, w - 22., 24.), name, SECONDARY);
+}
+fn rect_rule(s: &mut Scene, r: Rect, c: Ink) {
+    s.box_(r, 0., c);
+}
+pub fn build(m: &Model, i: &mut Interact, t: &mut Text, w: u32, h: u32, scale: f32) -> Frame {
+    t.begin();
+    let l = Layout::new(
+        w as f32 / scale,
+        h as f32 / scale,
+        m.sidebar,
+        m.doc.line_count(),
+    );
+    let mut f = Frame {
+        scene: Scene::new(w, h, scale),
+        layout: l,
+        hits: Vec::new(),
+        rows: Vec::new(),
+        byte_cells: Vec::new(),
+        caret: Rect::default(),
+        animating: false,
+    };
+    let now = Instant::now();
+    let dt = now
+        .duration_since(i.previous)
+        .as_secs_f32()
+        .clamp(0.001, 0.04);
+    i.previous = now;
+    let block = m.overlay.is_some();
+    let width = l.bounds.w;
+    let lang = m.lang;
+    f.scene.box_(l.bounds, 0., BACK);
+    f.scene.box_(l.toolbar, 0., TOOLBAR);
+    f.scene.box_(l.rail, 0., CHROME);
+    f.scene.box_(l.sidebar, 0., PANEL);
+    f.scene.box_(l.tab, 0., CHROME);
+    f.scene.box_(l.crumbs, 0., EDITOR);
+    f.scene.box_(l.editor, 0., EDITOR);
+    f.scene.box_(l.status, 0., STATUS);
+    // Keep platform window decorations. Never paint fake minimize/maximize.
+    icon(
+        &mut f.scene,
+        Icon::Brand,
+        Rect::new(13., 8., 25., 25.),
+        AMBER,
+    );
+    label(
+        t,
+        &mut f.scene,
+        46.,
+        0.,
+        94.,
+        l.toolbar.h,
+        "Forma IDE",
+        Face::Medium,
+        15.,
+        TEXT,
+    );
+    let brand_end = 132.;
+    if width > 650. {
+        rect_rule(&mut f.scene, Rect::new(brand_end, 12., 1., 18.), BORDER);
+        let mut x = brand_end + 10.;
+        for c in [Cmd::FileMenu, Cmd::EditMenu, Cmd::ViewMenu] {
+            let text = c.label(lang);
+            let cw = t.shape(text, Face::Ui, 13., 28., scale).width / scale + 18.;
+            let r = button(
+                &mut f,
+                m,
+                i,
+                dt,
+                Rect::new(x, 7., cw, 28.),
+                c,
+                Style::Plain,
+                block,
+            );
+            ui(
+                t,
+                &mut f,
+                Rect::new(r.x + 9., 7., cw - 12., 28.),
+                text,
+                SECONDARY,
+            );
+            x += cw + 2.;
+        }
+    }
+    let right = width - 12.;
+    let ps = if width >= 760. {
+        168.
+    } else if width >= 500. {
+        125.
+    } else {
+        32.
+    };
+    let show_save = width >= 400.;
+    let cmd_end = if show_save { right - 76. } else { right };
+    let pr = Rect::new(cmd_end - ps, 7., ps, 28.);
+    let pr = button(&mut f, m, i, dt, pr, Cmd::Palette, Style::Button, block);
+    icon(
+        &mut f.scene,
+        Icon::Keyboard,
+        Rect::new(pr.x + 8., pr.y + 6., 17., 17.),
+        MUTED,
+    );
+    if ps > 40. {
+        ui(
+            t,
+            &mut f,
+            Rect::new(pr.x + 32., pr.y, ps - 72., pr.h),
+            Cmd::Palette.label(lang),
+            SECONDARY,
+        );
+        label(
+            t,
+            &mut f.scene,
+            pr.right() - 26.,
+            pr.y,
+            21.,
+            pr.h,
+            "F1",
+            Face::Code,
+            11.,
+            MUTED,
+        );
+    }
+    if show_save {
+        for (x, c, k) in [
+            (right - 63., Cmd::Open, Icon::Folder),
+            (right - 30., Cmd::Save, Icon::Save),
+        ] {
+            let r = button(
+                &mut f,
+                m,
+                i,
+                dt,
+                Rect::new(x, 7., 30., 28.),
+                c,
+                Style::Plain,
+                block,
+            );
+            ico(&mut f, k, r, 17., if m.can(c) { SECONDARY } else { MUTED });
+        }
+    }
+    if l.rail.w > 0. {
+        for (y, c, k, active) in [
+            (l.rail.y + 10., Cmd::Sidebar, Icon::Panel, l.sidebar.w > 0.),
+            (l.rail.y + 52., Cmd::Find, Icon::Search, false),
+            (l.rail.bottom() - 45., Cmd::Language, Icon::Globe, false),
+        ] {
+            let r = Rect::new(5., y, 38., 36.);
+            if active {
+                f.scene.box_(r, 5., HIGHLIGHT);
+                f.scene.box_(Rect::new(0., y + 4., 3., 28.), 1., AMBER);
+            }
+            let r = button(&mut f, m, i, dt, r, c, Style::Plain, block);
+            ico(&mut f, k, r, 21., if active { AMBER } else { MUTED });
+        }
+        rect_rule(
+            &mut f.scene,
+            Rect::new(l.rail.right() - 1., l.rail.y, 1., l.rail.h),
+            BORDER,
+        );
+    }
+    if l.sidebar.w > 0. {
+        f.scene.clip(l.sidebar);
+        let sx = l.sidebar.x;
+        let sw = l.sidebar.w;
+        bold(
+            t,
+            &mut f,
+            Rect::new(sx + 16., l.sidebar.y + 1., sw - 40., 38.),
+            lang.t("Explorer", "Проводник", "资源管理器"),
+            TEXT,
+        );
+        rect_rule(
+            &mut f.scene,
+            Rect::new(sx, l.sidebar.y + 39., sw, 1.),
+            BORDER,
+        );
+        let root = m
+            .path()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| lang.t("Workspace", "Рабочая область", "工作区").into());
+        let y = l.sidebar.y + 49.;
+        section(&mut f, t, sx + 8., y, sw - 14., &root);
+        let top = y + 32.;
+        let max = ((l.sidebar.bottom() - 52. - top) / TREE_ROW)
+            .floor()
+            .max(0.) as usize;
+        let active_idx = m
+            .path()
+            .and_then(|p| m.files.iter().position(|v| v == p))
+            .unwrap_or(0);
+        let start = if max > 0 {
+            active_idx.saturating_sub(max - 1)
+        } else {
+            0
+        };
+        if m.files.is_empty() {
+            ui(
+                t,
+                &mut f,
+                Rect::new(sx + 26., top, sw - 38., 28.),
+                lang.t("No folder open", "Папка не открыта", "未打开文件夹"),
+                MUTED,
+            );
+        } else {
+            let count = m.files.len().saturating_sub(start).min(max);
+            rect_rule(
+                &mut f.scene,
+                Rect::new(
+                    sx + 18.,
+                    top + 2.,
+                    1.,
+                    (count as f32 * TREE_ROW - 4.).max(0.),
+                ),
+                GUIDE,
+            );
+            for (row, path) in m.files.iter().skip(start).take(max).enumerate() {
+                let active = m.path() == Some(path.as_path());
+                let r = Rect::new(
+                    sx + 23.,
+                    top + row as f32 * TREE_ROW,
+                    sw - 30.,
+                    TREE_ROW - 1.,
+                );
+                let cmd = Cmd::OpenFile(start + row);
+                if active {
+                    f.scene.box_(r, 3., BORDER);
+                    f.scene
+                        .box_(Rect::new(r.x, r.y + 4., 2., r.h - 8.), 1., AMBER);
+                } else if !block && r.contains(i.pointer.0, i.pointer.1) {
+                    f.scene.box_(r, 3., HOVER);
+                }
+                if i.focus == Some(cmd) {
+                    f.scene
+                        .box_(Rect::new(r.x, r.bottom() - 1., r.w, 1.), 0., AMBER);
+                }
+                f.hits.push(Hit {
+                    rect: r,
+                    cmd,
+                    enabled: m.can(cmd),
+                });
+                icon(
+                    &mut f.scene,
+                    file_icon(path),
+                    Rect::new(r.x + 8., r.y + 5., 16., 16.),
+                    file_ink(path),
+                );
+                ui(
+                    t,
+                    &mut f,
+                    Rect::new(r.x + 32., r.y, r.w - 38., r.h),
+                    &path.file_name().unwrap_or_default().to_string_lossy(),
+                    if active { TEXT } else { SECONDARY },
+                );
+            }
+        }
+        if l.sidebar.h >= 180. {
+            let r = Rect::new(sx + 11., l.sidebar.bottom() - 39., sw - 23., 27.);
+            icon(
+                &mut f.scene,
+                Icon::Monitor,
+                Rect::new(r.x + 3., r.y + 5., 16., 16.),
+                MUTED,
+            );
+            label(
+                t,
+                &mut f.scene,
+                r.x + 27.,
+                r.y,
+                r.w - 33.,
+                r.h,
+                lang.t("Local workspace", "Локальная рабочая область", "本地工作区"),
+                Face::Ui,
+                12.,
+                MUTED,
+            );
+        }
+        rect_rule(
+            &mut f.scene,
+            Rect::new(l.sidebar.right() - 1., l.sidebar.y, 1., l.sidebar.h),
+            BORDER,
+        );
+        f.scene.full_clip();
+    }
+    let file = m.title();
+    let file_w = t.shape(&file, Face::Medium, UI_SIZE, TAB, scale).width / scale;
+    let tw = (file_w + 78.).clamp(128., 260.).min(l.tab.w);
+    let tab = Rect::new(l.tab.x, l.tab.y, tw, l.tab.h);
+    f.scene.box_(tab, 0., EDITOR);
+    f.scene
+        .box_(Rect::new(tab.x, tab.bottom() - 2., tab.w, 2.), 0., AMBER);
+    f.scene
+        .box_(Rect::new(tab.right() - 1., tab.y, 1., tab.h), 0., BORDER);
+    let path = m.path().unwrap_or_else(|| std::path::Path::new(""));
+    icon(
+        &mut f.scene,
+        file_icon(path),
+        Rect::new(tab.x + 12., tab.y + 9., 17., 17.),
+        file_ink(path),
+    );
+    bold(
+        t,
+        &mut f,
+        Rect::new(tab.x + 36., tab.y, tw - 65., tab.h),
+        &file,
+        TEXT,
+    );
+    let close = Rect::new(tab.right() - 28., tab.y + 6., 23., 23.);
+    let close = button(&mut f, m, i, dt, close, Cmd::New, Style::Plain, block);
+    if m.doc.is_dirty() && !close.contains(i.pointer.0, i.pointer.1) {
+        f.scene.box_(close.inset(8., 8.), 5., AMBER);
+    } else {
+        ico(&mut f, Icon::Close, close, 12., MUTED);
+    }
+    if l.crumbs.h > 0. {
+        f.scene.clip(l.crumbs);
+        let mut x = l.crumbs.x + 14.;
+        if let Some(parent) = path.parent().and_then(|d| d.file_name()) {
+            let used = label(
+                t,
+                &mut f.scene,
+                x,
+                l.crumbs.y,
+                l.crumbs.w * 0.40,
+                l.crumbs.h,
+                &parent.to_string_lossy(),
+                Face::Ui,
+                12.,
+                MUTED,
+            );
+            x += used + 6.;
+            icon(
+                &mut f.scene,
+                Icon::Chevron,
+                Rect::new(x, l.crumbs.y + 9., 11., 11.),
+                MUTED,
+            );
+            x += 17.;
+        }
+        icon(
+            &mut f.scene,
+            file_icon(path),
+            Rect::new(x, l.crumbs.y + 7., 14., 14.),
+            file_ink(path),
+        );
+        x += 20.;
+        label(
+            t,
+            &mut f.scene,
+            x,
+            l.crumbs.y,
+            l.crumbs.right() - x - 8.,
+            l.crumbs.h,
+            &file,
+            Face::Ui,
+            12.,
+            SECONDARY,
+        );
+        f.scene.box_(
+            Rect::new(l.crumbs.x, l.crumbs.bottom() - 1., l.crumbs.w, 1.),
+            0.,
+            HOVER,
+        );
+        f.scene.full_clip();
+    }
+    if let Some(page) = &m.page {
+        byte_view(&mut f, t, m, page, i, dt);
+    } else {
+        editor(&mut f, t, m);
+    }
+    rect_rule(
+        &mut f.scene,
+        Rect::new(0., l.toolbar.bottom() - 1., width, 1.),
+        BORDER,
+    );
+    rect_rule(&mut f.scene, Rect::new(0., l.status.y, width, 1.), BORDER);
+    status(&mut f, t, m);
+    if let Some(overlay) = &m.overlay {
+        // Modal focus scopes replace the click targets behind them.
+        f.hits.clear();
+        overlay_view(&mut f, t, m, i, dt, overlay);
+    }
+    f
+}
+fn editor(f: &mut Frame, t: &mut Text, m: &Model) {
+    let l = f.layout;
+    let s = f.scene.scale;
+    let (row, col) = m.pos();
+    let row_h = LINE * m.zoom;
+    let fs = CODE_SIZE * m.zoom;
+    let syntax = syntax_name(m) == "Rust";
+    let sel = m.range();
+    let code_x = l.code_x();
+    let max_col = (((l.editor.right() - code_x) / fs).ceil() as usize * 3 + 32).clamp(64, 2048);
+    f.scene.clip(l.editor);
+    for n in 0..l.rows(m.zoom) {
+        let num = m.first_row + n as u64;
+        if num >= m.doc.line_count() {
+            break;
+        }
+        let y = l.editor.y + n as f32 * row_h;
+        let rect = Rect::new(l.editor.x, y, l.editor.w, row_h);
+        let val = m
+            .doc
+            .line_slice(num, m.first_col, max_col)
+            .unwrap_or_default();
+        let run = t.shape(&val, Face::Code, fs, row_h, s);
+        if num == row {
+            f.scene.box_(rect, 0., CURRENT);
+        }
+        f.scene.clip(Rect::new(
+            code_x - 1.,
+            l.editor.y,
+            l.editor.right() - code_x - 6.,
+            l.editor.h,
+        ));
+        // Indentation guides do not become fictitious leading characters.
+        let spaces = val.chars().take_while(|c| *c == ' ').count();
+        for n in (4..spaces).step_by(4) {
+            if let Some(px) = run.carets.get(n) {
+                let x = code_x + px / s;
+                f.scene.box_(Rect::new(x, y, 1., row_h), 0., GUIDE);
+            }
+        }
+        if !sel.is_empty() {
+            let line_start = m.doc.offset_at(num, m.first_col).unwrap_or(0);
+            let line_end = m.doc.offset_at(num, u64::MAX).unwrap_or(line_start);
+            if sel.start <= line_end && sel.end > line_start {
+                let c0 = m
+                    .doc
+                    .position(sel.start.max(line_start))
+                    .map_or(0, |p| p.1.saturating_sub(m.first_col));
+                let c1 = m
+                    .doc
+                    .position(sel.end.min(line_end))
+                    .map_or(0, |p| p.1.saturating_sub(m.first_col));
+                let a = run.carets.get(c0 as usize).copied().unwrap_or(run.width) / s;
+                let b = run.carets.get(c1 as usize).copied().unwrap_or(run.width) / s
+                    + if sel.end > line_end { fs * 0.48 } else { 0. };
+                f.scene.box_(
+                    Rect::new(code_x + a.min(b), y, (b - a).abs().max(1.), row_h),
+                    0.,
+                    SELECTION,
+                );
+            }
+        }
+        let spans = if syntax { rust_spans(&val) } else { Vec::new() };
+        t.draw(&mut f.scene, code_x, y, &run, CODE, &spans);
+        if num == row && col >= m.first_col {
+            let x = code_x
+                + run
+                    .carets
+                    .get((col - m.first_col) as usize)
+                    .copied()
+                    .unwrap_or(run.width)
+                    / s;
+            f.caret = Rect::new(x, y + 2., 1.5, row_h - 4.);
+            if m.overlay.is_none() {
+                f.scene.box_(f.caret, 0., CARET);
+            }
+            if !m.preedit.is_empty() && m.overlay.is_none() {
+                let pre = t.shape(&m.preedit, Face::Code, fs, row_h, s);
+                let w = pre.width / s;
+                f.scene.box_(Rect::new(x + 2., y, w, row_h), 1., RAISED);
+                t.draw(&mut f.scene, x + 2., y, &pre, TEXT, &[]);
+                f.scene
+                    .box_(Rect::new(x + 2., y + row_h - 2., w, 1.), 0., AMBER);
+            }
+        }
+        f.scene.clip(l.editor);
+        let number = (num + 1).to_string();
+        let line = t.shape(&number, Face::Code, (fs - 1.).max(10.), row_h, s);
+        t.draw(
+            &mut f.scene,
+            l.editor.x + l.gutter - 4. - line.width / s,
+            y,
+            &line,
+            if num == row { AMBER } else { LINENO },
+            &[],
+        );
+        f.rows.push(Row {
+            rect,
+            x: code_x,
+            row: num,
+            col: m.first_col,
+            run,
+        });
+    }
+    let visible = (l.editor.h / row_h).max(1.);
+    let total = m.doc.line_count() as f32;
+    if total > visible {
+        let hh = (l.editor.h * visible / total).clamp(18., l.editor.h.max(18.));
+        let y = l.editor.y + (l.editor.h - hh) * m.first_row as f32 / (total - visible).max(1.);
+        f.scene
+            .box_(Rect::new(l.editor.right() - 7., y, 5., hh), 2.5, EDGE);
+    }
+    f.scene.full_clip();
+    if m.doc.path().is_none()
+        && m.doc.len_bytes() == 0
+        && !m.open_pending
+        && l.editor.w > 360.
+        && l.editor.h > 160.
+    {
+        let x = code_x + 4.;
+        let y = l.editor.y + row_h + 13.;
+        ui(
+            t,
+            f,
+            Rect::new(x, y, l.editor.right() - x - 15., 24.),
+            m.lang.t(
+                "Type to begin, or open a file.",
+                "Начните вводить текст или откройте файл.",
+                "开始输入，或打开文件。",
+            ),
+            MUTED,
+        );
+    }
+}
+fn byte_view(
+    f: &mut Frame,
+    t: &mut Text,
+    m: &Model,
+    p: &crate::bytes::Page,
+    i: &mut Interact,
+    dt: f32,
+) {
+    let r = f.layout.editor;
+    let g = crate::bytes::Grid::new(f.layout, m.zoom, p.len());
+    let l = m.lang;
+    f.scene.clip(r);
+    let buttons = (r.w * 0.48).clamp(90., 230.);
+    let title = l.t("Byte view", "Просмотр байтов", "字节视图");
+    bold(
+        t,
+        f,
+        Rect::new(r.x + 14., r.y, r.w - buttons - 20., crate::bytes::HEADER),
+        title,
+        TEXT,
+    );
+    let mut x = r.right() - 11.;
+    for (c, k) in [
+        (Cmd::ByteNext, Icon::Chevron),
+        (Cmd::BytePrev, Icon::LeftChevron),
+    ] {
+        x -= 27.;
+        let b = button(
+            f,
+            m,
+            i,
+            dt,
+            Rect::new(x, r.y + 6., 25., 26.),
+            c,
+            Style::Button,
+            m.overlay.is_some(),
+        );
+        ico(f, k, b, 15., SECONDARY);
+    }
+    let goto_w = (buttons - 61.).clamp(28., 144.);
+    x -= goto_w + 4.;
+    let go = button(
+        f,
+        m,
+        i,
+        dt,
+        Rect::new(x, r.y + 6., goto_w, 26.),
+        Cmd::ByteGoto,
+        Style::Button,
+        m.overlay.is_some(),
+    );
+    if go.w < 75. {
+        ico(f, Icon::Search, go, 14., SECONDARY);
+    } else {
+        ui(
+            t,
+            f,
+            Rect::new(go.x + 8., go.y, go.w - 14., go.h),
+            Cmd::ByteGoto.label(l),
+            SECONDARY,
+        );
+    }
+    let y0 = r.y + crate::bytes::HEADER;
+    rect_rule(&mut f.scene, Rect::new(r.x, y0 - 1., r.w, 1.), BORDER);
+    let off_x = r.x + 13.;
+    let hex_x = r.x + g.address_w + 8.;
+    let ascii_x = hex_x + g.step * g.cols as f32 + 14.;
+    label(
+        t,
+        &mut f.scene,
+        off_x,
+        y0,
+        g.address_w - 6.,
+        24.,
+        l.t("Offset", "Смещение", "偏移"),
+        Face::Ui,
+        12.,
+        MUTED,
+    );
+    for c in 0..g.cols {
+        label(
+            t,
+            &mut f.scene,
+            hex_x + c as f32 * g.step,
+            y0,
+            g.step - 2.,
+            24.,
+            &format!("{c:02X}"),
+            Face::Code,
+            11.,
+            MUTED,
+        );
+    }
+    if g.ascii {
+        label(
+            t,
+            &mut f.scene,
+            ascii_x,
+            y0,
+            r.right() - ascii_x - 6.,
+            24.,
+            "ASCII",
+            Face::Ui,
+            12.,
+            MUTED,
+        );
+    }
+    let start = p.top / g.cols * g.cols;
+    let digits = format!("{:X}", p.len().saturating_sub(1)).len().max(8);
+    for row in 0..g.rows {
+        let at = start.saturating_add(row * g.cols);
+        if at >= p.len() {
+            break;
+        }
+        let y = y0 + 24. + row as f32 * g.row_height;
+        let selected_row = p.selected >= at && p.selected < at.saturating_add(g.cols);
+        if selected_row {
+            f.scene
+                .box_(Rect::new(r.x, y, r.w, g.row_height), 0., CURRENT);
+        }
+        label(
+            t,
+            &mut f.scene,
+            off_x,
+            y,
+            g.address_w - 6.,
+            g.row_height,
+            &format!("{at:0digits$X}"),
+            Face::Code,
+            g.glyph,
+            if selected_row { AMBER } else { MUTED },
+        );
+        let mut ascii = String::new();
+        for col in 0..g.cols {
+            let pos = at.saturating_add(col);
+            let Some(b) = p.byte(pos) else { break };
+            let px = hex_x + col as f32 * g.step;
+            let cell = Rect::new(px - 3., y, g.step - 3., g.row_height);
+            if pos == p.selected {
+                f.scene.box_(cell, 3., SELECTION);
+                f.scene.box_(
+                    Rect::new(cell.x, cell.bottom() - 1.5, cell.w, 1.5),
+                    0.,
+                    AMBER,
+                );
+            }
+            f.byte_cells.push((cell, pos));
+            label(
+                t,
+                &mut f.scene,
+                px,
+                y,
+                g.step - 2.,
+                g.row_height,
+                &format!("{b:02X}"),
+                Face::Code,
+                g.glyph,
+                if b == 0 { MUTED } else { CODE },
+            );
+            ascii.push(if b.is_ascii_graphic() || b == b' ' {
+                char::from(b)
+            } else {
+                '·'
+            });
+        }
+        if g.ascii {
+            label(
+                t,
+                &mut f.scene,
+                ascii_x,
+                y,
+                r.right() - ascii_x - 6.,
+                g.row_height,
+                &ascii,
+                Face::Code,
+                g.glyph,
+                SECONDARY,
+            );
+        }
+    }
+    f.scene.full_clip();
+}
+fn status(f: &mut Frame, t: &mut Text, m: &Model) {
+    if let Some(p) = &m.page {
+        let r = f.layout.status;
+        let l = m.lang;
+        let address = format!(
+            "0x{:X}   /   {} {}",
+            p.selected,
+            p.len(),
+            l.t("bytes", "байт", "字节")
+        );
+        let width = (t.shape(&address, Face::Code, 12., r.h, f.scene.scale).width / f.scene.scale)
+            .min(r.w * 0.68);
+        label(
+            t,
+            &mut f.scene,
+            r.right() - 12. - width,
+            r.y,
+            width + 1.,
+            r.h,
+            &address,
+            Face::Code,
+            12.,
+            SECONDARY,
+        );
+        let (msg, ink) = if let Some((v, error)) = &m.notice {
+            (v.as_str(), if *error { ERROR } else { SECONDARY })
+        } else if m.busy {
+            (l.t("Reading…", "Чтение…", "正在读取…"), MUTED)
+        } else {
+            (
+                l.t(
+                    "Read-only byte view",
+                    "Просмотр байтов · Только чтение",
+                    "只读字节视图",
+                ),
+                TYPE,
+            )
+        };
+        label(
+            t,
+            &mut f.scene,
+            12.,
+            r.y,
+            r.w - width - 40.,
+            r.h,
+            msg,
+            Face::Ui,
+            12.,
+            ink,
+        );
+        return;
+    }
+    let r = f.layout.status;
+    let (row, col) = m.pos();
+    let l = m.lang;
+    let pos = match l {
+        Lang::En => format!("Ln {}, Col {}", row + 1, col + 1),
+        Lang::Ru => format!("Стр. {}, стлб. {}", row + 1, col + 1),
+        Lang::Zh => format!("行 {}，列 {}", row + 1, col + 1),
+    };
+    let enc = format!(
+        "{}{}",
+        m.doc.encoding(),
+        if m.doc.has_bom() { " BOM" } else { "" }
+    );
+    let eol = m.doc.preferred_eol().to_string();
+    let mut x = r.right() - 12.;
+    for a in [syntax_name(m), eol.as_str(), enc.as_str(), pos.as_str()] {
+        if x < 150. {
+            break;
+        }
+        let q = t.shape(a, Face::Ui, 12., r.h, f.scene.scale);
+        let w = q.width / f.scene.scale;
+        x -= w;
+        t.draw(&mut f.scene, x, r.y, &q, SECONDARY, &[]);
+        x -= 24.;
+    }
+    let (state, color) = if let Some((msg, e)) = m.notice.as_ref() {
+        (msg.as_str(), if *e { ERROR } else { SUCCESS })
+    } else if m.busy {
+        (l.t("Working…", "Выполняется…", "处理中…"), MUTED)
+    } else if m.doc.is_dirty() {
+        (l.t("Modified", "Изменён", "已修改"), AMBER)
+    } else if m.doc.path().is_some() {
+        (l.t("Saved", "Сохранён", "已保存"), SUCCESS)
+    } else {
+        (l.t("Ready", "Готово", "就绪"), MUTED)
+    };
+    f.scene.box_(Rect::new(12., r.y + 10., 5., 5.), 2.5, color);
+    label(
+        t,
+        &mut f.scene,
+        24.,
+        r.y,
+        (x - 25.).max(0.),
+        r.h,
+        state,
+        Face::Ui,
+        12.,
+        if m.notice.as_ref().is_some_and(|v| v.1) {
+            ERROR
+        } else {
+            SECONDARY
+        },
+    );
+}
+fn overlay_view(f: &mut Frame, t: &mut Text, m: &Model, i: &mut Interact, dt: f32, o: &Overlay) {
+    let l = f.layout;
+    let lang = m.lang;
+    let w = (l.bounds.w - 24.).clamp(120., 540.);
+    let left = (l.bounds.w - w) / 2.;
+    let top = (l.bounds.h * 0.16).clamp(34., 110.);
+    f.scene.box_(l.bounds, 0., Ink(0, 0, 0, 101));
+    match o {
+        Overlay::Menu(menu, idx) => {
+            let entries = menu.commands();
+            let num = (((l.bounds.h - top - 55.) / 29.).floor() as usize).clamp(1, entries.len());
+            let start = idx.saturating_sub(num - 1);
+            let popup = Rect::new(left, top, w, 44. + num as f32 * 29. + 9.);
+            f.scene.border(popup, 8., 1., EDGE, MODAL);
+            let title = match menu {
+                Menu::All => Cmd::Palette,
+                Menu::Edit => Cmd::EditMenu,
+                Menu::File => Cmd::FileMenu,
+                Menu::View => Cmd::ViewMenu,
+            };
+            bold(
+                t,
+                f,
+                Rect::new(left + 16., top + 3., w - 96., 35.),
+                title.label(lang),
+                TEXT,
+            );
+            label(
+                t,
+                &mut f.scene,
+                popup.right() - 40.,
+                top + 5.,
+                30.,
+                32.,
+                "Esc",
+                Face::Code,
+                11.,
+                MUTED,
+            );
+            f.scene
+                .box_(Rect::new(left + 1., top + 39., w - 2., 1.), 0., BORDER);
+            for (n, c) in entries.iter().copied().enumerate().skip(start).take(num) {
+                let r = Rect::new(
+                    left + 6.,
+                    top + 44. + (n - start) as f32 * 29.,
+                    w - 12.,
+                    28.,
+                );
+                let allow = m.can(c);
+                let highlighted = (*idx == n) || r.contains(i.pointer.0, i.pointer.1);
+                if highlighted {
+                    f.scene.box_(r, 4., HOVER);
+                    if *idx == n {
+                        f.scene.box_(Rect::new(r.x, r.y + 5., 2., 18.), 1., AMBER);
+                    }
+                }
+                let kind = match c {
+                    Cmd::New | Cmd::ZoomIn => Icon::Plus,
+                    Cmd::Open => Icon::Folder,
+                    Cmd::Save | Cmd::SaveAs => Icon::Save,
+                    Cmd::Undo => Icon::Undo,
+                    Cmd::Redo => Icon::Redo,
+                    Cmd::Find => Icon::Search,
+                    Cmd::Language => Icon::Globe,
+                    Cmd::Close => Icon::Close,
+                    Cmd::Sidebar => Icon::Panel,
+                    _ => Icon::Keyboard,
+                };
+                icon(
+                    &mut f.scene,
+                    kind,
+                    Rect::new(r.x + 9., r.y + 6., 16., 16.),
+                    if *idx == n { AMBER } else { MUTED },
+                );
+                let key = c.shortcut();
+                let kw = t.shape(key, Face::Code, 11., 28., f.scene.scale).width / f.scene.scale;
+                ui(
+                    t,
+                    f,
+                    Rect::new(r.x + 34., r.y, r.w - kw - 53., 28.),
+                    c.label(lang),
+                    if allow { TEXT } else { MUTED },
+                );
+                label(
+                    t,
+                    &mut f.scene,
+                    r.right() - kw - 10.,
+                    r.y,
+                    kw + 2.,
+                    28.,
+                    key,
+                    Face::Code,
+                    11.,
+                    MUTED,
+                );
+                f.hits.push(Hit {
+                    rect: r,
+                    cmd: Cmd::MenuRow(n),
+                    enabled: allow,
+                });
+            }
+        }
+        Overlay::Prompt(p, field) => {
+            let popup = Rect::new(left, top, w, 145.);
+            f.scene.border(popup, 10., 1., EDGE, MODAL);
+            let c = match p {
+                Prompt::Open => Cmd::Open,
+                Prompt::SaveAs => Cmd::SaveAs,
+                Prompt::Find => Cmd::Find,
+                Prompt::ByteOffset => Cmd::ByteGoto,
+            };
+            bold(
+                t,
+                f,
+                Rect::new(left + 18., top + 7., w - 30., 29.),
+                c.label(lang),
+                TEXT,
+            );
+            let field_r = Rect::new(left + 16., top + 43., w - 32., 34.);
+            f.scene.border(field_r, 6., 1., AMBER, CHROME);
+            let h = field_r.h;
+            let run = t.shape(&field.value, Face::Code, 13., h, f.scene.scale);
+            let ci = field.value[..field.cursor].chars().count();
+            let ai = field.value[..field.anchor].chars().count();
+            let cx = run.carets.get(ci).copied().unwrap_or(run.width) / f.scene.scale;
+            let ax = run.carets.get(ai).copied().unwrap_or(run.width) / f.scene.scale;
+            let off = (cx - (field_r.w - 22.)).max(0.);
+            let x = field_r.x + 9. - off;
+            f.scene.clip(field_r.inset(4., 2.));
+            if ci != ai {
+                f.scene.box_(
+                    Rect::new(x + cx.min(ax), field_r.y + 5., (cx - ax).abs(), h - 10.),
+                    0.,
+                    SELECTION,
+                );
+            }
+            if field.value.is_empty() && m.preedit.is_empty() {
+                let hint = if *p == Prompt::ByteOffset {
+                    lang.t(
+                        "Decimal or 0x hexadecimal offset",
+                        "Смещение: десятичное или 0x…",
+                        "十进制或 0x 十六进制偏移",
+                    )
+                } else if *p == Prompt::Find {
+                    lang.t("Text to find", "Искомый текст", "查找内容")
+                } else {
+                    lang.t(
+                        "Absolute or relative file path",
+                        "Абсолютный или относительный путь",
+                        "绝对或相对文件路径",
+                    )
+                };
+                label(
+                    t,
+                    &mut f.scene,
+                    x + 3.,
+                    field_r.y,
+                    field_r.w - 21.,
+                    h,
+                    hint,
+                    Face::Ui,
+                    13.,
+                    MUTED,
+                );
+            } else {
+                t.draw(&mut f.scene, x, field_r.y, &run, TEXT, &[]);
+            }
+            f.caret = Rect::new(x + cx, field_r.y + 6., 1.5, h - 12.);
+            f.scene.box_(f.caret, 0., CARET);
+            if !m.preedit.is_empty() {
+                label(
+                    t,
+                    &mut f.scene,
+                    x + cx + 2.,
+                    field_r.y,
+                    field_r.w - 16.,
+                    h,
+                    &m.preedit,
+                    Face::Code,
+                    13.,
+                    CARET,
+                );
+            }
+            f.scene.full_clip();
+            let submit = button(
+                f,
+                m,
+                i,
+                dt,
+                Rect::new(popup.right() - 112., top + 97., 96., 29.),
+                Cmd::Submit,
+                Style::Active,
+                false,
+            );
+            bold(
+                t,
+                f,
+                Rect::new(submit.x + 10., submit.y, submit.w - 17., submit.h),
+                Cmd::Submit.label(lang),
+                AMBER_HOVER,
+            );
+            let cancel = button(
+                f,
+                m,
+                i,
+                dt,
+                Rect::new(popup.right() - 203., top + 97., 84., 29.),
+                Cmd::Cancel,
+                Style::Plain,
+                false,
+            );
+            ui(
+                t,
+                f,
+                Rect::new(cancel.x + 10., cancel.y, cancel.w - 15., cancel.h),
+                Cmd::Cancel.label(lang),
+                SECONDARY,
+            );
+        }
+        Overlay::Confirm(_) => {
+            let popup = Rect::new(left, top, w, 136.);
+            f.scene.border(popup, 12., 1., EDGE, MODAL);
+            bold(
+                t,
+                f,
+                Rect::new(left + 16., top + 8., w - 32., 31.),
+                lang.t(
+                    "Unsaved changes",
+                    "Несохранённые изменения",
+                    "尚有未保存的更改",
+                ),
+                TEXT,
+            );
+            ui(
+                t,
+                f,
+                Rect::new(left + 16., top + 44., w - 32., 26.),
+                &m.title(),
+                SECONDARY,
+            );
+            let keep = button(
+                f,
+                m,
+                i,
+                dt,
+                Rect::new(left + 16., top + 86., (w - 48.) / 2., 31.),
+                Cmd::Cancel,
+                Style::Button,
+                false,
+            );
+            ui(
+                t,
+                f,
+                Rect::new(keep.x + 10., keep.y, keep.w - 15., keep.h),
+                lang.t("Keep editing", "Продолжить работу", "继续编辑"),
+                TEXT,
+            );
+            let discard = button(
+                f,
+                m,
+                i,
+                dt,
+                Rect::new(keep.right() + 10., top + 86., (w - 48.) / 2., 31.),
+                Cmd::Discard,
+                Style::Button,
+                false,
+            );
+            ui(
+                t,
+                f,
+                Rect::new(discard.x + 10., discard.y, discard.w - 15., discard.h),
+                Cmd::Discard.label(lang),
+                ERROR,
+            );
+        }
+    }
+}

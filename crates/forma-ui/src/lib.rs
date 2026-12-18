@@ -1,0 +1,13 @@
+//! Native Carbon workspace, with one scene for GPU, CPU and offscreen export.
+//! No WebView, external editor component or widget toolkit is used.
+#![forbid(unsafe_code)]
+mod bytes;
+mod layout;
+mod model;
+mod render;
+mod scene;
+mod shell;
+mod text;
+mod theme;
+mod view;
+pub use shell::{run, snapshot};

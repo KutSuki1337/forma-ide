@@ -1,0 +1,143 @@
+#![forbid(unsafe_code)]
+
+use forma_data::{Cell, ResultPage, SqliteSession, TransactionEnd, MAX_SQL_BYTES};
+use std::env;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+type Error = Box<dyn std::error::Error>;
+const USAGE: &str = "forma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB).";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("forma-db: {}", e.to_string().escape_debug());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Error> {
+    let mut args = env::args_os().skip(1);
+    let first = args.next();
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if matches!(
+        first.as_deref().and_then(|a| a.to_str()),
+        Some("-h" | "--help")
+    ) {
+        writeln!(out, "{USAGE}")?;
+        out.flush()?;
+        return Ok(());
+    }
+    let path = PathBuf::from(first.ok_or("missing database path (see --help)")?);
+    let action = args.next().ok_or("missing action (see --help)")?;
+    match action.to_str() {
+        Some("create" | "schema") => {
+            if args.next().is_some() {
+                return Err("unexpected arguments (see --help)".into());
+            }
+            if action == "create" {
+                SqliteSession::create_new(path)?;
+                writeln!(out, "created")?;
+            } else {
+                print_page(&mut out, SqliteSession::open_read_only(path)?.schema()?)?;
+            }
+        }
+        Some(name @ ("query" | "preview" | "commit")) => {
+            let arg = args
+                .next()
+                .ok_or("supply a quoted SQL argument, or - for stdin")?;
+            if args.next().is_some() {
+                return Err("SQL must be one quoted argument or - for stdin".into());
+            }
+            let sql = read_sql(arg)?;
+            if name == "query" {
+                print_page(&mut out, SqliteSession::open_read_only(path)?.query(&sql)?)?;
+            } else {
+                let mut db = SqliteSession::open_existing(path)?;
+                let end = if name == "commit" {
+                    TransactionEnd::Commit
+                } else {
+                    TransactionEnd::Rollback
+                };
+                let report = db.transaction(&sql, end)?;
+                let outcome = match report.end {
+                    TransactionEnd::Commit => "committed",
+                    TransactionEnd::Rollback => "rolled back",
+                };
+                writeln!(
+                    out,
+                    "{outcome}; statements={}; row_changes={}",
+                    report.statements, report.changed_rows
+                )?;
+            }
+        }
+        _ => return Err("unknown action (see --help)".into()),
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn read_sql(arg: OsString) -> Result<String, Error> {
+    if arg != "-" {
+        return arg.into_string().map_err(|_| "SQL must be UTF-8".into());
+    }
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take((MAX_SQL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SQL_BYTES {
+        return Err("SQL exceeds 1 MiB".into());
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+fn print_page(out: &mut impl Write, page: ResultPage) -> io::Result<()> {
+    for (i, name) in page.columns.iter().enumerate() {
+        if i != 0 {
+            write!(out, "\t")?;
+        }
+        write!(out, "{}", name.escape_debug())?;
+    }
+    writeln!(out)?;
+    for row in page.rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i != 0 {
+                write!(out, "\t")?;
+            }
+            match cell {
+                Cell::Null => write!(out, "NULL")?,
+                Cell::Integer(n) => write!(out, "{n}")?,
+                Cell::Real(n) => write!(out, "{n:?}")?,
+                Cell::Text(text) => write!(out, "{text:?}")?,
+                Cell::InvalidText(bytes) | Cell::Blob(bytes) => {
+                    let prefix = if matches!(cell, Cell::InvalidText(_)) {
+                        "TEXT-BYTES"
+                    } else {
+                        "X"
+                    };
+                    write!(out, "{prefix}'")?;
+                    for byte in bytes {
+                        write!(out, "{byte:02X}")?;
+                    }
+                    write!(out, "'")?;
+                }
+            }
+        }
+        writeln!(out)?;
+    }
+    if page.truncated {
+        eprintln!("forma-db: result preview truncated; narrow the query or paginate with ORDER BY and LIMIT");
+    }
+    Ok(())
+}

@@ -1,0 +1,141 @@
+name: Forma CI
+
+"on":
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 2
+
+jobs:
+  verify:
+    name: QA (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout the revision under test
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Scan tracked files and reachable Git history for secrets
+        if: runner.os == 'Linux'
+        run: python3 scripts/check_no_secrets.py --history HEAD
+
+      - name: Install the pinned Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain
+          rustc --version --verbose
+          cargo --version
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint (warnings are errors)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --locked --workspace
+
+      - name: Release build
+        id: release
+        run: cargo build --locked --workspace --release
+
+      # Test scratch is removed with the isolated runner. Do not upload
+      # screenshots, JSON reports or test logs or echo their contents.
+      - name: Linux sparse-file CLI acceptance smoke (10, 100, 101 GiB logical)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 qa/sparse_cli.py --fixture-parent "$RUNNER_TEMP" >"$dir/sparse-cli.json" 2>"$dir/sparse-cli.log"
+
+      - name: Linux sparse-file CLI edits, search, and exact exported copies
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 qa/sparse_edit_cli.py --fixture-parent "$RUNNER_TEMP" >"$dir/sparse-edit-cli.json" 2>"$dir/sparse-edit-cli.log"
+
+      - name: Linux SQLite CLI and independent reopen
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 crates/forma-data/tests/check_cli.py target/release/forma-db >"$dir/sqlite-cli.log" 2>&1
+
+      - name: Install Linux desktop QA dependencies
+        id: x11_tools
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth xdotool xclip imagemagick libvulkan1 \
+            mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk
+          mkdir -p "$RUNNER_TEMP/forma-qa"
+
+      - name: Real Linux X11 window (pixel CPU, default scale)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          xvfb-run -a -e "$dir/xvfb-cpu.log" \
+            -s "-screen 0 1920x1080x24 -dpi 96 -nolisten tcp" \
+            python3 qa/native_x11.py --renderer cpu --out "$dir/x11-cpu" >"$dir/x11-cpu.log" 2>&1
+
+      - name: Real Linux X11 window (CPU at 300% app scale)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          xvfb-run -a -e "$dir/xvfb-cpu-300.log" \
+            -s "-screen 0 3840x2160x24 -dpi 96 -nolisten tcp" \
+            python3 qa/native_x11.py --renderer cpu --scale 3 --out "$dir/x11-cpu-300" >"$dir/x11-cpu-300.log" 2>&1
+
+      - name: Real Linux X11 window (wgpu Vulkan, software adapter)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          driver="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)"
+          test -n "$driver"
+          export VK_DRIVER_FILES="$driver"
+          xvfb-run -a -e "$dir/xvfb-vulkan.log" \
+            -s "-screen 0 1920x1080x24 -dpi 96 -nolisten tcp" \
+            python3 qa/native_x11.py --renderer vulkan --out "$dir/x11-vulkan" >"$dir/x11-vulkan.log" 2>&1
+
+      - name: Real Linux X11 window (fallback after Vulkan startup failure)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          xvfb-run -a -e "$dir/xvfb-fallback.log" \
+            -s "-screen 0 1920x1080x24 -dpi 96 -nolisten tcp" \
+            python3 qa/native_x11.py --renderer fallback --out "$dir/x11-fallback" >"$dir/x11-fallback.log" 2>&1
+
+      - name: Linux X11 hex viewer (sparse files and 64-bit offsets)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          xvfb-run -a -e "$dir/xvfb-hex.log" \
+            -s "-screen 0 1920x1080x24 -dpi 96 -nolisten tcp" \
+            python3 qa/native_hex_x11.py --fixture-parent "$RUNNER_TEMP" --out "$dir/x11-hex" >"$dir/x11-hex.log" 2>&1

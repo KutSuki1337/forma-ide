@@ -1,0 +1,651 @@
+use crate::bytes::Page;
+use crate::{layout::Layout, theme::LINE};
+use forma_recovery::Journal;
+use forma_text::Document;
+use std::{
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    #[default]
+    En,
+    Ru,
+    Zh,
+}
+impl Lang {
+    pub fn from_env() -> Self {
+        let v = ["FORMA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if v.starts_with("ru") {
+            Self::Ru
+        } else if v.starts_with("zh") {
+            Self::Zh
+        } else {
+            Self::En
+        }
+    }
+    pub fn t(self, en: &'static str, ru: &'static str, zh: &'static str) -> &'static str {
+        match self {
+            Self::En => en,
+            Self::Ru => ru,
+            Self::Zh => zh,
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::En => Self::Ru,
+            Self::Ru => Self::Zh,
+            Self::Zh => Self::En,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cmd {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Undo,
+    Redo,
+    Find,
+    Sidebar,
+    Palette,
+    FileMenu,
+    EditMenu,
+    ViewMenu,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Language,
+    Motion,
+    Close,
+    Submit,
+    Cancel,
+    Discard,
+    ByteGoto,
+    BytePrev,
+    ByteNext,
+    OpenFile(usize),
+    MenuRow(usize),
+}
+impl Cmd {
+    pub fn label(self, l: Lang) -> &'static str {
+        use Cmd::*;
+        match self {
+            New => l.t("New file", "Создать файл", "新建文件"),
+            Open => l.t("Open file", "Открыть файл", "打开文件"),
+            Save => l.t("Save", "Сохранить", "保存"),
+            SaveAs => l.t("Save as", "Сохранить как", "另存为"),
+            Undo => l.t("Undo", "Отменить", "撤销"),
+            Redo => l.t("Redo", "Повторить", "重做"),
+            Find => l.t("Find in file", "Найти в файле", "在文件中查找"),
+            Sidebar => l.t(
+                "Toggle explorer",
+                "Показать / скрыть проводник",
+                "切换资源管理器",
+            ),
+            Palette => l.t("Commands", "Команды", "命令"),
+            FileMenu => l.t("File", "Файл", "文件"),
+            EditMenu => l.t("Edit", "Правка", "编辑"),
+            ViewMenu => l.t("View", "Вид", "视图"),
+            ZoomIn => l.t(
+                "Increase editor font",
+                "Увеличить шрифт кода",
+                "放大编辑器字体",
+            ),
+            ZoomOut => l.t(
+                "Decrease editor font",
+                "Уменьшить шрифт кода",
+                "缩小编辑器字体",
+            ),
+            ZoomReset => l.t(
+                "Reset editor font",
+                "Сбросить размер шрифта",
+                "重置编辑器字体",
+            ),
+            Language => l.t("Switch language", "Сменить язык", "切换语言"),
+            Motion => l.t(
+                "Toggle reduced motion",
+                "Переключить анимацию",
+                "切换减少动态效果",
+            ),
+            Close => l.t("Close window", "Закрыть окно", "关闭窗口"),
+            Submit => l.t("Continue", "Продолжить", "继续"),
+            Cancel => l.t("Cancel", "Отмена", "取消"),
+            Discard => l.t("Discard changes", "Не сохранять", "放弃更改"),
+            ByteGoto => l.t("Go to byte offset", "К смещению", "转到字节偏移"),
+            BytePrev => l.t("Previous page", "Предыдущая страница", "上一页"),
+            ByteNext => l.t("Next page", "Следующая страница", "下一页"),
+            OpenFile(_) | MenuRow(_) => "",
+        }
+    }
+    pub fn shortcut(self) -> &'static str {
+        use Cmd::*;
+        let mac = cfg!(target_os = "macos");
+        match (self, mac) {
+            (ByteGoto, true) => "⌘ G",
+            (ByteGoto, false) => "Ctrl+G",
+            (BytePrev, _) => "PgUp",
+            (ByteNext, _) => "PgDn",
+            (New, true) => "⌘ N",
+            (New, false) => "Ctrl+N",
+            (Open, true) => "⌘ O",
+            (Open, false) => "Ctrl+O",
+            (Save, true) => "⌘ S",
+            (Save, false) => "Ctrl+S",
+            (SaveAs, true) => "⇧ ⌘ S",
+            (SaveAs, false) => "Ctrl+Shift+S",
+            (Undo, true) => "⌘ Z",
+            (Undo, false) => "Ctrl+Z",
+            (Redo, true) => "⇧ ⌘ Z",
+            (Redo, false) => "Ctrl+Shift+Z",
+            (Find, true) => "⌘ F",
+            (Find, false) => "Ctrl+F",
+            (Sidebar, true) => "⌘ B",
+            (Sidebar, false) => "Ctrl+B",
+            (Palette, _) => "F1",
+            (ZoomIn, true) => "⌘ +",
+            (ZoomIn, false) => "Ctrl++",
+            (ZoomOut, true) => "⌘ −",
+            (ZoomOut, false) => "Ctrl+-",
+            (ZoomReset, true) => "⌘ 0",
+            (ZoomReset, false) => "Ctrl+0",
+            (Close, _) => "Alt+F4",
+            _ => "",
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    File,
+    Edit,
+    View,
+    All,
+}
+impl Menu {
+    pub fn commands(self) -> &'static [Cmd] {
+        use Cmd::*;
+        match self {
+            Self::File => &[New, Open, Save, SaveAs, Close],
+            Self::Edit => &[Undo, Redo, Find],
+            Self::View => &[
+                Sidebar, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
+            ],
+            Self::All => &[
+                Open, New, Save, SaveAs, Find, ByteGoto, Undo, Redo, Sidebar, ZoomIn, ZoomOut,
+                ZoomReset, Language, Motion,
+            ],
+        }
+    }
+}
+#[derive(Clone)]
+pub enum Next {
+    Open(PathBuf),
+    New,
+    Exit,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Prompt {
+    ByteOffset,
+    Open,
+    SaveAs,
+    Find,
+}
+#[derive(Default, Clone)]
+pub struct Field {
+    pub value: String,
+    pub cursor: usize,
+    pub anchor: usize,
+}
+impl Field {
+    pub fn range(&self) -> Range<usize> {
+        self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
+    }
+    pub fn insert(&mut self, s: &str) {
+        let r = self.range();
+        let s = s.trim_end_matches(['\r', '\n']);
+        if s.contains(['\n', '\r', '\0'])
+            || self
+                .value
+                .len()
+                .saturating_sub(r.len())
+                .saturating_add(s.len())
+                > 16_384
+        {
+            return;
+        }
+        self.value.replace_range(r.clone(), s);
+        self.cursor = r.start + s.len();
+        self.anchor = self.cursor;
+    }
+    pub fn left(&self) -> usize {
+        self.value[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+    pub fn right(&self) -> usize {
+        self.value[self.cursor..]
+            .chars()
+            .next()
+            .map_or(self.cursor, |c| self.cursor + c.len_utf8())
+    }
+    pub fn go(&mut self, pos: usize, extend: bool) {
+        self.cursor = pos;
+        if !extend {
+            self.anchor = pos;
+        }
+    }
+    pub fn backspace(&mut self, back: bool) {
+        if self.range().is_empty() {
+            self.anchor = if back { self.left() } else { self.right() };
+        }
+        self.insert("");
+    }
+}
+pub enum Overlay {
+    Menu(Menu, usize),
+    Prompt(Prompt, Field),
+    Confirm(Next),
+}
+#[derive(Default, Clone, Copy)]
+struct Selection {
+    cursor: u64,
+    anchor: u64,
+}
+
+pub struct Loaded {
+    pub page: Option<Page>,
+    pub doc: Document,
+    pub base: Arc<[u8]>,
+    pub files: Vec<PathBuf>,
+    pub warning: Option<String>,
+    pub journal_ok: bool,
+    pub recovered: bool,
+}
+fn list_files(path: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Some(parent) = path.parent() {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for e in entries.take(1024).flatten() {
+                let name = e.file_name();
+                if name.to_string_lossy().starts_with('.')
+                    || !e.file_type().is_ok_and(|f| f.is_file())
+                {
+                    continue;
+                }
+                files.push(e.path());
+                if files.len() >= 160 {
+                    break;
+                }
+            }
+        }
+    }
+    if !files.iter().any(|p| p == path) {
+        files.push(path.to_owned());
+    }
+    files.sort_by_cached_key(|p| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+    });
+    files
+}
+pub fn load_file(path: &Path, recover: bool) -> Result<Loaded, String> {
+    let mut doc = match Document::open(path) {
+        Ok(d) => d,
+        Err(
+            forma_text::Error::TooLarge { .. }
+            | forma_text::Error::EncodingRequired
+            | forma_text::Error::InvalidEncoding { .. },
+        ) => {
+            let page = Page::open(path)?;
+            let files = list_files(page.file.path());
+            return Ok(Loaded {
+                doc: Document::untitled(),
+                base: Arc::from([]),
+                files,
+                warning: None,
+                journal_ok: false,
+                recovered: false,
+                page: Some(page),
+            });
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let base: Arc<[u8]> = doc.to_bytes().map_err(|e| e.to_string())?.into();
+    let mut warning = None;
+    let mut recovered = false;
+    if recover {
+        match Journal::for_document(path).and_then(|j| j.restore(&base)) {
+            Ok(Some(saved)) => match doc.restore_bytes(&saved) {
+                Ok(()) => recovered = doc.is_dirty(),
+                Err(e) => warning = Some(e.to_string()),
+            },
+            Ok(None) => {}
+            Err(e) => warning = Some(e.to_string()),
+        }
+    }
+    let files = list_files(doc.path().unwrap_or(path));
+    let journal_ok = warning.is_none();
+    Ok(Loaded {
+        page: None,
+        doc,
+        base,
+        files,
+        warning,
+        journal_ok,
+        recovered,
+    })
+}
+pub struct Model {
+    pub page: Option<Page>,
+    pub doc: Document,
+    pub base: Arc<[u8]>,
+    pub files: Vec<PathBuf>,
+    pub journal_ok: bool,
+    pub cursor: u64,
+    pub anchor: u64,
+    pub first_row: u64,
+    pub first_col: u64,
+    pub sidebar: bool,
+    pub zoom: f32,
+    pub lang: Lang,
+    pub reduced: bool,
+    pub overlay: Option<Overlay>,
+    pub notice: Option<(String, bool)>,
+    pub journal_at: Option<Instant>,
+    pub generation: u64,
+    pub busy: bool,
+    pub open_pending: bool,
+    pub preedit: String,
+    undo: Vec<(Selection, Selection)>,
+    redo: Vec<(Selection, Selection)>,
+    wanted_col: Option<u64>,
+}
+impl Model {
+    pub fn new() -> Self {
+        Self {
+            doc: Document::untitled(),
+            page: None,
+            base: Arc::from([]),
+            files: Vec::new(),
+            journal_ok: true,
+            cursor: 0,
+            anchor: 0,
+            first_row: 0,
+            first_col: 0,
+            sidebar: true,
+            zoom: 1.,
+            lang: Lang::from_env(),
+            reduced: std::env::var_os("FORMA_REDUCED_MOTION").is_some(),
+            overlay: None,
+            notice: None,
+            journal_at: None,
+            generation: 0,
+            busy: false,
+            open_pending: false,
+            preedit: String::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            wanted_col: None,
+        }
+    }
+    pub fn load(&mut self, v: Loaded) {
+        self.page = v.page;
+        self.doc = v.doc;
+        self.base = v.base;
+        self.files = v.files;
+        self.journal_ok = v.journal_ok;
+        self.cursor = 0;
+        self.anchor = 0;
+        self.first_row = 0;
+        self.first_col = 0;
+        self.wanted_col = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.journal_at = None;
+        self.generation += 1;
+        self.preedit.clear();
+        self.overlay = None;
+        self.notice = v.warning.map(|v| (v, true)).or_else(|| {
+            v.recovered.then(|| {
+                (
+                    self.lang
+                        .t(
+                            "Recovered unsaved changes",
+                            "Несохранённые изменения восстановлены",
+                            "已恢复未保存的更改",
+                        )
+                        .to_owned(),
+                    false,
+                )
+            })
+        });
+    }
+    pub fn fresh(&mut self) {
+        self.load(Loaded {
+            doc: Document::untitled(),
+            page: None,
+            base: Arc::from([]),
+            files: Vec::new(),
+            warning: None,
+            journal_ok: true,
+            recovered: false,
+        })
+    }
+    pub fn path(&self) -> Option<&Path> {
+        self.page
+            .as_ref()
+            .map(|p| p.file.path())
+            .or_else(|| self.doc.path())
+    }
+    pub fn title(&self) -> String {
+        self.path()
+            .and_then(Path::file_name)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.lang.t("Untitled", "Без имени", "无标题").into())
+    }
+    pub fn pos(&self) -> (u64, u64) {
+        self.doc.position(self.cursor).unwrap_or_default()
+    }
+    fn selection(&self) -> Selection {
+        Selection {
+            cursor: self.cursor,
+            anchor: self.anchor,
+        }
+    }
+    fn set_selection(&mut self, s: Selection) {
+        self.cursor = s.cursor.min(self.doc.len_bytes());
+        self.anchor = s.anchor.min(self.doc.len_bytes());
+    }
+    pub fn range(&self) -> Range<u64> {
+        self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
+    }
+    pub fn select_to(&mut self, offset: u64, extend: bool) {
+        self.cursor = offset.min(self.doc.len_bytes());
+        if !extend {
+            self.anchor = self.cursor;
+        }
+        self.wanted_col = None;
+    }
+    pub fn err(&mut self, msg: impl ToString) {
+        self.notice = Some((msg.to_string(), true));
+    }
+    fn edited(&mut self) {
+        self.generation += 1;
+        self.preedit.clear();
+        self.wanted_col = None;
+        self.notice = None;
+        if self.journal_ok && self.doc.path().is_some() {
+            self.journal_at
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(180));
+        }
+    }
+    pub fn insert(&mut self, s: &str) {
+        if self.open_pending || self.page.is_some() {
+            return;
+        }
+        let before = self.selection();
+        let r = self.range();
+        let delta =
+            s.len() as u64 - s.as_bytes().windows(2).filter(|v| *v == b"\r\n").count() as u64;
+        match self.doc.replace(r.clone(), s) {
+            Ok(()) => {
+                self.select_to(r.start + delta, false);
+                let after = self.selection();
+                if self.undo.len() >= 256 {
+                    self.undo.remove(0);
+                }
+                self.undo.push((before, after));
+                self.redo.clear();
+                self.edited();
+            }
+            Err(e) => self.err(e),
+        }
+    }
+    pub fn erase(&mut self, back: bool) {
+        if self.range().is_empty() {
+            self.anchor = if back {
+                self.doc.previous_offset(self.cursor)
+            } else {
+                self.doc.next_offset(self.cursor)
+            }
+            .unwrap_or(self.cursor);
+        }
+        if !self.range().is_empty() {
+            self.insert("");
+        }
+    }
+    pub fn history(&mut self, undo: bool) {
+        if self.open_pending || self.page.is_some() {
+            return;
+        }
+        if undo && self.doc.undo() {
+            if let Some((b, a)) = self.undo.pop() {
+                self.set_selection(b);
+                self.redo.push((b, a));
+            } else {
+                self.set_selection(self.selection());
+            }
+            self.edited();
+        } else if !undo && self.doc.redo() {
+            if let Some((b, a)) = self.redo.pop() {
+                self.set_selection(a);
+                self.undo.push((b, a));
+            } else {
+                self.set_selection(self.selection());
+            }
+            self.edited();
+        }
+    }
+    pub fn move_h(&mut self, left: bool, extend: bool) {
+        let range = self.range();
+        let next = if !extend && !range.is_empty() {
+            Some(if left { range.start } else { range.end })
+        } else if left {
+            self.doc.previous_offset(self.cursor)
+        } else {
+            self.doc.next_offset(self.cursor)
+        };
+        if let Some(at) = next {
+            self.select_to(at, extend);
+        }
+    }
+    pub fn move_v(&mut self, lines: i64, extend: bool) {
+        let (row, col) = self.pos();
+        let col = self.wanted_col.unwrap_or(col);
+        let row = row
+            .saturating_add_signed(lines)
+            .min(self.doc.line_count().saturating_sub(1));
+        if let Some(at) = self.doc.offset_at(row, col) {
+            self.select_to(at, extend);
+            self.wanted_col = Some(col);
+        }
+    }
+    pub fn home_end(&mut self, end: bool, whole: bool, extend: bool) {
+        let (row, _) = self.pos();
+        let at = if whole {
+            if end {
+                self.doc.len_bytes()
+            } else {
+                0
+            }
+        } else {
+            self.doc
+                .offset_at(row, if end { u64::MAX } else { 0 })
+                .unwrap_or(self.cursor)
+        };
+        self.select_to(at, extend);
+    }
+    pub fn reveal(&mut self, l: Layout) {
+        let (row, col) = self.pos();
+        let rows = (l.editor.h / (LINE * self.zoom)).floor().max(1.) as u64;
+        if row < self.first_row {
+            self.first_row = row;
+        } else if row >= self.first_row.saturating_add(rows) {
+            self.first_row = row + 1 - rows;
+        }
+        let cols = ((l.editor.right() - l.code_x() - 16.) / (9.5 * self.zoom))
+            .floor()
+            .max(1.) as u64;
+        if col < self.first_col {
+            self.first_col = col.saturating_sub(4);
+        }
+        if col >= self.first_col.saturating_add(cols) {
+            self.first_col = col.saturating_sub(cols.saturating_sub(4));
+        }
+    }
+    pub fn find(&mut self, query: &str) {
+        if query.is_empty() {
+            return;
+        }
+        // Explicit literal search. Materialization is bounded by the ordinary
+        // document cap; paged files are not fed to this operation.
+        let text = self.doc.text();
+        let start = self.range().end.min(text.len() as u64) as usize;
+        if let Some(i) = text[start..]
+            .find(query)
+            .map(|i| i + start)
+            .or_else(|| text[..start].find(query))
+        {
+            self.anchor = i as u64;
+            self.cursor = (i + query.len()) as u64;
+            self.notice = None;
+        } else {
+            self.err(self.lang.t(
+                "No match in this file",
+                "Совпадений нет",
+                "文件中没有匹配项",
+            ));
+        }
+    }
+    pub fn can(&self, c: Cmd) -> bool {
+        if self.page.is_some()
+            && matches!(
+                c,
+                Cmd::Save | Cmd::SaveAs | Cmd::Find | Cmd::Undo | Cmd::Redo
+            )
+        {
+            return false;
+        }
+        if matches!(c, Cmd::ByteGoto | Cmd::BytePrev | Cmd::ByteNext) {
+            return self.page.is_some() && !self.busy;
+        }
+        match c {
+            Cmd::Undo => !self.open_pending && (!self.undo.is_empty() || self.doc.is_dirty()),
+            Cmd::Redo => !self.open_pending && !self.redo.is_empty(),
+            Cmd::Open | Cmd::Save | Cmd::SaveAs | Cmd::New | Cmd::OpenFile(_) => !self.busy,
+            _ => true,
+        }
+    }
+}

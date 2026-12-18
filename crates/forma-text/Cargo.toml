@@ -1,0 +1,15 @@
+[package]
+name = "forma-text"
+description = "Lossless text storage, persistent edits and safe saves for Forma IDE"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# Safe SEEK_DATA / SEEK_HOLE on supported kernels; portable fallback uses
+# bounded positional reads. No additional application-level unsafe code.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
