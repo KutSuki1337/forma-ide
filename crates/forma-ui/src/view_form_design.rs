@@ -2,7 +2,7 @@
 //! There are controls for the designer, not for executing form events.
 use super::{label, Cmd, Face, Frame, Hit, Interact, Lang, Rect, Text};
 use crate::{
-    form_design::{Direction, ExportNote, Geometry, Kind, Panel},
+    form_design::{Direction, ExportNote, Geometry, Kind, NestedTarget, Node, Panel},
     theme::*,
 };
 
@@ -61,6 +61,27 @@ fn control(
         cmd: c,
         enabled,
     });
+}
+
+fn leaf(f: &mut Frame, t: &mut Text, g: Geometry, n: &Node, r: Rect) {
+    f.scene.clip(r.intersection(g.board));
+    if n.kind == Kind::Button {
+        f.scene.box_(r, 4. * g.fit(), AMBER);
+    }
+    let pad = 7. * g.fit();
+    label(
+        t,
+        &mut f.scene,
+        r.x + pad,
+        r.y,
+        r.w - 2. * pad,
+        r.h,
+        &n.text,
+        Face::Ui,
+        (14. * g.fit()).max(6.),
+        if n.kind == Kind::Button { BACK } else { TEXT },
+    );
+    f.scene.clip(g.board);
 }
 
 pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &Interact) {
@@ -131,8 +152,9 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
     } else {
         Cmd::FormMode.label(lang)
     };
-    let html_tools = panel.supports_html().then(|| g.html_tools());
-    let tools: &[Rect] = match &html_tools {
+    let nested_axis = panel.nested_axis();
+    let extra_tools = (panel.supports_html() || nested_axis.is_some()).then(|| g.html_tools());
+    let tools: &[Rect] = match &extra_tools {
         Some(rects) => rects,
         None => &g.tools,
     };
@@ -173,9 +195,32 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
         control(f, t, i, tools[idx], cmd, name, enabled, active);
     }
     if let Some(&r) = tools.get(4) {
-        let cmd = Cmd::FormCreateHtml;
-        let name = if r.w < 112. { "HTML" } else { cmd.label(lang) };
-        control(f, t, i, r, cmd, name, !panel.dragging(), false);
+        if let Some(axis) = nested_axis {
+            let name = match (axis, r.w < 112.) {
+                (Direction::Row, true) => lang.t("Column", "Колонка", "纵排"),
+                (Direction::Column, true) => lang.t("Row", "Ряд", "横排"),
+                (Direction::Row, false) => {
+                    lang.t("Set inner column", "Вложенный: колонка", "内层改为纵排")
+                }
+                (Direction::Column, false) => {
+                    lang.t("Set inner row", "Вложенный: ряд", "内层改为横排")
+                }
+            };
+            control(
+                f,
+                t,
+                i,
+                r,
+                Cmd::FormFlipInner,
+                name,
+                panel.can_flip_inner(),
+                false,
+            );
+        } else {
+            let cmd = Cmd::FormCreateHtml;
+            let name = if r.w < 112. { "HTML" } else { cmd.label(lang) };
+            control(f, t, i, r, cmd, name, !panel.dragging(), false);
+        }
     }
 
     f.scene.clip(g.board);
@@ -211,34 +256,32 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
             );
         }
     }
-    for n in panel.nodes() {
-        let r = g.component(panel.displayed(n), n);
-        f.scene.clip(r.intersection(g.board));
-        if n.kind == Kind::Button {
-            f.scene.box_(r, 4. * g.fit(), AMBER);
+    if nested_axis.is_some() {
+        for item in panel.nested_items() {
+            let r = g.area(item.at, item.size.0, item.size.1);
+            let selected = panel.selection == Some(item.id);
+            if let Some(n) = item.leaf {
+                leaf(f, t, g, n, r);
+                if !panel.preview && selected {
+                    outline(f, r, AMBER_HOVER);
+                }
+            } else if !panel.preview {
+                f.scene.box_(r, 0., CHROME);
+                outline(f, r, if selected { AMBER_HOVER } else { EDGE });
+            }
         }
-        let pad = 7. * g.fit();
-        label(
-            t,
-            &mut f.scene,
-            r.x + pad,
-            r.y,
-            r.w - 2. * pad,
-            r.h,
-            &n.text,
-            Face::Ui,
-            (14. * g.fit()).max(6.),
-            if n.kind == Kind::Button { BACK } else { TEXT },
-        );
-        f.scene.clip(g.board);
-    }
-    if !panel.preview {
-        if let Some(selected) = panel.nodes().iter().find(|n| Some(n.id) == panel.selection) {
-            outline(
-                f,
-                g.component(panel.displayed(selected), selected),
-                AMBER_HOVER,
-            );
+    } else {
+        for n in panel.nodes() {
+            leaf(f, t, g, n, g.component(panel.displayed(n), n));
+        }
+        if !panel.preview {
+            if let Some(selected) = panel.nodes().iter().find(|n| Some(n.id) == panel.selection) {
+                outline(
+                    f,
+                    g.component(panel.displayed(selected), selected),
+                    AMBER_HOVER,
+                );
+            }
         }
     }
     f.scene.clip(p);
@@ -267,6 +310,39 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
             "Только предпросмотр · Без действий",
             "仅视觉预览 · 不执行操作",
         )
+    } else if nested_axis.is_some() {
+        match panel.nested_target() {
+            Some(NestedTarget::Group(_)) if !panel.nested_flip_fits() => lang.t(
+                "Inner axis cannot flip · Not enough space in the root stack",
+                "Сменить ось нельзя · В корневом стеке не хватает места",
+                "无法切换内层方向 · 根容器空间不足",
+            ),
+            Some(NestedTarget::Group(Direction::Row)) => lang.t(
+                "Inner stack · Axis control reflows it · Left/Right moves it",
+                "Вложенный стек · Смена оси перестраивает · Влево/вправо перемещает",
+                "内层容器 · 方向按钮重新布局 · 左右键调序",
+            ),
+            Some(NestedTarget::Group(Direction::Column)) => lang.t(
+                "Inner stack · Axis control reflows it · Up/Down moves it",
+                "Вложенный стек · Смена оси перестраивает · Вверх/вниз перемещает",
+                "内层容器 · 方向按钮重新布局 · 上下键调序",
+            ),
+            Some(NestedTarget::Leaf(Direction::Row)) => lang.t(
+                "Row child · Left/Right reorders within its parent",
+                "Элемент ряда · Влево/вправо меняет порядок в родителе",
+                "横向子组件 · 左右键在父容器内调序",
+            ),
+            Some(NestedTarget::Leaf(Direction::Column)) => lang.t(
+                "Column child · Up/Down reorders within its parent",
+                "Элемент колонки · Вверх/вниз меняет порядок в родителе",
+                "纵向子组件 · 上下键在父容器内调序",
+            ),
+            _ => lang.t(
+                "Nested form v3 · Drag root padding · Select inner padding to edit its axis",
+                "Вложенная форма v3 · За отступ можно двигать корень или выбрать вложенный стек",
+                "嵌套表单 v3 · 拖动根容器留白 · 选择内层留白可切换方向",
+            ),
+        }
     } else if let Some(s) = stack {
         if panel.selection.is_some_and(|id| id != s.id) {
             match s.direction {

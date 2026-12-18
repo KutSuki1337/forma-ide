@@ -1437,8 +1437,8 @@ impl Shell {
             ToggleMinimap => {}
             DesignForm => self.form_start(),
             ImportGeneratedHtml => self.form_import_html(),
-            FormMode | FormUndo | FormRedo | FormExport | FormCreateHtml | FormClose | FormBack
-            | FormDiscard => {
+            FormMode | FormUndo | FormRedo | FormExport | FormCreateHtml | FormFlipInner
+            | FormClose | FormBack | FormDiscard => {
                 self.form_command(c, el);
             }
             ToggleStickyScroll => {

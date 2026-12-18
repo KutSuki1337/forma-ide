@@ -5,8 +5,10 @@ use serde::de::{value::MapAccessDeserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::VecDeque, fmt, marker::PhantomData, path::Path};
 mod html;
+mod nested;
 mod stack;
 pub(crate) use html::{import_generated_html, HtmlImportError};
+pub(crate) use nested::Target as NestedTarget;
 pub(crate) use stack::Direction;
 use stack::Stack;
 
@@ -184,6 +186,9 @@ pub(crate) struct Panel {
     nodes: Vec<Node>, // paint order, back to front
     stack: Option<Stack>,
     baseline: Baseline,
+    // Exclusively v3. `new` remains legacy-only; v3 never populates its
+    // v1/v2 nodes, stack, or history and cannot enter their codecs.
+    nested: Option<Box<nested::State>>,
     pub(crate) selection: Option<u16>,
     pub(crate) preview: bool,
     // Some(exit_application) while asking to discard this copy.
@@ -209,6 +214,13 @@ impl Panel {
             stack::VERSION => {
                 let (s, nodes) = stack::parse(text)?;
                 Ok(Self::new(nodes, Some(s)))
+            }
+            nested::VERSION => {
+                let layout = nested::parse(text)?;
+                let mut panel = Self::new(Vec::new(), None);
+                panel.selection = Some(layout.root_id());
+                panel.nested = Some(Box::new(layout));
+                Ok(panel)
             }
             _ => Err(Error::Version),
         }
@@ -251,6 +263,7 @@ impl Panel {
             nodes,
             stack,
             baseline,
+            nested: None,
             selection,
             preview: false,
             confirm: None,
@@ -262,7 +275,9 @@ impl Panel {
     }
 
     pub(crate) fn export(&self) -> Result<String, Error> {
-        let mut json = if let Some(s) = &self.stack {
+        let mut json = if let Some(layout) = &self.nested {
+            layout.export()?
+        } else if let Some(s) = &self.stack {
             stack::export(s, &self.nodes)?
         } else {
             serde_json::to_string_pretty(&Output {
@@ -284,11 +299,47 @@ impl Panel {
     }
 
     pub(crate) fn supports_html(&self) -> bool {
-        self.stack.is_some()
+        self.nested.is_none() && self.stack.is_some()
     }
 
     pub(crate) fn export_html(&self) -> Result<String, Error> {
+        if self.nested.is_some() {
+            return Err(Error::Version);
+        }
         html::render(self.stack.ok_or(Error::Version)?, &self.nodes)
+    }
+
+    pub(crate) fn nested_axis(&self) -> Option<Direction> {
+        self.nested.as_deref().map(nested::State::inner_axis)
+    }
+    pub(crate) fn nested_flip_fits(&self) -> bool {
+        self.nested.as_deref().is_some_and(nested::State::flip_fits)
+    }
+    pub(crate) fn can_flip_inner(&self) -> bool {
+        !self.preview
+            && !self.dragging()
+            && self.confirm.is_none()
+            && self
+                .nested
+                .as_ref()
+                .is_some_and(|n| self.selection == Some(n.inner_id()) && n.flip_fits())
+    }
+    pub(crate) fn flip_inner(&mut self) {
+        if self.can_flip_inner()
+            && self.nested.as_mut().is_some_and(|n| {
+                let id = n.inner_id();
+                n.flip(id)
+            })
+        {
+            self.export_note = None;
+        }
+    }
+    pub(crate) fn nested_target(&self) -> Option<NestedTarget> {
+        self.nested.as_ref()?.target(self.selection?)
+    }
+    pub(crate) fn nested_items(&self) -> impl Iterator<Item = nested::DrawItem<'_>> {
+        let draft = self.drag.map(|drag| drag.action.after);
+        self.nested.iter().flat_map(move |n| n.items(draft))
     }
 
     pub(crate) fn nodes(&self) -> &[Node] {
@@ -312,6 +363,9 @@ impl Panel {
         self.draft(n.id, n.point())
     }
     pub(crate) fn dirty(&self) -> bool {
+        if let Some(n) = &self.nested {
+            return n.dirty();
+        }
         match &self.baseline {
             Baseline::Flat(points) => self
                 .nodes
@@ -325,10 +379,14 @@ impl Panel {
         }
     }
     pub(crate) fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.nested
+            .as_deref()
+            .map_or(!self.undo.is_empty(), nested::State::can_undo)
     }
     pub(crate) fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.nested
+            .as_deref()
+            .map_or(!self.redo.is_empty(), nested::State::can_redo)
     }
     pub(crate) fn dragging(&self) -> bool {
         self.drag.is_some()
@@ -342,6 +400,15 @@ impl Panel {
             return;
         }
         self.cancel_drag();
+        if let Some(n) = &self.nested {
+            self.selection = n.pick(p);
+            let root = n.root_id();
+            let at = n.origin();
+            if self.selection == Some(root) {
+                self.select_drag(root, at, p);
+            }
+            return;
+        }
         if let Some(s) = self.stack {
             self.selection = None;
             if contains(s.point(), s.width, s.height, p) {
@@ -387,7 +454,9 @@ impl Panel {
             return;
         }
         if let Some(d) = &mut self.drag {
-            let size = if let Some(s) = self.stack {
+            let size = if let Some(n) = &self.nested {
+                (n.root_id() == d.action.id).then(|| n.root_size())
+            } else if let Some(s) = self.stack {
                 (s.id == d.action.id).then_some((s.width, s.height))
             } else {
                 self.nodes
@@ -409,7 +478,14 @@ impl Panel {
 
     pub(crate) fn finish_drag(&mut self) {
         if let Some(d) = self.drag.take() {
-            self.commit(Edit::Move(d.action));
+            if let Some(n) = &mut self.nested {
+                let move_edit = d.action;
+                if n.move_root(move_edit.id, move_edit.before, move_edit.after) {
+                    self.export_note = None;
+                }
+            } else {
+                self.commit(Edit::Move(d.action));
+            }
         }
     }
 
@@ -418,7 +494,14 @@ impl Panel {
         self.preview = !self.preview;
     }
     pub(crate) fn cycle_node(&mut self, back: bool) {
-        if self.preview || self.dragging() || self.nodes.is_empty() {
+        if self.preview || self.dragging() {
+            return;
+        }
+        if let Some(n) = &self.nested {
+            self.selection = n.cycle(self.selection, back);
+            return;
+        }
+        if self.nodes.is_empty() {
             return;
         }
         let count = self.nodes.len() + usize::from(self.stack.is_some());
@@ -440,6 +523,12 @@ impl Panel {
     }
     pub(crate) fn nudge(&mut self, dx: i16, dy: i16) {
         if self.preview || self.dragging() || self.confirm.is_some() {
+            return;
+        }
+        if let Some(n) = &mut self.nested {
+            if self.selection.is_some_and(|id| n.nudge(id, dx, dy)) {
+                self.export_note = None;
+            }
             return;
         }
         if let Some(s) = self.stack {
@@ -549,6 +638,13 @@ impl Panel {
     }
     pub(crate) fn undo(&mut self) {
         self.cancel_drag();
+        if let Some(n) = &mut self.nested {
+            if let Some(id) = n.undo() {
+                self.selection = Some(id);
+                self.export_note = None;
+            }
+            return;
+        }
         if let Some(m) = self.undo.back().copied() {
             if self.apply(m, false) {
                 self.undo.pop_back();
@@ -558,6 +654,13 @@ impl Panel {
     }
     pub(crate) fn redo(&mut self) {
         self.cancel_drag();
+        if let Some(n) = &mut self.nested {
+            if let Some(id) = n.redo() {
+                self.selection = Some(id);
+                self.export_note = None;
+            }
+            return;
+        }
         if let Some(m) = self.redo.last().copied() {
             if self.apply(m, true) {
                 self.redo.pop();
