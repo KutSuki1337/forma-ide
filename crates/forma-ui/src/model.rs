@@ -90,6 +90,14 @@ pub enum Cmd {
     Sidebar,
     ToggleMinimap,
     ToggleStickyScroll,
+    DesignForm,
+    FormMode,
+    FormUndo,
+    FormRedo,
+    FormExport,
+    FormClose,
+    FormBack,
+    FormDiscard,
     MinimapFocus,
     Palette,
     FileMenu,
@@ -199,6 +207,18 @@ impl Cmd {
                 "Закреплять заголовок блока",
                 "切换粘性滚动",
             ),
+            DesignForm => l.t(
+                "Design Forma form…",
+                "Конструктор формы Forma…",
+                "设计 Forma 表单…",
+            ),
+            FormMode => l.t("Preview", "Предпросмотр", "预览"),
+            FormUndo => l.t("Undo", "Отменить", "撤销"),
+            FormRedo => l.t("Redo", "Повторить", "重做"),
+            FormExport => l.t("Export JSON", "Экспорт JSON", "导出 JSON"),
+            FormClose => l.t("Close", "Закрыть", "关闭"),
+            FormBack => l.t("Keep editing", "Продолжить правку", "继续编辑"),
+            FormDiscard => l.t("Discard", "Сбросить", "放弃"),
             MinimapFocus => l.t("Minimap", "Миникарта", "缩略图"),
             Palette => l.t("Commands", "Команды", "命令"),
             FileMenu => l.t("File", "Файл", "文件"),
@@ -406,6 +426,7 @@ impl Menu {
                 Sidebar,
                 ToggleMinimap,
                 ToggleStickyScroll,
+                DesignForm,
                 TaskPanel,
                 TerminalPanel,
                 DatabaseOpen,
@@ -443,6 +464,7 @@ impl Menu {
                 TerminalStop,
                 DatabaseOpen,
                 ProjectFind,
+                DesignForm,
                 TaskUp,
                 TaskDown,
                 ByteGoto,
@@ -540,6 +562,7 @@ impl Field {
 pub enum Overlay {
     ProjectPreview,
     DatabaseSchema,
+    FormDesigner,
     Replace,
     Menu(Menu, usize),
     Prompt(Prompt, Field),
@@ -1124,6 +1147,11 @@ impl Model {
                     && matches!(self.overlay, Some(Overlay::Prompt(Prompt::Find, _)))
             }
             Cmd::ToggleMinimap => self.minimap || self.minimap_eligible(),
+            Cmd::DesignForm => {
+                !self.busy
+                    && self.page.is_none()
+                    && crate::form_design::supports_path(self.doc.path())
+            }
             Cmd::MinimapFocus => self.show_minimap() && !self.busy,
             Cmd::ColumnGrid => self.page.is_none() && !self.busy,
             Cmd::ColumnPad => self.block.is_some(),

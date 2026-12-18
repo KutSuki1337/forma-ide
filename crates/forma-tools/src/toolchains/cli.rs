@@ -3,9 +3,12 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::{discover, probe, CandidateKind, CandidateOrigin, Selection, Tool};
+use super::{
+    discover, probe, rust_targets, CandidateKind, CandidateOrigin, RustTargetInventory,
+    RustTargetStatus, Selection, Tool,
+};
 
-const USAGE: &str = "Usage: forma-ide tools list [TOOL]\n       forma-ide tools version TOOL -- ABSOLUTE_EXECUTABLE\n       forma-ide tools version npm --node ABSOLUTE_NODE -- ABSOLUTE_NPM_CLI_JS\nTools: rustc, cargo, python, cmake, ninja, make, node, npm.\nListing never runs a tool. Version runs only an explicitly trusted installed binary; no downloads or installs.";
+const USAGE: &str = "Usage: forma-ide tools list [TOOL]\n       forma-ide tools version TOOL -- ABSOLUTE_EXECUTABLE\n       forma-ide tools version npm --node ABSOLUTE_NODE -- ABSOLUTE_NPM_CLI_JS\n       forma-ide tools rust-targets [--target TRIPLE] -- ABSOLUTE_RUSTUP_TOOLCHAIN\nTools: rustc, cargo, python, cmake, ninja, make, node, npm.\nListing never runs a tool. Version runs only an explicitly trusted installed binary; no downloads or installs. Rust targets reports local std archive presence only, not linker or execution readiness.";
 
 pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
     match args {
@@ -18,6 +21,17 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
             Some(tool) => list_inventory(Some(tool)),
             None => usage(),
         },
+        [action, sep, path] if action == "rust-targets" && sep == "--" => {
+            rust_target_inventory(Path::new(path), None)
+        }
+        [action, flag, target, sep, path]
+            if action == "rust-targets" && flag == "--target" && sep == "--" =>
+        {
+            let Some(target) = target.to_str() else {
+                return usage();
+            };
+            rust_target_inventory(Path::new(path), Some(target))
+        }
         [version, tool, sep, path] if version == "version" && sep == "--" => {
             let Some(tool) = parse_tool(tool) else {
                 return usage();
@@ -63,6 +77,35 @@ fn report(selection: Selection<'_>) -> io::Result<ExitCode> {
         version.number
     )?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn rust_target_inventory(path: &Path, target: Option<&str>) -> io::Result<ExitCode> {
+    let report = rust_targets(path, target)?;
+    let mut out = io::stdout().lock();
+    match report {
+        RustTargetInventory::NotVerified(reason) => {
+            writeln!(out, "not_verified\t{}", reason.code())?;
+            Ok(ExitCode::FAILURE)
+        }
+        RustTargetInventory::Observed {
+            targets,
+            other_declared_targets,
+        } => {
+            let mut verified = true;
+            for row in targets {
+                writeln!(out, "{}\t{}", row.triple, row.status.code())?;
+                verified &= row.status != RustTargetStatus::NotVerified;
+            }
+            if other_declared_targets != 0 {
+                writeln!(out, "other_declared_targets\t{other_declared_targets}")?;
+            }
+            Ok(if verified {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+    }
 }
 
 fn list_inventory(filter: Option<Tool>) -> io::Result<ExitCode> {

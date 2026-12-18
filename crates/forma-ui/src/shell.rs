@@ -1,5 +1,7 @@
 #[path = "shell_db_schema.rs"]
 mod database_io;
+#[path = "shell_form_design.rs"]
+mod form_io;
 #[path = "shell_minimap.rs"]
 mod minimap_io;
 #[path = "shell_project_find.rs"]
@@ -187,6 +189,7 @@ pub fn snapshot(
             database: None,
             project: None,
             minimap: minimap::Paint::Pending,
+            form: None,
             picker: None,
             regex: None,
             replace: None,
@@ -319,7 +322,8 @@ struct Shell {
     resume_terminal_after_close_cancel: bool,
     highlighter: Hub,
     minimap: minimap::Hub,
-    minimap_ime_pending: bool,
+    form: Option<crate::form_design::Panel>,
+    non_editor_ime_pending: bool,
     picker: Picker,
     definition: definition::Jobs,
     definition_occluded: bool,
@@ -374,7 +378,8 @@ impl Shell {
             resume_terminal_after_close_cancel: false,
             highlighter,
             minimap,
-            minimap_ime_pending: false,
+            form: None,
+            non_editor_ime_pending: false,
             picker,
             definition,
             definition_occluded: false,
@@ -453,6 +458,7 @@ impl Shell {
     }
     fn switched(&mut self) {
         self.definition.cancel();
+        self.form = None;
         self.minimap.observe(Instant::now(), None);
         self.project_close();
         self.db_close();
@@ -1163,6 +1169,10 @@ impl Shell {
         self.notify();
     }
     fn command(&mut self, c: Cmd, el: &ActiveEventLoop) {
+        if self.in_form() {
+            self.form_command(c, el);
+            return;
+        }
         if c == Cmd::Find && self.m.page.is_some() {
             self.m.err(self.m.lang.t("Find is unavailable in the paged hex viewer. Use Go to byte.","Поиск текста недоступен в постраничном hex-просмотре. Используйте переход к байту.","分页十六进制视图不支持文本搜索。请跳转到字节。"));
             return;
@@ -1386,6 +1396,10 @@ impl Shell {
             }
             Sidebar => self.m.sidebar = !self.m.sidebar,
             ToggleMinimap => {}
+            DesignForm => self.form_start(),
+            FormMode | FormUndo | FormRedo | FormExport | FormClose | FormBack | FormDiscard => {
+                self.form_command(c, el);
+            }
             ToggleStickyScroll => {
                 self.m.sticky_scroll = !self.m.sticky_scroll;
                 let l = self.m.lang;
@@ -1561,6 +1575,7 @@ impl Shell {
                             }
                         }
                     }
+                    Some(Overlay::FormDesigner) => self.m.overlay = Some(Overlay::FormDesigner),
                     Some(
                         Overlay::ProjectPreview
                         | Overlay::DatabaseSchema
@@ -1744,6 +1759,7 @@ impl Shell {
     }
     fn key(&mut self, e: KeyEvent, el: &ActiveEventLoop) {
         if e.state != ElementState::Pressed
+            || self.form_key(&e, el)
             || self.minimap_key(&e)
             || self.terminal_key(&e, el)
             || self.db_key(&e, el)
@@ -2261,6 +2277,9 @@ impl Shell {
     }
     fn pointer_move(&mut self, x: f32, y: f32) {
         self.interaction.pointer = (x, y);
+        if self.form_mouse_move((x, y)) {
+            return;
+        }
         if self.find_drag {
             self.find_hit(x, y, true);
         } else if self.block_drag {
@@ -2309,6 +2328,9 @@ impl Shell {
             .round() as u64;
     }
     fn pointer(&mut self, state: ElementState, el: &ActiveEventLoop) {
+        if self.form_pointer(state, el) {
+            return;
+        }
         let p = self.interaction.pointer;
         let hit = self.frame.as_ref().and_then(|f| f.hit(p));
         if state == ElementState::Pressed {
@@ -2464,6 +2486,7 @@ impl Shell {
                 database: Some(&self.db_viewer),
                 project: Some(&self.project),
                 minimap: self.minimap.paint(live_minimap),
+                form: self.form.as_ref(),
                 regex: Some(&self.rx),
                 picker: Some(&self.picker),
                 replace: Some(&self.replace),
@@ -2764,12 +2787,17 @@ impl ApplicationHandler<Complete> for Shell {
         }
         match event {
             WindowEvent::CloseRequested => {
+                if self.in_form() {
+                    self.form_request_close(true, el);
+                    return;
+                }
                 self.start_next(Next::Exit, el, false);
                 self.notify();
             }
             WindowEvent::Destroyed => el.exit(),
             WindowEvent::RedrawRequested => self.redraw(el),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.form_ungrab();
                 if self.m.minimap {
                     self.frame = None;
                     self.sync_minimap(Instant::now());
@@ -2779,6 +2807,7 @@ impl ApplicationHandler<Complete> for Shell {
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
             WindowEvent::Occluded(value) => self.definition_occluded = value,
             WindowEvent::Focused(false) => {
+                self.form_ungrab();
                 if self.interaction.focus == Some(Cmd::MinimapFocus) {
                     self.interaction.focus = None;
                 }
@@ -2812,7 +2841,10 @@ impl ApplicationHandler<Complete> for Shell {
                 self.notify();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
-                if std::mem::take(&mut self.minimap_ime_pending) || self.minimap_focused() {
+                if std::mem::take(&mut self.non_editor_ime_pending)
+                    || self.in_form()
+                    || self.minimap_focused()
+                {
                     self.clear_preedit();
                     self.term_ime = Composition::default();
                     return;
@@ -2822,18 +2854,18 @@ impl ApplicationHandler<Complete> for Shell {
                 self.notify();
             }
             WindowEvent::Ime(Ime::Preedit(s, _)) => {
-                if self.minimap_focused() {
-                    self.minimap_ime_pending |= !s.is_empty();
+                if self.in_form() || self.minimap_focused() {
+                    self.non_editor_ime_pending |= !s.is_empty();
                     return;
                 }
                 if !s.is_empty() {
-                    self.minimap_ime_pending = false;
+                    self.non_editor_ime_pending = false;
                 }
                 self.preedit(s);
                 self.notify();
             }
             WindowEvent::Ime(Ime::Disabled) => {
-                self.minimap_ime_pending = false;
+                self.non_editor_ime_pending = false;
                 self.term_ime = Composition::default();
                 self.clear_preedit();
                 self.notify();
@@ -2843,6 +2875,7 @@ impl ApplicationHandler<Complete> for Shell {
                 self.pointer_move(position.x as f32 / s, position.y as f32 / s);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.form_ungrab();
                 self.interaction.pointer = (-100., -100.);
                 self.notify();
             }
@@ -2945,8 +2978,10 @@ impl ApplicationHandler<Complete> for Shell {
                 self.notify();
             }
             WindowEvent::DroppedFile(p) => {
-                self.start_next(Next::Open(p), el, false);
-                self.notify();
+                if !self.in_form() {
+                    self.start_next(Next::Open(p), el, false);
+                    self.notify();
+                }
             }
             _ => {}
         }

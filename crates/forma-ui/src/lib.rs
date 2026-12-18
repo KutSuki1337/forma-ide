@@ -7,6 +7,7 @@ mod db_schema;
 mod definition;
 mod fold_jobs;
 mod folding;
+mod form_design;
 mod highlights;
 mod layout;
 mod lexical;

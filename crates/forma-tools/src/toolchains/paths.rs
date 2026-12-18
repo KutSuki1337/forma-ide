@@ -59,17 +59,28 @@ impl LocalPaths {
     }
 
     pub(crate) fn canonical_local(&self, path: &Path) -> io::Result<PathBuf> {
+        self.resolve_local(path, true)
+    }
+
+    /// Reject ordinary and reparse links instead of resolving their targets.
+    pub(super) fn direct_local(&self, path: &Path) -> io::Result<PathBuf> {
+        self.resolve_local(path, false)
+    }
+
+    fn resolve_local(&self, path: &Path, follow_links: bool) -> io::Result<PathBuf> {
         if !local_absolute(path) {
             return Err(input("select an absolute local disk path"));
         }
         #[cfg(unix)]
         let canonical = {
-            let canonical = self.mounts.resolve(path)?;
+            let canonical = self.mounts.resolve(path, follow_links)?;
             self.mounts.verify_resolved(&canonical)?;
             canonical
         };
         #[cfg(windows)]
         let canonical = {
+            // Windows discovery already requires direct, non-reparse paths.
+            let _ = follow_links;
             check_windows_components(path)?;
             path.canonicalize()?
         };
@@ -594,7 +605,7 @@ mod unix_mounts {
             Err(mount_error())
         }
 
-        pub(super) fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
+        pub(super) fn resolve(&self, path: &Path, follow_links: bool) -> io::Result<PathBuf> {
             let mut todo: VecDeque<_> = parts(path).collect();
             let mut current = PathBuf::from("/");
             let mut links = 0;
@@ -620,6 +631,9 @@ mod unix_mounts {
                         }
                         self.require_local(&current)?;
                         if fs::symlink_metadata(&current)?.file_type().is_symlink() {
+                            if !follow_links {
+                                return Err(input("symbolic links are not inspected"));
+                            }
                             links += 1;
                             if links > 40 {
                                 return Err(input("selected path exceeds the symbolic link bound"));
@@ -725,8 +739,15 @@ mod unix_mounts {
                 },
             ]);
             assert_eq!(
-                mounts.resolve(&root.join("link")).unwrap_err().kind(),
+                mounts.resolve(&root.join("link"), true).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                mounts
+                    .resolve(&root.join("link"), false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
             );
         }
     }

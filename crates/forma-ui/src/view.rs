@@ -2,6 +2,8 @@
 mod column_view;
 #[path = "view_find.rs"]
 mod find_view;
+#[path = "view_form_design.rs"]
+mod form_view;
 #[path = "view_minimap.rs"]
 mod minimap_view;
 #[path = "view_project_find.rs"]
@@ -372,6 +374,7 @@ pub struct Workspace<'a> {
     pub picker: Option<&'a crate::symbols::Picker>,
     pub paint: crate::highlights::Paint<'a>,
     pub minimap: crate::minimap::Paint<'a>,
+    pub form: Option<&'a crate::form_design::Panel>,
     pub tabs: &'a crate::tabs::Strip,
     pub tasks: &'a crate::tasks::Tasks,
     pub terminal: &'a crate::terminal_panel::Panel,
@@ -1460,6 +1463,11 @@ fn overlay_view(
         f.scene.box_(l.bounds, 0., Ink(0, 0, 0, 101));
     }
     match o {
+        Overlay::FormDesigner => {
+            if let Some(form) = workspace.form {
+                form_view::draw(f, t, m.lang, form, i);
+            }
+        }
         Overlay::ProjectPreview => {
             if let Some(project) = workspace.project {
                 project_view::show(f, t, m, project, i, dt);

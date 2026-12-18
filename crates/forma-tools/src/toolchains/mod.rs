@@ -5,11 +5,15 @@
 
 mod cli;
 pub(crate) mod paths;
+mod rust_targets;
 #[cfg(test)]
 mod tests;
 mod versions;
 
 pub use cli::cli;
+pub use rust_targets::{
+    rust_targets, RustTargetInventory, RustTargetProblem, RustTargetRow, RustTargetStatus,
+};
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
