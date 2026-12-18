@@ -8,6 +8,7 @@ mod blame;
 mod branches;
 mod cli;
 mod commit;
+mod hooks;
 mod hunk;
 mod index;
 mod local_read;
@@ -346,6 +347,10 @@ impl GitRepo {
 
     fn read_command(&self) -> io::Result<CommandSpec> {
         self.require_modern_git()?;
+        self.read_command_for_verified_git()
+    }
+
+    fn read_command_for_verified_git(&self) -> io::Result<CommandSpec> {
         // Git status/diff may apply "clean" filters when inspecting unstaged
         // changes. Inspect *only effective key names*, never filter commands,
         // URLs or configuration values; neutralize those drivers explicitly.

@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
+use super::hooks::{self, COMMIT_HOOKS};
 use super::{
-    complete, execute, failed, input_error, local_path, parse, run, secrets, CommandSpec, GitPath,
-    GitRepo,
+    complete, execute, input_error, local_path, parse, run, secrets, CommandSpec, GitPath, GitRepo,
 };
 
 const MAX_INDEX_BYTES: usize = 8 * 1024 * 1024;
@@ -104,15 +104,9 @@ impl Snapshot {
     }
 
     pub(super) fn command(&self, command: CommandSpec) -> CommandSpec {
-        let mut hooks = OsString::from("core.hooksPath=");
-        hooks.push(&self.empty_hooks);
-        command.arg("-c").arg(hooks).args([
+        hooks::write_command(command, &self.empty_hooks).args([
             "-c",
             "commit.gpgSign=false",
-            "-c",
-            "gc.auto=0",
-            "-c",
-            "maintenance.auto=false",
             "-c",
             "core.splitIndex=false",
         ])
@@ -281,6 +275,7 @@ impl GitRepo {
             .arg(&plan.head.branch)
             .arg(&oid)
             .arg(old);
+        self.check_commit_hooks()?;
         execute(&update, "update confirmed branch")?;
         Ok(CommitReceipt {
             branch: plan.head.branch,
@@ -320,92 +315,7 @@ impl GitRepo {
     }
 
     fn check_commit_hooks(&self) -> io::Result<()> {
-        self.require_no_hooks(&[
-            "pre-commit",
-            "prepare-commit-msg",
-            "commit-msg",
-            "post-commit",
-            "post-rewrite",
-            "reference-transaction",
-            "pre-auto-gc",
-        ])
-    }
-
-    pub(super) fn require_no_hooks(&self, hooks_to_check: &[&str]) -> io::Result<()> {
-        // Detect effective hooks configuration without loading it into the
-        // subsequent commit commands. Ask for the key name only, not values.
-        let mut probe = self.base_config(false).args([
-            "config",
-            "--includes",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            r"^core\.hookspath$",
-        ]);
-        if [
-            "GIT_CONFIG_GLOBAL",
-            "GIT_CONFIG_SYSTEM",
-            "GIT_CONFIG_COUNT",
-            "GIT_CONFIG_PARAMETERS",
-        ]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some())
-        {
-            return Err(input_error("custom Git configuration environment is present; use regular Git to honor project checks"));
-        }
-        if let Some(directory) = std::env::var_os("XDG_CONFIG_HOME") {
-            let directory = Path::new(&directory);
-            if !directory.is_absolute() || local_path(directory).is_err() {
-                return Err(input_error(
-                    "custom Git config directory is not a local absolute path",
-                ));
-            }
-            probe = probe.env("XDG_CONFIG_HOME", directory);
-        }
-        let configured = complete(run(&probe)?)?;
-        if configured.success() {
-            return Err(input_error(
-                "a Git hooks directory is configured; use regular Git to honor project checks",
-            ));
-        }
-        if configured.exit_code != Some(1)
-            || !configured.stderr.is_empty()
-            || !configured.stdout.is_empty()
-        {
-            return Err(failed("verify configured commit hooks", &configured));
-        }
-        let hooks = self.git_dir.join("hooks");
-        match fs::symlink_metadata(&hooks) {
-            Ok(meta) if !meta.file_type().is_dir() => {
-                return Err(input_error(
-                    "Git hooks directory is not a direct local directory; use regular Git",
-                ));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        for name in hooks_to_check {
-            let meta = match fs::symlink_metadata(hooks.join(name)) {
-                Ok(meta) => meta,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            #[cfg(unix)]
-            let active = {
-                use std::os::unix::fs::PermissionsExt;
-                !meta.file_type().is_file() || meta.permissions().mode() & 0o111 != 0
-            };
-            #[cfg(not(unix))]
-            let active = {
-                let _ = meta;
-                true
-            };
-            if active {
-                return Err(input_error("active Git commit/reference or index hook found; use regular Git to honor project checks"));
-            }
-        }
-        Ok(())
+        self.require_no_hooks(COMMIT_HOOKS)
     }
 
     fn commit_identity(&self) -> io::Result<(String, String)> {

@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path};
 
+use super::hooks::{WriteHookProfile, INDEX_HOOKS};
 use super::{
     complete, execute, failed, input_error, parse, run, CommandSpec, GitPath, GitRepo, MAX_PATH,
 };
@@ -35,7 +36,9 @@ impl GitRepo {
     /// directory-wide/glob semantics, symlinks, and unresolved merge entries.
     pub fn stage(&self, selected: impl AsRef<Path>) -> io::Result<IndexChange> {
         let file = Selection::new(&self.root, selected.as_ref())?;
-        let command = self.read_command()?;
+        self.require_modern_git()?;
+        self.require_no_hooks(INDEX_HOOKS)?;
+        let command = self.read_command_for_verified_git()?;
         let before = self.index_file(&file)?;
         if file.existing {
             if before.is_none() {
@@ -51,7 +54,10 @@ impl GitRepo {
         // update-index reads exactly one filesystem path and refuses a
         // directory. Repo-specific clean/smudge/process are disabled by the
         // prepared command, in addition to the selected-path attribute check.
-        let command = command
+        let hook_profile = WriteHookProfile::new(self)?;
+        self.require_no_hooks(INDEX_HOOKS)?;
+        let command = hook_profile
+            .command(command)
             .args(["update-index", "--add", "--remove", "--"])
             .arg(&file.argument);
         execute(&command, "stage selected path")?;
@@ -64,6 +70,7 @@ impl GitRepo {
     pub fn unstage(&self, selected: impl AsRef<Path>) -> io::Result<IndexChange> {
         let file = Selection::new(&self.root, selected.as_ref())?;
         self.require_modern_git()?;
+        self.require_no_hooks(INDEX_HOOKS)?;
         let before = self.index_file(&file)?;
         let basis = self.head_file(&file)?;
         if before == basis {
@@ -72,7 +79,9 @@ impl GitRepo {
                 changed: false,
             });
         }
-        let command = self.base().arg("update-index");
+        let hook_profile = WriteHookProfile::new(self)?;
+        self.require_no_hooks(INDEX_HOOKS)?;
+        let command = hook_profile.command(self.base()).arg("update-index");
         let command = if let Some(basis) = basis {
             // Space-separated --cacheinfo form keeps commas in filenames
             // literal and consumes the following exact path as one argument.

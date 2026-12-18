@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use forma_tools::git::GitRepo;
+use forma_tools::git::{GitRepo, HunkSide};
 use tempfile::{tempdir, TempDir};
 
 const ISOLATED: &str = "FORMA_TEST_COMMIT_EMPTY_HOME";
@@ -372,6 +372,118 @@ fn explicit_global_hook_setting_cannot_be_bypassed() {
         .commit_confirmed(&confirmed.confirmation, "blocked global hook")
         .is_err());
     assert_eq!(f.git(&["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn inert_hook_setting_refuses_every_scoped_write_without_changing_repo_state() {
+    if !fixture_home("inert_hook_setting_refuses_every_scoped_write_without_changing_repo_state") {
+        return;
+    }
+    let f = Fixture::new();
+    f.baseline();
+    f.staged();
+    f.write("partial.txt", b"line 1 staged\nline 2 working\n");
+    let git = f.open();
+    let commit = git.preview_commit().unwrap();
+    let stage = git.preview_hunks(HunkSide::Stage, "partial.txt").unwrap();
+    let unstage = git.preview_hunks(HunkSide::Unstage, "partial.txt").unwrap();
+    let before_index = fs::read(f.git_file("index")).unwrap();
+    let before_mtime = fs::metadata(f.git_file("index"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let before_head = fs::read(f.git_file("HEAD")).unwrap();
+    let before_ref = fs::read(f.git_file("refs/heads/main")).unwrap();
+    let before_file = fs::read(f.root.join("partial.txt")).unwrap();
+
+    // Neither an event nor a command is registered: pure inert metadata.
+    let key = "hook.FixturePolicyOnly.enabled";
+    f.git(&["config", key, "false"]);
+    let list = [
+        forma_tools::git::cli(&[
+            "stage".into(),
+            f.root.as_os_str().to_owned(),
+            "--".into(),
+            "partial.txt".into(),
+        ])
+        .unwrap_err(),
+        git.stage("partial.txt").unwrap_err(),
+        git.unstage("partial.txt").unwrap_err(),
+        git.apply_hunk(
+            HunkSide::Stage,
+            "partial.txt",
+            1,
+            &stage.hunks[0].confirmation,
+        )
+        .unwrap_err(),
+        git.apply_hunk(
+            HunkSide::Unstage,
+            "partial.txt",
+            1,
+            &unstage.hunks[0].confirmation,
+        )
+        .unwrap_err(),
+        git.preview_commit().unwrap_err(),
+        git.commit_confirmed(&commit.confirmation, "must remain a preview")
+            .unwrap_err(),
+    ];
+    for err in list {
+        assert_eq!(
+            err.to_string(),
+            "a Git hook is configured; use regular Git to honor project checks"
+        );
+    }
+    assert!(git.status().is_ok(), "read-only status was not disabled");
+    assert_eq!(fs::read(f.git_file("index")).unwrap(), before_index);
+    assert_eq!(
+        fs::metadata(f.git_file("index"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        before_mtime
+    );
+    assert_eq!(fs::read(f.git_file("HEAD")).unwrap(), before_head);
+    assert_eq!(fs::read(f.git_file("refs/heads/main")).unwrap(), before_ref);
+    assert_eq!(fs::read(f.root.join("partial.txt")).unwrap(), before_file);
+    assert!(!f.git_file("index.lock").exists());
+    assert!(!f.output(&["cat-file", "-e", &commit.tree]).status.success());
+}
+
+#[test]
+fn inert_global_hook_key_and_unexpanded_config_include_fail_closed() {
+    if !fixture_home("inert_global_hook_key_and_unexpanded_config_include_fail_closed") {
+        return;
+    }
+    let f = Fixture::new();
+    f.baseline();
+    f.staged();
+    let git = f.open();
+    let index = fs::read(f.git_file("index")).unwrap();
+    let global = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gitconfig");
+    // Pure inert metadata in the fixture HOME, not in the real user's config.
+    fs::write(
+        &global,
+        b"[hook \"FixtureScopeOnly\"]\n    enabled = false\n",
+    )
+    .unwrap();
+    assert_eq!(
+        git.unstage("partial.txt").unwrap_err().to_string(),
+        "a Git hook is configured; use regular Git to honor project checks"
+    );
+    fs::remove_file(global).unwrap();
+    // Existing inert fixture data distinguishes refusing the include from
+    // opening it and reporting the disabled key it points to.
+    f.write(
+        ".git/fixture-included-policy",
+        b"[hook \"FixtureIncludeOnly\"]\n    enabled = false\n",
+    );
+    f.git(&["config", "include.path", "fixture-included-policy"]);
+    assert_eq!(
+        git.stage("partial.txt").unwrap_err().to_string(),
+        "Git hook policy could not be verified; use regular Git to honor project checks"
+    );
+    assert_eq!(fs::read(f.git_file("index")).unwrap(), index);
+    assert!(!f.git_file("index.lock").exists());
 }
 
 #[test]

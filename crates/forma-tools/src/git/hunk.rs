@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use super::commit::{oid_line, read_index_file, Head, Lock, Snapshot};
+use super::hooks::INDEX_HOOKS;
 use super::index::{Blob, Selection};
 use super::{
     complete, display_patch, execute, failed, input_error, local_path, parse, run, secrets,
@@ -219,7 +220,7 @@ impl GitRepo {
         // immediately before promotion; the blob is always the frozen hunk.
         self.require_hunk_attributes(&plan.file, &plan.snapshot)?;
         self.verify_hunk_inputs(&plan, &initial)?;
-        self.require_no_hooks(&["post-index-change"])?;
+        self.require_no_hooks(INDEX_HOOKS)?;
         lock.replace(&real_index)?;
         Ok(HunkChange {
             path: GitPath(plan.file.bytes),
@@ -230,7 +231,7 @@ impl GitRepo {
 
     fn require_hunk_layout(&self) -> io::Result<()> {
         self.require_ordinary_layout()?;
-        self.require_no_hooks(&["post-index-change"])?;
+        self.require_no_hooks(INDEX_HOOKS)?;
         match fs::symlink_metadata(self.git_dir.join("info/sparse-checkout")) {
             Ok(_) => Err(input_error(
                 "use regular Git for a hunk in a sparse worktree",
