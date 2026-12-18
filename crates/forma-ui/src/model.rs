@@ -91,6 +91,7 @@ pub enum Cmd {
     ToggleMinimap,
     ToggleStickyScroll,
     DesignForm,
+    ImportGeneratedHtml,
     FormMode,
     FormUndo,
     FormRedo,
@@ -219,6 +220,11 @@ impl Cmd {
                 "Design Forma form…",
                 "Конструктор формы Forma…",
                 "设计 Forma 表单…",
+            ),
+            ImportGeneratedHtml => l.t(
+                "Import generated HTML…",
+                "Импорт HTML Forma…",
+                "导入 Forma 生成的 HTML…",
             ),
             FormMode => l.t("Preview", "Предпросмотр", "预览"),
             FormUndo => l.t("Undo", "Отменить", "撤销"),
@@ -455,6 +461,7 @@ impl Menu {
                 ToggleMinimap,
                 ToggleStickyScroll,
                 DesignForm,
+                ImportGeneratedHtml,
                 TaskPanel,
                 TerminalPanel,
                 DatabaseOpen,
@@ -493,6 +500,7 @@ impl Menu {
                 DatabaseOpen,
                 ProjectFind,
                 DesignForm,
+                ImportGeneratedHtml,
                 TaskUp,
                 TaskDown,
                 ByteGoto,
@@ -1216,6 +1224,7 @@ impl Model {
                     && self.page.is_none()
                     && crate::form_design::supports_path(self.doc.path())
             }
+            Cmd::ImportGeneratedHtml => !self.busy && self.page.is_none(),
             Cmd::MinimapFocus => self.show_minimap() && !self.busy,
             Cmd::ColumnGrid => self.page.is_none() && !self.busy,
             Cmd::ColumnPad => self.block.is_some(),

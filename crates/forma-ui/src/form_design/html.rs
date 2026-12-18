@@ -3,6 +3,9 @@
 use super::{stack::Stack, Direction, Error, Kind, Node};
 use std::fmt::Write;
 
+mod import;
+pub(crate) use import::{import_generated_html, HtmlImportError};
+
 pub(super) const MAX_BYTES: usize = 16 * 1024;
 
 const HEAD: &str = r#"<!doctype html>
@@ -74,3 +77,6 @@ fn escape_caption(out: &mut String, text: &str) {
         }
     }
 }
+
+#[cfg(test)]
+mod import_tests;

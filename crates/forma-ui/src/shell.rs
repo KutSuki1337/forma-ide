@@ -1436,6 +1436,7 @@ impl Shell {
             Sidebar => self.m.sidebar = !self.m.sidebar,
             ToggleMinimap => {}
             DesignForm => self.form_start(),
+            ImportGeneratedHtml => self.form_import_html(),
             FormMode | FormUndo | FormRedo | FormExport | FormCreateHtml | FormClose | FormBack
             | FormDiscard => {
                 self.form_command(c, el);

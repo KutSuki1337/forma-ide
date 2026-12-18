@@ -1,7 +1,22 @@
 //! A modal editor of a bounded copy, isolated from editor, terminal and disk
 //! actions. An explicit export publishes only an unsaved *new* editor tab.
 use super::*;
-use crate::form_design::{self, ExportNote, Geometry, Panel};
+use crate::form_design::{self, ExportNote, Geometry, HtmlImportError, Panel};
+use forma_text::{Document, Encoding};
+
+fn import_html_source(doc: &Document) -> Result<String, HtmlImportError> {
+    if doc.len_bytes() > form_design::MAX_HTML_BYTES as u64 {
+        return Err(HtmlImportError::Size);
+    }
+    if doc.encoding() != Encoding::Utf8 || doc.has_bom() {
+        return Err(HtmlImportError::Encoding);
+    }
+    // Snapshot the current physical bytes, never load the source path. UTF-8
+    // CRLF pairs at most double the bounded logical size; the parser caps the
+    // actual input before proceeding, and never normalizes line endings.
+    let physical = doc.to_bytes().map_err(|_| HtmlImportError::Encoding)?;
+    form_design::import_generated_html(&physical)
+}
 
 impl Shell {
     pub(super) fn in_form(&self) -> bool {
@@ -65,6 +80,67 @@ impl Shell {
         self.interaction.focus = None;
         self.interaction.pressed = None;
         self.frame = None;
+    }
+
+    pub(super) fn form_import_html(&mut self) {
+        if self.m.overlay.is_some() || !self.m.can(Cmd::ImportGeneratedHtml) {
+            return;
+        }
+        let l = self.m.lang;
+        let json = match import_html_source(&self.m.doc) {
+            Ok(json) => json,
+            Err(error) => {
+                self.m.err(match error {
+                    HtmlImportError::Size => l.t(
+                        "Forma HTML import is limited to 16 KiB",
+                        "Импорт HTML Forma ограничен 16 КиБ",
+                        "Forma HTML 导入上限为 16 KiB",
+                    ),
+                    HtmlImportError::Encoding => l.t(
+                        "Forma HTML import requires UTF-8 without a BOM",
+                        "Для импорта HTML Forma нужен UTF-8 без BOM",
+                        "Forma HTML 导入需要不带 BOM 的 UTF-8",
+                    ),
+                    HtmlImportError::Template => l.t(
+                        "Not the generated Forma HTML template (v1)",
+                        "HTML не соответствует шаблону экспорта Forma (v1)",
+                        "HTML 不符合 Forma 生成的模板（v1）",
+                    ),
+                    HtmlImportError::Layout => l.t(
+                        "Invalid form geometry, IDs or captions in Forma HTML",
+                        "Неверная геометрия, ID или подписи в HTML Forma",
+                        "Forma HTML 中的布局、ID 或文本不合法",
+                    ),
+                });
+                return;
+            }
+        };
+        let mut next = Model::new();
+        next.insert(&json);
+        if !next.doc.is_dirty() || next.doc.len_bytes() != json.len() as u64 {
+            self.m.err(l.t(
+                "Could not create the new Forma JSON tab",
+                "Не удалось создать вкладку JSON Forma",
+                "无法新建 Forma JSON 标签页",
+            ));
+            return;
+        }
+        // Never reuse, rebind or edit the HTML source. If full, even tab focus
+        // stays put. Saving the new pathless JSON is a separate editor action.
+        if self.tabs.add(&mut self.m, next, false) {
+            self.switched();
+            self.m.notice = Some((
+                l.t(
+                    "Imported · Save as .forma-form.json to design",
+                    "Импортировано · Для конструктора сохраните как .forma-form.json",
+                    "已导入 · 另存为 .forma-form.json 后可编辑设计",
+                )
+                .into(),
+                false,
+            ));
+        } else {
+            self.tabs_full();
+        }
     }
 
     fn form_dismiss(&mut self) {

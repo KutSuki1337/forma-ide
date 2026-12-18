@@ -6,10 +6,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::VecDeque, fmt, marker::PhantomData, path::Path};
 mod html;
 mod stack;
+pub(crate) use html::{import_generated_html, HtmlImportError};
 pub(crate) use stack::Direction;
 use stack::Stack;
 
 pub(crate) const MAX_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_HTML_BYTES: usize = html::MAX_BYTES;
 const MAX_NODES: usize = 32;
 const HISTORY: usize = 64;
 const FORMAT: &str = "forma-native-form";
