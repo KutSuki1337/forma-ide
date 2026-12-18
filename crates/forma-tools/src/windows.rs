@@ -1,11 +1,11 @@
 //! Windows keeps the child tree in a Job Object. Pipe observation is
 //! nonblocking even if a descendant retains an inherited pipe handle.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, Read};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Child, Command, ExitStatus};
 use std::ptr;
 
@@ -46,6 +46,65 @@ pub fn command(program: &OsStr) -> io::Result<Command> {
     }
 }
 
+/// Native tools invoked by a VS developer shell may reference SDK objects
+/// through INCLUDE/LIB/LIBPATH. Forward only existing, ordinary drive paths
+/// beneath installed VS or Windows SDK roots, not arbitrary developer-shell
+/// variables, loader overrides, wrappers, or credential settings.
+pub(crate) fn sdk_environment() -> impl Iterator<Item = (&'static str, OsString)> {
+    let roots: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .filter(|root| local_drive_path(root))
+        .flat_map(|root| {
+            ["Microsoft Visual Studio", "Windows Kits", "Microsoft SDKs"]
+                .into_iter()
+                .map(move |prefix| root.join(prefix))
+        })
+        .filter_map(|root| root.canonicalize().ok())
+        .filter(|root| local_drive_path(root) && root.is_dir())
+        .collect();
+    ["INCLUDE", "LIB", "LIBPATH"]
+        .into_iter()
+        .filter_map(move |name| {
+            let value = std::env::var_os(name)?;
+            filter_sdk_paths(&value, &roots).map(|safe| (name, safe))
+        })
+}
+
+fn local_drive_path(path: &Path) -> bool {
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+}
+
+fn filter_sdk_paths(value: &OsStr, roots: &[PathBuf]) -> Option<OsString> {
+    // Limit both parsing and forwarded environment size. Lexical trust is
+    // checked before canonicalizing so an arbitrary UNC path isn't probed.
+    if value.as_encoded_bytes().len() > 32768 || roots.is_empty() {
+        return None;
+    }
+    let chosen: Vec<_> = std::env::split_paths(value)
+        .take(128)
+        .filter(|path| local_drive_path(path))
+        .filter(|path| {
+            path.canonicalize().is_ok_and(|actual| {
+                local_drive_path(&actual)
+                    && roots.iter().any(|root| actual.starts_with(root))
+                    && actual.is_dir()
+            })
+        })
+        .collect();
+    if chosen.is_empty() {
+        None
+    } else {
+        std::env::join_paths(chosen).ok()
+    }
+}
+
 pub fn prepare_reader(_pipe: &PipeReader) -> io::Result<()> {
     Ok(())
 }
@@ -81,7 +140,7 @@ pub fn read_available(pipe: &mut PipeReader, buf: &mut [u8]) -> io::Result<usize
 
 // Take unique ownership immediately. CreateJobObject/OpenThread use NULL
 // on failure; CreateToolhelp32Snapshot instead uses INVALID_HANDLE_VALUE.
-fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
+pub(crate) fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
@@ -90,7 +149,7 @@ fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
-fn check(ok: i32) -> io::Result<()> {
+pub(crate) fn check(ok: i32) -> io::Result<()> {
     if ok == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -98,7 +157,7 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
-fn new_job() -> io::Result<OwnedHandle> {
+pub(crate) fn new_job() -> io::Result<OwnedHandle> {
     // SAFETY: null parameters create an unnamed, non-inheritable Job Object.
     let job = owned(unsafe { CreateJobObjectW(ptr::null(), ptr::null()) })?;
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -199,5 +258,31 @@ impl Group {
         // SAFETY: kill by owned job HANDLE, never by a recycled numeric PID.
         check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })?;
         self.child.wait()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_environment_keeps_only_local_directories_inside_known_roots() {
+        let box_dir = tempfile::tempdir().unwrap();
+        let root = box_dir.path().join("Trusted SDK");
+        let proper = root.join("installed lib");
+        let sibling = box_dir.path().join("untrusted-lib");
+        std::fs::create_dir_all(&proper).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let value = std::env::join_paths([
+            proper.clone(),
+            sibling,
+            PathBuf::from("arbitrary-relative"),
+            PathBuf::from(r"\\local.invalid\remote"),
+            root.join("nonexistent"),
+        ])
+        .unwrap();
+        let safe = filter_sdk_paths(&value, &[root.canonicalize().unwrap()]).unwrap();
+        assert_eq!(std::env::split_paths(&safe).collect::<Vec<_>>(), [proper]);
+        assert!(filter_sdk_paths(OsStr::new("not-a-sdk-directory"), &[]).is_none());
     }
 }

@@ -23,7 +23,7 @@ archive=$(mktemp "${dest}.XXXXXX")
 trap 'rm -rf -- "$stage"; rm -f -- "$archive"' EXIT HUP INT TERM
 root="$stage/forma-ide"
 mkdir -p "$root/bin"
-install -m 755 target/release/forma-ide target/release/forma-db target/release/forma-http target/release/forma-review target/release/forma-ext "$root/bin/"
+install -m 755 target/release/forma-ide target/release/forma-db target/release/forma-http target/release/forma-review target/release/forma-ext target/release/forma-lang "$root/bin/"
 install -m 644 LICENSE NOTICE "$root/"
 printf '%s\n' "$rev" > "$root/SOURCE_COMMIT"
 {
@@ -38,7 +38,7 @@ printf '%s\n' "$rev" > "$root/SOURCE_COMMIT"
 } > "$root/BUILD_RUNTIME.txt"
 (
     cd "$root"
-    sha256sum bin/forma-ide bin/forma-db bin/forma-http bin/forma-review bin/forma-ext LICENSE NOTICE SOURCE_COMMIT BUILD_RUNTIME.txt > SHA256SUMS
+    sha256sum bin/forma-ide bin/forma-db bin/forma-http bin/forma-review bin/forma-ext bin/forma-lang LICENSE NOTICE SOURCE_COMMIT BUILD_RUNTIME.txt > SHA256SUMS
 )
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct "$rev")" -czf "$archive" -C "$stage" forma-ide
 python3 -c 'import os, sys; os.link(sys.argv[1], sys.argv[2], follow_symlinks=False)' "$archive" "$dest"

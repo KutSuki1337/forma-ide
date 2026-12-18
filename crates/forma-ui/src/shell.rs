@@ -1,4 +1,5 @@
 use crate::bytes::{self, Grid, Page};
+use crate::tabs::{Strip, TabId, Tabs};
 use crate::{
     layout::Layout,
     model::{self, Cmd, Field, Loaded, Menu, Model, Next, Overlay, Prompt},
@@ -30,9 +31,9 @@ type ResultBox<T> = Result<T, Box<dyn Error>>;
 enum Job {
     Page(Arc<forma_text::PagedDocument>, u64, u64),
     Open(PathBuf, bool),
-    Save(Document, Option<PathBuf>, bool),
-    Journal(Document, Arc<[u8]>, u64),
-    Clear(PathBuf),
+    Save(Document, Option<PathBuf>, Vec<PathBuf>, bool),
+    Journal(Document, Arc<[u8]>, u64, TabId),
+    Clear(Vec<PathBuf>),
 }
 struct Saved {
     doc: Document,
@@ -43,19 +44,36 @@ enum Complete {
     Page(Result<Page, String>),
     Open(Result<Loaded, String>),
     Save(Result<Saved, String>),
-    Journal(u64, Result<(), String>),
+    Journal(u64, TabId, Result<(), String>),
     Warning(String),
+}
+fn save_path_reserved(path: &Path, other_paths: &[PathBuf]) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent
+        .canonicalize()
+        .is_ok_and(|p| other_paths.contains(&p.join(name)))
 }
 fn worker(rx: mpsc::Receiver<Job>, proxy: EventLoopProxy<Complete>) {
     for job in rx {
         let msg = match job {
             Job::Page(f, top, at) => Complete::Page(Page::window(f, top, at)),
             Job::Open(path, recover) => Complete::Open(model::load_file(&path, recover)),
-            Job::Save(mut doc, path, clear) => {
+            Job::Save(mut doc, path, other_paths, clear) => {
                 let old = doc.path().map(Path::to_owned);
                 let result = (|| -> Result<Saved, String> {
                     let base = doc.to_bytes().map_err(|e| e.to_string())?.into();
                     if let Some(path) = path {
+                        // Reserve an inactive tab's canonical path even if its file
+                        // was removed externally. Do not assign two tabs to it.
+                        if !other_paths.is_empty() && save_path_reserved(&path, &other_paths) {
+                            return Err("Destination is open in another tab".into());
+                        }
                         doc.save_as(path)
                     } else {
                         doc.save()
@@ -75,7 +93,7 @@ fn worker(rx: mpsc::Receiver<Job>, proxy: EventLoopProxy<Complete>) {
                 })();
                 Complete::Save(result)
             }
-            Job::Journal(doc, base, ver) => {
+            Job::Journal(doc, base, ver, tab) => {
                 let result = (|| -> Result<(), String> {
                     let p = doc.path().ok_or("missing file path")?;
                     let j = Journal::for_document(p).map_err(|e| e.to_string())?;
@@ -87,11 +105,17 @@ fn worker(rx: mpsc::Receiver<Job>, proxy: EventLoopProxy<Complete>) {
                     }
                     .map_err(|e| e.to_string())
                 })();
-                Complete::Journal(ver, result)
+                Complete::Journal(ver, tab, result)
             }
-            Job::Clear(p) => {
-                if let Err(e) = Journal::for_document(p).and_then(|j| j.clear()) {
-                    Complete::Warning(e.to_string())
+            Job::Clear(paths) => {
+                let mut failed = false;
+                for p in paths {
+                    if Journal::for_document(p).and_then(|j| j.clear()).is_err() {
+                        failed = true;
+                    }
+                }
+                if failed {
+                    Complete::Warning("Could not clear a recovery snapshot".into())
                 } else {
                     continue;
                 }
@@ -124,7 +148,15 @@ pub fn snapshot(
     }
     let mut t = Text::new();
     let mut interaction = Interact::default();
-    let f = view::build(&m, &mut interaction, &mut t, width, height, scale);
+    let f = view::build(
+        &m,
+        &Strip::single(&m),
+        &mut interaction,
+        &mut t,
+        width,
+        height,
+        scale,
+    );
     let mut pixels = vec![0u32; (u64::from(width) * u64::from(height)) as usize];
     raster(&f.scene, &t.atlas, &mut pixels);
     let mut rgb = Vec::with_capacity(pixels.len() * 3);
@@ -183,7 +215,7 @@ struct Shell {
     frame: Option<Frame>,
     initial: Option<PathBuf>,
     jobs: mpsc::SyncSender<Job>,
-    clear_after_open: Option<PathBuf>,
+    tabs: Tabs,
     journal_pending: bool,
     page_pending: bool,
     copy_after_page: bool,
@@ -207,7 +239,7 @@ impl Shell {
             frame: None,
             initial: path,
             jobs,
-            clear_after_open: None,
+            tabs: Tabs::new(),
             journal_pending: false,
             page_pending: false,
             copy_after_page: false,
@@ -269,6 +301,22 @@ impl Shell {
             }
         }
     }
+    fn switched(&mut self) {
+        self.interaction.focus = None;
+        self.interaction.pressed = None;
+        self.drag = false;
+        self.scroll_drag = false;
+        self.frame = None;
+        self.title();
+        self.notify();
+    }
+    fn tabs_full(&mut self) {
+        self.m.err(self.m.lang.t(
+            "16 tabs are open. Close a tab to open another.",
+            "Открыто 16 вкладок. Сначала закройте одну из них.",
+            "已打开 16 个标签页。请先关闭一个标签页。",
+        ));
+    }
     fn start_next(&mut self, this: Next, el: &ActiveEventLoop, discard: bool) {
         if self.m.busy {
             self.m.err(self.m.lang.t(
@@ -278,41 +326,56 @@ impl Shell {
             ));
             return;
         }
-        if self.m.doc.is_dirty() && !discard {
-            self.m.overlay = Some(Overlay::Confirm(this));
-            self.interaction.focus = Some(Cmd::Cancel);
-            return;
-        }
-        let old = if discard && self.m.journal_ok {
-            self.m.doc.path().map(Path::to_owned)
-        } else {
-            None
-        };
         self.m.overlay = None;
         self.interaction.focus = None;
         self.m.preedit.clear();
         match this {
             Next::Open(p) => {
-                // Keep the old buffer and its journal until the replacement
-                // has opened. Explicitly reopening the same dirty path with
-                // Discard must not replay the just-discarded recovery.
-                let same = old.as_ref().is_some_and(|v| v == &p);
-                if self.submit(Job::Open(p, !same)) {
-                    self.clear_after_open = old;
+                if let Some(id) = self.tabs.matching(&self.m, &p) {
+                    self.tabs.select(&mut self.m, id);
+                    self.switched();
+                    return;
+                }
+                if self.submit(Job::Open(p, true)) {
                     self.m.busy = true;
-                    self.m.open_pending = true;
                     self.m.notice = None;
                 }
             }
             Next::New => {
-                if let Some(p) = old {
-                    self.submit(Job::Clear(p));
+                if self.tabs.add(&mut self.m, Model::new(), false) {
+                    self.switched();
+                } else {
+                    self.tabs_full();
                 }
-                self.m.fresh();
+            }
+            Next::CloseTab(id) => {
+                let Some(tab) = self.tabs.get_mut(&mut self.m, id) else {
+                    return;
+                };
+                if tab.doc.is_dirty() && !discard {
+                    self.tabs.select(&mut self.m, id);
+                    self.switched();
+                    self.m.overlay = Some(Overlay::Confirm(Next::CloseTab(id)));
+                    self.interaction.focus = Some(Cmd::Cancel);
+                    return;
+                }
+                if let Some(p) = tab.journal_to_clear() {
+                    if !self.submit(Job::Clear(vec![p])) {
+                        return;
+                    }
+                }
+                self.tabs.remove(&mut self.m, id);
+                self.switched();
             }
             Next::Exit => {
-                if let Some(p) = old {
-                    self.submit(Job::Clear(p));
+                if self.tabs.has_dirty(&self.m) && !discard {
+                    self.m.overlay = Some(Overlay::Confirm(Next::Exit));
+                    self.interaction.focus = Some(Cmd::Cancel);
+                    return;
+                }
+                let paths = self.tabs.cleared_paths(&self.m);
+                if !paths.is_empty() && !self.submit(Job::Clear(paths)) {
+                    return;
                 }
                 el.exit();
             }
@@ -326,7 +389,18 @@ impl Shell {
             self.prompt(Prompt::SaveAs);
             return;
         }
-        if self.submit(Job::Save(self.m.doc.clone(), to, self.m.journal_ok)) {
+        let other_paths = if to.is_some() {
+            self.tabs.parked_paths()
+        } else {
+            Vec::new()
+        };
+        let clear_our_journal = self.m.journal_ok && self.m.owns_recovery;
+        if self.submit(Job::Save(
+            self.m.doc.clone(),
+            to,
+            other_paths,
+            clear_our_journal,
+        )) {
             self.m.busy = true;
             self.m.notice = None;
         }
@@ -381,6 +455,17 @@ impl Shell {
         }
         use Cmd::*;
         match c {
+            SelectTab(id) => {
+                self.tabs.select(&mut self.m, id);
+                self.switched();
+            }
+            NextTab | PreviousTab => {
+                let id = self.tabs.neighbor(c == NextTab);
+                self.tabs.select(&mut self.m, id);
+                self.switched();
+            }
+            CloseCurrent => self.start_next(Next::CloseTab(self.tabs.active()), el, false),
+            CloseTab(id) => self.start_next(Next::CloseTab(id), el, false),
             New => self.start_next(Next::New, el, false),
             Open => self.prompt(Prompt::Open),
             Save => self.save(None),
@@ -499,8 +584,10 @@ impl Shell {
                 self.interaction.focus = None;
             }
         }
-        let l = self.layout();
-        self.m.reveal(l);
+        if matches!(c, Undo | Redo | ZoomIn | ZoomOut | ZoomReset | Submit) {
+            let l = self.layout();
+            self.m.reveal(l);
+        }
         self.title();
         self.notify();
     }
@@ -605,6 +692,17 @@ impl Shell {
             self.mods.control_key() && !self.mods.alt_key()
         };
         let k = e.logical_key.as_ref();
+        if self.mods.control_key() && k == Key::Named(NamedKey::Tab) && self.m.overlay.is_none() {
+            self.command(
+                if shift {
+                    Cmd::PreviousTab
+                } else {
+                    Cmd::NextTab
+                },
+                el,
+            );
+            return;
+        }
         if k == Key::Named(NamedKey::Escape) {
             self.command(Cmd::Cancel, el);
             return;
@@ -635,6 +733,7 @@ impl Shell {
                     "s" if shift => Some(Cmd::SaveAs),
                     "s" => Some(Cmd::Save),
                     "n" => Some(Cmd::New),
+                    "w" => Some(Cmd::CloseCurrent),
                     "b" => Some(Cmd::Sidebar),
                     "z" if shift => Some(Cmd::Redo),
                     "z" => Some(Cmd::Undo),
@@ -854,6 +953,7 @@ impl Shell {
         let Some(text) = &mut self.t else { return };
         let f = view::build(
             &self.m,
+            &self.tabs.strip(&self.m),
             &mut self.interaction,
             text,
             size.width,
@@ -928,13 +1028,24 @@ impl ApplicationHandler<Complete> for Shell {
         match msg {
             Complete::Open(v) => {
                 self.m.busy = false;
-                self.m.open_pending = false;
-                let old = self.clear_after_open.take();
                 match v {
                     Ok(v) => {
-                        self.m.load(v);
-                        if let Some(p) = old {
-                            self.submit(Job::Clear(p));
+                        let p = v
+                            .page
+                            .as_ref()
+                            .map(|p| p.file.path())
+                            .or_else(|| v.doc.path());
+                        if let Some(id) = p.and_then(|p| self.tabs.matching(&self.m, p)) {
+                            self.tabs.select(&mut self.m, id);
+                            self.switched();
+                        } else {
+                            let mut next = Model::new();
+                            next.load(v);
+                            if self.tabs.add(&mut self.m, next, true) {
+                                self.switched();
+                            } else {
+                                self.tabs_full();
+                            }
                         }
                     }
                     Err(e) => self.m.err(e),
@@ -946,6 +1057,7 @@ impl ApplicationHandler<Complete> for Shell {
                     Ok(v) => {
                         if self.m.doc.adopt_saved_baseline(&v.doc) {
                             self.m.base = v.base;
+                            self.m.owns_recovery = self.m.doc.is_dirty() || v.warning.is_some();
                             if let Some(p) = self.m.doc.path().map(Path::to_owned) {
                                 if !self.m.files.contains(&p) {
                                     self.m.files = vec![p];
@@ -962,11 +1074,15 @@ impl ApplicationHandler<Complete> for Shell {
                     Err(e) => self.m.err(e),
                 }
             }
-            Complete::Journal(ver, v) => {
+            Complete::Journal(ver, tab, v) => {
                 self.journal_pending = false;
-                if self.m.generation == ver {
-                    if let Err(e) = v {
-                        self.m.err(e);
+                if let Some(m) = self.tabs.get_mut(&mut self.m, tab) {
+                    if m.generation == ver {
+                        match v {
+                            Err(e) => m.err(e),
+                            Ok(()) if !m.doc.is_dirty() => m.owns_recovery = false,
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -1015,8 +1131,13 @@ impl ApplicationHandler<Complete> for Shell {
                 is_synthetic: false,
                 ..
             } => {
+                let active = self.tabs.active();
+                let cursor = (self.m.cursor, self.m.anchor, self.m.generation);
                 self.key(event, el);
-                if self.m.overlay.is_none() {
+                if self.tabs.active() == active
+                    && cursor != (self.m.cursor, self.m.anchor, self.m.generation)
+                    && self.m.overlay.is_none()
+                {
                     let l = self.layout();
                     self.m.reveal(l);
                 }
@@ -1092,17 +1213,21 @@ impl ApplicationHandler<Complete> for Shell {
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
-        if !self.journal_pending && !self.m.busy && self.m.journal_at.is_some_and(|d| now >= d) {
-            self.m.journal_at = None;
-            if self.m.journal_ok && self.m.doc.path().is_some() {
-                if self.submit(Job::Journal(
-                    self.m.doc.clone(),
-                    self.m.base.clone(),
-                    self.m.generation,
-                )) {
-                    self.journal_pending = true;
-                } else {
-                    self.m.journal_at = Some(now + Duration::from_millis(180));
+        if !self.journal_pending && !self.m.busy {
+            if let Some((deadline, id)) = self.tabs.next_journal(&self.m) {
+                if now >= deadline {
+                    let job = self.tabs.get_mut(&mut self.m, id).and_then(|m| {
+                        m.journal_at = None;
+                        (m.journal_ok && m.doc.path().is_some())
+                            .then(|| Job::Journal(m.doc.clone(), m.base.clone(), m.generation, id))
+                    });
+                    if let Some(job) = job {
+                        if self.submit(job) {
+                            self.journal_pending = true;
+                        } else if let Some(m) = self.tabs.get_mut(&mut self.m, id) {
+                            m.journal_at = Some(now + Duration::from_millis(180));
+                        }
+                    }
                 }
             }
         }
@@ -1113,7 +1238,7 @@ impl ApplicationHandler<Complete> for Shell {
         let journal = if self.journal_pending || self.m.busy {
             None
         } else {
-            self.m.journal_at
+            self.tabs.next_journal(&self.m).map(|p| p.0)
         };
         let next = journal.into_iter().chain(self.anim_at).min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));

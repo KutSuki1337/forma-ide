@@ -68,7 +68,7 @@ def failure(directory):
         return "APP_WINDOW_OR_PROCESS"
     if "renderer declaration" in text or "x11-tiled" in text:
         return "RENDERER_SELECTION"
-    if "drawn frame" in text or "imagemagick" in text:
+    if "repainted frame" in text or "imagemagick" in text:
         return "FRAME_CAPTURE"
     if "clipboard" in text:
         return "CLIPBOARD_OR_INPUT"

@@ -1,0 +1,108 @@
+//! Standalone read-only language worker. Receives a path or a bounded UTF-8
+//! snapshot on stdin; never runs a compiler, interpreter, import or macro.
+#![forbid(unsafe_code)]
+use forma_lang::{analyze, detect, Language, LANGUAGES, MAX_SOURCE_BYTES};
+use forma_text::{Document, PagedDocument};
+use serde::Serialize;
+use serde_json::json;
+use std::{
+    error::Error,
+    ffi::OsString,
+    io::{self, Read, Write},
+    path::Path,
+    process::ExitCode,
+    sync::atomic::AtomicBool,
+};
+
+const COORDS: &str = "normalized-utf8-bytes;half-open;one-based-lines-and-scalar-columns";
+const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | analyze-stdin rust|python";
+fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    serde_json::to_writer(&mut out, value)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+fn run() -> Result<(), Box<dyn Error>> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let [cmd] = args.as_slice() {
+        if cmd == "languages" {
+            return emit(&json!({"languages":LANGUAGES}));
+        }
+        if cmd == "--help" || cmd == "-h" {
+            println!("{USAGE}");
+            return Ok(());
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    if let [cmd, language] = args.as_slice() {
+        if cmd == "analyze-stdin" {
+            let lang = match language.to_str() {
+                Some("rust") => Language::Rust,
+                Some("python") => Language::Python,
+                _ => return Err("unsupported language; use rust or python".into()),
+            };
+            let mut raw = Vec::new();
+            io::stdin()
+                .lock()
+                .take((MAX_SOURCE_BYTES + 1) as u64)
+                .read_to_end(&mut raw)?;
+            if raw.len() > MAX_SOURCE_BYTES {
+                return Err("source exceeds 1 MiB UTF-8".into());
+            }
+            let analysis = analyze(lang, std::str::from_utf8(&raw)?, &cancel)?;
+            return emit(
+                &json!({"coordinate_system":COORDS,"language":lang,"symbols":analysis.symbols,"diagnostics":analysis.diagnostics}),
+            );
+        }
+    }
+    let (cmd, file, name) = match args.as_slice() {
+        [cmd, file] if cmd == "symbols" || cmd == "diagnostics" => (cmd.as_os_str(), file, None),
+        [cmd, file, name] if cmd == "goto" => (
+            cmd.as_os_str(),
+            file,
+            Some(name.to_str().ok_or("query must be UTF-8")?),
+        ),
+        _ => return Err(USAGE.into()),
+    };
+    if name.is_some_and(|s| s.is_empty() || s.len() > 4096) {
+        return Err("invalid symbol query length".into());
+    }
+    let path = Path::new(file);
+    // Page first instead of eagerly opening arbitrary file sizes. A 1 MiB
+    // normalized buffer may be twice as large on disk (UTF-16 or CRLF).
+    let paged = PagedDocument::open(path)?;
+    if paged.len_bytes() > (2 * MAX_SOURCE_BYTES + 3) as u64 {
+        return Err("file exceeds the bounded analysis window".into());
+    }
+    let raw = paged.read_window(0, paged.len_bytes() as usize)?;
+    let document = Document::from_bytes(&raw)?;
+    if document.len_bytes() > MAX_SOURCE_BYTES as u64 {
+        return Err("source exceeds 1 MiB UTF-8".into());
+    }
+    let source = document.text();
+    let language = detect(path, &source).ok_or("no implemented analyzer for this file")?;
+    let result = analyze(language, &source, &cancel)?;
+    let mut value =
+        json!({"language":language,"coordinate_system":COORDS,"diagnostics":result.diagnostics});
+    if cmd == "symbols" {
+        value["symbols"] = serde_json::to_value(&result.symbols)?;
+    }
+    if let Some(name) = name {
+        value["lookup"] = if result.diagnostics.is_empty() {
+            serde_json::to_value(result.lookup(name))?
+        } else {
+            json!({"status":"parse_error"})
+        };
+    }
+    emit(&value)
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("forma-lang: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

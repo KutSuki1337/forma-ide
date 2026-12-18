@@ -67,6 +67,43 @@ pub fn color(value: &str) -> io::Result<String> {
     ))
 }
 
+pub fn timestamp(mode: &str, value: &str) -> io::Result<String> {
+    use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
+    let bad_value = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid timestamp or time zone",
+        )
+    };
+    let date = match mode {
+        "from-unix" => OffsetDateTime::from_unix_timestamp(value.parse().map_err(|_| bad_value())?)
+            .map_err(|_| bad_value())?,
+        "from-unix-ms" => {
+            let millis: i128 = value.parse().map_err(|_| bad_value())?;
+            let nanos = millis.checked_mul(1_000_000).ok_or_else(bad_value)?;
+            OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| bad_value())?
+        }
+        "to-unix" => {
+            let date = OffsetDateTime::parse(value, &Rfc3339).map_err(|_| bad_value())?;
+            let ns = date.unix_timestamp_nanos();
+            return Ok(format!(
+                "seconds={} milliseconds={} nanoseconds={ns}",
+                ns.div_euclid(1_000_000_000),
+                ns.div_euclid(1_000_000)
+            ));
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "use from-unix, from-unix-ms, or to-unix",
+            ))
+        }
+    };
+    date.to_offset(UtcOffset::UTC)
+        .format(&Rfc3339)
+        .map_err(|_| bad_value())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +139,20 @@ mod tests {
             "#0A0B0CFF\trgba(10, 11, 12, 1.0000)"
         );
         assert!(color("#ƒ48").is_err());
+    }
+
+    #[test]
+    fn converts_signed_and_zoned_timestamps() {
+        assert_eq!(timestamp("from-unix", "0").unwrap(), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            timestamp("from-unix-ms", "-1").unwrap(),
+            "1969-12-31T23:59:59.999Z"
+        );
+        assert_eq!(
+            timestamp("to-unix", "1969-12-31T18:59:59.999-05:00").unwrap(),
+            "seconds=-1 milliseconds=-1 nanoseconds=-1000000"
+        );
+        assert!(timestamp("to-unix", "2026-01-01T00:00:00").is_err());
+        assert!(timestamp("from-unix-ms", "170141183460469231731687303715884105727").is_err());
     }
 }

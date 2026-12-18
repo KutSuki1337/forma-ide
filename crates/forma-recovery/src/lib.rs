@@ -35,6 +35,96 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+fn secret_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "recovery disabled for sensitive content",
+    )
+}
+
+fn credential_path(path: &Path) -> bool {
+    path.iter().any(|part| {
+        let p = part.to_string_lossy().to_ascii_lowercase();
+        p == ".env"
+            || p.starts_with(".env.")
+            || matches!(
+                p.as_str(),
+                ".ssh"
+                    | ".aws"
+                    | ".gnupg"
+                    | ".netrc"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | ".git-credentials"
+                    | "credentials.json"
+                    | "secrets.json"
+                    | "id_rsa"
+                    | "id_ed25519"
+            )
+            || [".pem", ".key", ".pfx", ".p12"]
+                .iter()
+                .any(|suffix| p.ends_with(suffix))
+    })
+}
+
+// A defense in depth, not a detector for every possible secret format.
+// Never include the matched bytes in an error or diagnostic.
+fn credential_ascii(bytes: &[u8]) -> bool {
+    let token_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    if bytes
+        .split(|b| *b == b'\n' || *b == b'\r')
+        .any(|line| line.starts_with(b"-----BEGIN ") && line.ends_with(b"PRIVATE KEY-----"))
+    {
+        return true;
+    }
+    bytes.split(|b| !token_byte(*b)).any(|word| {
+        if word.len() < 20 {
+            return false;
+        }
+        let prefix: &[(&[u8], usize)] = &[
+            (b"ghp_", 28),
+            (b"github_pat_", 36),
+            (b"sk-proj-", 24),
+            (b"sk-ant-", 24),
+            (b"sk-or-v1-", 24),
+            (b"xoxb-", 20),
+            (b"AIza", 32),
+        ];
+        prefix
+            .iter()
+            .any(|(start, suffix)| word.starts_with(start) && word.len() >= start.len() + suffix)
+            || (word.len() == 20
+                && (word.starts_with(b"AKIA") || word.starts_with(b"ASIA"))
+                && word
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+    })
+}
+
+fn credentials(bytes: &[u8]) -> bool {
+    if credential_ascii(bytes) {
+        return true;
+    }
+    if let Some((payload, be)) = bytes
+        .strip_prefix(&[0xFF, 0xFE])
+        .map(|b| (b, false))
+        .or_else(|| bytes.strip_prefix(&[0xFE, 0xFF]).map(|b| (b, true)))
+    {
+        let ascii: Vec<_> = payload
+            .chunks_exact(2)
+            .map(|pair| {
+                if pair[usize::from(!be)] == 0 {
+                    pair[usize::from(be)]
+                } else {
+                    0x80
+                }
+            })
+            .collect();
+        return credential_ascii(&ascii);
+    }
+    false
+}
+
 impl Journal {
     pub fn for_document(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::in_profile(profile()?, path)
@@ -54,6 +144,9 @@ impl Journal {
                 .unwrap_or(Path::new("."));
             parent.canonicalize()?.join(file)
         };
+        if credential_path(path) || credential_path(&absolute) {
+            return Err(secret_error());
+        }
         let bucket = profile.as_ref().join("recovery-v1");
         let key = Sha256::digest(absolute.as_os_str().as_encoded_bytes());
         Ok(Self {
@@ -67,6 +160,9 @@ impl Journal {
         }
         if current.len() > MAX {
             return Err(invalid("recovery snapshot above 64 MiB"));
+        }
+        if credentials(current) {
+            return Err(secret_error());
         }
         let parent = self
             .path
@@ -111,6 +207,9 @@ impl Journal {
 
     /// A snapshot against a different version stays intact; it is not replayed.
     pub fn restore(&self, base: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        if base.len() > MAX || credentials(base) {
+            return Err(secret_error());
+        }
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -140,6 +239,9 @@ impl Journal {
         let mut data = vec![0; len as usize];
         file.read_exact(&mut data)?;
         let actual_data: [u8; 32] = Sha256::digest(&data).into();
+        if credentials(&data) {
+            return Err(secret_error());
+        }
         if actual_data != saved_hash {
             return Err(invalid("recovery snapshot checksum mismatch"));
         }
@@ -213,5 +315,38 @@ mod tests {
             j.restore(b"base").unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn refuses_credential_paths_without_creating_snapshots() {
+        let d = Fixture::new();
+        let err = Journal::in_profile(&d.0, d.0.join(".env.local"))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!d.0.join("recovery-v1").exists());
+    }
+    #[test]
+    fn never_persists_known_synthetic_credential_formats_in_text_or_utf16() {
+        let d = Fixture::new();
+        let j = Journal::in_profile(&d.0, d.0.join("normal").as_path()).unwrap();
+        let fake = ["gh", "p_", &"A".repeat(34)].concat();
+        for bytes in [
+            fake.clone().into_bytes(),
+            std::iter::once(0xfe)
+                .chain(std::iter::once(0xff))
+                .chain(fake.encode_utf16().flat_map(u16::to_be_bytes))
+                .collect(),
+            std::iter::once(0xff)
+                .chain(std::iter::once(0xfe))
+                .chain(fake.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect(),
+        ] {
+            assert_eq!(
+                j.capture(b"clean", &bytes).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(!j.path.exists());
+        }
     }
 }

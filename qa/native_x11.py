@@ -151,6 +151,7 @@ class Desktop:
         magick = shutil.which("magick")
         self.import_cmd = [magick, "import"] if magick else ["import"]
         self.identify_cmd = [magick, "identify"] if magick else ["identify"]
+        self.decode_cmd = [magick] if magick else ["convert"]
 
     def renderer_message(self, path):
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -267,25 +268,59 @@ class Desktop:
 
     def capture(self, window, name):
         out = self.out / f"{name}.png"
-        self.assert_alive()
+        sample_width, sample_height = 192, 108
+
         def fresh_present():
-            image = invoke(*self.import_cmd, "-window", window, str(out), timeout=10)
-            if image.returncode != 0:
+            self.assert_alive()
+            try:
+                capture = invoke(
+                    *self.import_cmd, "-window", window, "-define",
+                    "png:compression-level=1", str(out), timeout=20,
+                )
+                if capture.returncode != 0:
+                    return None
+                geometry = invoke(*self.identify_cmd, "-ping", "-format", "%w %h",
+                                  str(out), timeout=8)
+                if geometry.returncode != 0:
+                    return None
+                width, height = map(int, geometry.stdout.split())
+                if (width < 320 or height < 240 or
+                        (self.window_size is not None and (width, height) != self.window_size)):
+                    return None
+                # A deterministic small grid avoids a full 4K unique-color
+                # histogram, which is slow and contention-prone on CI.
+                sample = invoke(
+                    *self.decode_cmd, str(out), "-sample", f"{sample_width}x{sample_height}!",
+                    "-alpha", "off", "-depth", "8", "rgb:-", timeout=16,
+                )
+                data = sample.stdout
+                if sample.returncode != 0 or len(data) != 3 * sample_width * sample_height:
+                    return None
+                colors = len(set(zip(data[0::3], data[1::3], data[2::3])))
+                if colors < 8:
+                    return None
+                # XGetImage can see the old frame in the top-left of a new,
+                # larger X11 window. Carbon has a nonblack background, including
+                # at the far-right and bottom. Check those regions were painted.
+                probes = [(sample_width - 2, sample_height // 2),
+                          (sample_width - 2, sample_height - 1),
+                          (sample_width // 2, sample_height - 1)]
+                for x, y in probes:
+                    pos = 3 * (y * sample_width + x)
+                    if max(data[pos:pos + 3]) < 12:
+                        return None
+                return width, height, colors
+            except subprocess.TimeoutExpired:
                 return None
-            details = invoke(*self.identify_cmd, "-format", "%w %h %k", str(out))
-            if details.returncode != 0:
-                return None
-            width, height, colors = map(int, details.stdout.split())
-            if self.window_size is not None and (width, height) != self.window_size:
-                return None
-            return (width, height, colors) if width >= 320 and height >= 240 and colors >= 8 else None
-        width, height, colors = wait_until(f"drawn frame {name}", fresh_present)
+
+        width, height, colors = wait_until(f"fully repainted frame {name}", fresh_present)
         if self.require_x11_tiled:
             wait_until("bounded X11 tiled transport after GPU/SHM are unavailable",
                        lambda: self.assert_alive() and "transport=x11-tiled" in
                        self.log.read_text(encoding="utf-8", errors="replace"))
         self.report["screenshots"].append({
-            "file": out.name, "width": width, "height": height, "colors": colors,
+            "file": out.name, "width": width, "height": height,
+            "sampled_colors": colors, "color_sample_grid": [sample_width, sample_height],
             "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
         })
 
@@ -403,7 +438,7 @@ def main():
     require(sys.platform == "linux", "The X11 native driver currently runs on Linux")
     require(os.environ.get("DISPLAY"), "Run on a dedicated X11 display (e.g. xvfb-run)")
     require(shutil.which("xdotool") and shutil.which("xclip"), "Install xdotool and xclip")
-    require(shutil.which("magick") or (shutil.which("import") and shutil.which("identify")),
+    require(shutil.which("magick") or all(map(shutil.which, ("import", "identify", "convert"))),
             "Install ImageMagick")
     binary = args.binary.resolve(strict=True)
     out = args.out.resolve()

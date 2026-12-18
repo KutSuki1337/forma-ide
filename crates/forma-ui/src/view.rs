@@ -56,12 +56,50 @@ struct Spring {
     amount: f32,
     velocity: f32,
 }
+/// Only the underline travels between active tabs. Editor content and hit
+/// targets change immediately; no timer is requested after 125 milliseconds.
+#[derive(Default)]
+struct TabUnderline {
+    current: Option<(crate::tabs::TabId, Rect, Rect)>,
+    motion: Option<(Rect, Instant)>,
+}
+impl TabUnderline {
+    fn position(
+        &mut self,
+        id: crate::tabs::TabId,
+        dest: Rect,
+        now: Instant,
+        reduced: bool,
+    ) -> (Rect, bool) {
+        if let Some((old, previous_dest, visible)) = self.current {
+            if old != id && !reduced && visible != dest {
+                self.motion = Some((visible, now));
+            } else if reduced || previous_dest != dest {
+                self.motion = None;
+            }
+        }
+        let mut visible = dest;
+        if let Some((from, start)) = self.motion {
+            let t = (now.saturating_duration_since(start).as_secs_f32() / 0.125).min(1.);
+            if t < 1. {
+                let a = 1. - (1. - t).powi(3);
+                visible.x = from.x + a * (dest.x - from.x);
+                visible.w = from.w + a * (dest.w - from.w);
+            } else {
+                self.motion = None;
+            }
+        }
+        self.current = Some((id, dest, visible));
+        (visible, self.motion.is_some())
+    }
+}
 pub struct Interact {
     pub pointer: (f32, f32),
     pub pressed: Option<Cmd>,
     pub focus: Option<Cmd>,
     springs: HashMap<Cmd, Spring>,
     previous: Instant,
+    underline: TabUnderline,
 }
 impl Default for Interact {
     fn default() -> Self {
@@ -71,6 +109,7 @@ impl Default for Interact {
             focus: None,
             springs: HashMap::new(),
             previous: Instant::now(),
+            underline: TabUnderline::default(),
         }
     }
 }
@@ -276,7 +315,15 @@ fn section(f: &mut Frame, t: &mut Text, x: f32, y: f32, w: f32, name: &str) {
 fn rect_rule(s: &mut Scene, r: Rect, c: Ink) {
     s.box_(r, 0., c);
 }
-pub fn build(m: &Model, i: &mut Interact, t: &mut Text, w: u32, h: u32, scale: f32) -> Frame {
+pub fn build(
+    m: &Model,
+    tabs: &crate::tabs::Strip,
+    i: &mut Interact,
+    t: &mut Text,
+    w: u32,
+    h: u32,
+    scale: f32,
+) -> Frame {
     t.begin();
     let l = Layout::new(
         w as f32 / scale,
@@ -559,35 +606,8 @@ pub fn build(m: &Model, i: &mut Interact, t: &mut Text, w: u32, h: u32, scale: f
         f.scene.full_clip();
     }
     let file = m.title();
-    let file_w = t.shape(&file, Face::Medium, UI_SIZE, TAB, scale).width / scale;
-    let tw = (file_w + 78.).clamp(128., 260.).min(l.tab.w);
-    let tab = Rect::new(l.tab.x, l.tab.y, tw, l.tab.h);
-    f.scene.box_(tab, 0., EDITOR);
-    f.scene
-        .box_(Rect::new(tab.x, tab.bottom() - 2., tab.w, 2.), 0., AMBER);
-    f.scene
-        .box_(Rect::new(tab.right() - 1., tab.y, 1., tab.h), 0., BORDER);
     let path = m.path().unwrap_or_else(|| std::path::Path::new(""));
-    icon(
-        &mut f.scene,
-        file_icon(path),
-        Rect::new(tab.x + 12., tab.y + 9., 17., 17.),
-        file_ink(path),
-    );
-    bold(
-        t,
-        &mut f,
-        Rect::new(tab.x + 36., tab.y, tw - 65., tab.h),
-        &file,
-        TEXT,
-    );
-    let close = Rect::new(tab.right() - 28., tab.y + 6., 23., 23.);
-    let close = button(&mut f, m, i, dt, close, Cmd::New, Style::Plain, block);
-    if m.doc.is_dirty() && !close.contains(i.pointer.0, i.pointer.1) {
-        f.scene.box_(close.inset(8., 8.), 5., AMBER);
-    } else {
-        ico(&mut f, Icon::Close, close, 12., MUTED);
-    }
+    tab_strip(&mut f, t, m, tabs, i, dt);
     if l.crumbs.h > 0. {
         f.scene.clip(l.crumbs);
         let mut x = l.crumbs.x + 14.;
@@ -654,9 +674,142 @@ pub fn build(m: &Model, i: &mut Interact, t: &mut Text, w: u32, h: u32, scale: f
     if let Some(overlay) = &m.overlay {
         // Modal focus scopes replace the click targets behind them.
         f.hits.clear();
-        overlay_view(&mut f, t, m, i, dt, overlay);
+        overlay_view(&mut f, t, m, tabs, i, dt, overlay);
+    }
+    // Tab IDs are never recycled. Drop animation state for departed controls.
+    if i.springs.len() > 256 {
+        i.springs
+            .retain(|cmd, _| f.hits.iter().any(|h| h.cmd == *cmd));
     }
     f
+}
+fn tab_strip(
+    f: &mut Frame,
+    t: &mut Text,
+    m: &Model,
+    tabs: &crate::tabs::Strip,
+    inter: &mut Interact,
+    dt: f32,
+) {
+    let bar = f.layout.tab;
+    let block = m.overlay.is_some();
+    let n = tabs.entries.len();
+    let active = tabs
+        .entries
+        .iter()
+        .position(|v| v.id == tabs.active)
+        .unwrap_or(0);
+    let widths: Vec<_> = tabs
+        .entries
+        .iter()
+        .map(|e| {
+            (t.shape(&e.name, Face::Medium, UI_SIZE, TAB, f.scene.scale)
+                .width
+                / f.scene.scale
+                + 78.)
+                .clamp(128., 252.)
+        })
+        .collect();
+    let overflow = widths.iter().sum::<f32>() > bar.w;
+    let reserve = if overflow && bar.w >= 170. { 54. } else { 0. };
+    let usable = (bar.w - reserve).max(0.);
+    let mut start = active;
+    let mut total = widths[active].min(usable);
+    while start > 0 && total + widths[start - 1] <= usable {
+        start -= 1;
+        total += widths[start];
+    }
+    let mut x = bar.x;
+    let mut underline = None;
+    f.scene.clip(bar);
+    for (idx, e) in tabs.entries.iter().enumerate().skip(start) {
+        let size = widths[idx].min(usable);
+        if x + size > bar.x + usable + 0.001 || size < 12. {
+            break;
+        }
+        let tab = Rect::new(x, bar.y, size, bar.h);
+        let current = e.id == tabs.active;
+        let select = Cmd::SelectTab(e.id);
+        if current {
+            f.scene.box_(tab, 0., EDITOR);
+            underline = Some(Rect::new(x, tab.bottom() - 2., size, 2.));
+        } else if !block && tab.contains(inter.pointer.0, inter.pointer.1) {
+            f.scene.box_(tab, 0., HOVER);
+        }
+        if inter.focus == Some(select) {
+            f.scene
+                .box_(Rect::new(x + 2., tab.y + 1., size - 4., 1.), 0., AMBER);
+        }
+        f.hits.push(Hit {
+            rect: tab,
+            cmd: select,
+            enabled: m.can(select),
+        });
+        f.scene
+            .box_(Rect::new(tab.right() - 1., tab.y, 1., tab.h), 0., BORDER);
+        let path = e
+            .path
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        icon(
+            &mut f.scene,
+            file_icon(path),
+            Rect::new(x + 11., tab.y + 9., 17., 17.),
+            file_ink(path),
+        );
+        let label_rect = Rect::new(x + 35., tab.y, size - 65., tab.h);
+        if current {
+            bold(t, f, label_rect, &e.name, TEXT);
+        } else {
+            ui(t, f, label_rect, &e.name, SECONDARY);
+        }
+        let close = button(
+            f,
+            m,
+            inter,
+            dt,
+            Rect::new(tab.right() - 28., tab.y + 6., 23., 23.),
+            Cmd::CloseTab(e.id),
+            Style::Plain,
+            block,
+        );
+        if e.dirty && !close.contains(inter.pointer.0, inter.pointer.1) {
+            f.scene.box_(close.inset(8., 8.), 5., AMBER);
+        } else {
+            ico(f, Icon::Close, close, 12., MUTED);
+        }
+        x += size;
+    }
+    if let Some(dest) = underline {
+        let (r, moving) = inter
+            .underline
+            .position(tabs.active, dest, Instant::now(), m.reduced);
+        f.scene.clip(Rect::new(bar.x, bar.y, usable, bar.h));
+        f.scene.box_(r, 0., AMBER);
+        f.animating |= moving;
+        f.scene.clip(bar);
+    }
+    if reserve > 0. && n > 1 {
+        let mut x = bar.right() - reserve;
+        for (c, k) in [
+            (Cmd::PreviousTab, Icon::LeftChevron),
+            (Cmd::NextTab, Icon::Chevron),
+        ] {
+            let r = button(
+                f,
+                m,
+                inter,
+                dt,
+                Rect::new(x, bar.y + 5., 25., bar.h - 10.),
+                c,
+                Style::Plain,
+                block,
+            );
+            ico(f, k, r, 15., SECONDARY);
+            x += 26.;
+        }
+    }
+    f.scene.full_clip();
 }
 fn editor(f: &mut Frame, t: &mut Text, m: &Model) {
     let l = f.layout;
@@ -773,7 +926,7 @@ fn editor(f: &mut Frame, t: &mut Text, m: &Model) {
     f.scene.full_clip();
     if m.doc.path().is_none()
         && m.doc.len_bytes() == 0
-        && !m.open_pending
+        && !m.busy
         && l.editor.w > 360.
         && l.editor.h > 160.
     {
@@ -1080,7 +1233,15 @@ fn status(f: &mut Frame, t: &mut Text, m: &Model) {
         },
     );
 }
-fn overlay_view(f: &mut Frame, t: &mut Text, m: &Model, i: &mut Interact, dt: f32, o: &Overlay) {
+fn overlay_view(
+    f: &mut Frame,
+    t: &mut Text,
+    m: &Model,
+    tabs: &crate::tabs::Strip,
+    i: &mut Interact,
+    dt: f32,
+    o: &Overlay,
+) {
     let l = f.layout;
     let lang = m.lang;
     let w = (l.bounds.w - 24.).clamp(120., 540.);
@@ -1299,7 +1460,7 @@ fn overlay_view(f: &mut Frame, t: &mut Text, m: &Model, i: &mut Interact, dt: f3
                 SECONDARY,
             );
         }
-        Overlay::Confirm(_) => {
+        Overlay::Confirm(next) => {
             let popup = Rect::new(left, top, w, 136.);
             f.scene.border(popup, 12., 1., EDGE, MODAL);
             bold(
@@ -1313,11 +1474,23 @@ fn overlay_view(f: &mut Frame, t: &mut Text, m: &Model, i: &mut Interact, dt: f3
                 ),
                 TEXT,
             );
+            let dirty_names: Vec<_> = tabs
+                .entries
+                .iter()
+                .filter(|v| v.dirty)
+                .map(|v| v.name.as_str())
+                .collect();
+            let multiple = matches!(next, crate::model::Next::Exit) && dirty_names.len() > 1;
+            let name = if matches!(next, crate::model::Next::Exit) {
+                format!("{} · {}", dirty_names.len(), dirty_names.join(", "))
+            } else {
+                m.title()
+            };
             ui(
                 t,
                 f,
                 Rect::new(left + 16., top + 44., w - 32., 26.),
-                &m.title(),
+                &name,
                 SECONDARY,
             );
             let keep = button(
@@ -1351,9 +1524,40 @@ fn overlay_view(f: &mut Frame, t: &mut Text, m: &Model, i: &mut Interact, dt: f3
                 t,
                 f,
                 Rect::new(discard.x + 10., discard.y, discard.w - 15., discard.h),
-                Cmd::Discard.label(lang),
+                if multiple {
+                    lang.t("Discard all", "Не сохранять все", "全部放弃")
+                } else {
+                    Cmd::Discard.label(lang)
+                },
                 ERROR,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tab_motion_tests {
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    fn underline_is_interruptible_and_reduced_motion_is_immediate() {
+        let mut a = TabUnderline::default();
+        let t = Instant::now();
+        let l = Rect::new(0., 30., 120., 2.);
+        let r = Rect::new(120., 30., 160., 2.);
+        assert_eq!(a.position(1, l, t, false), (l, false));
+        assert_eq!(a.position(2, r, t, false), (l, true));
+        let mid = t + Duration::from_millis(50);
+        let (part, moving) = a.position(2, r, mid, false);
+        assert!(moving && part.x > l.x && part.x < r.x);
+        assert_eq!(a.position(1, l, mid, false), (part, true));
+        assert_eq!(
+            a.position(1, l, mid + Duration::from_millis(130), false),
+            (l, false)
+        );
+        assert_eq!(
+            a.position(2, r, mid + Duration::from_millis(131), true),
+            (r, false)
+        );
     }
 }

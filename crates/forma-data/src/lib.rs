@@ -5,6 +5,7 @@
 pub mod local_http;
 mod policy;
 pub mod reviewed_edit;
+pub mod schema_migration;
 pub mod typed_csv;
 
 use policy::{Gate, Mode};

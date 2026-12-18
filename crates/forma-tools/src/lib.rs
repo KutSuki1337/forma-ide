@@ -9,6 +9,7 @@
 
 pub mod cargo_tests;
 pub mod dap;
+pub mod terminal;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader};
@@ -323,12 +324,11 @@ impl Capture {
     }
 }
 
-fn set_tool_environment(cmd: &mut Command) {
-    cmd.env_clear();
+fn tool_environment() -> impl Iterator<Item = (&'static str, OsString)> {
     // Read only explicitly allowed names; never enumerate, log, or persist
     // the host environment. Keep dynamic loaders, wrappers, proxies, tokens,
     // agent sockets, and arbitrary tool-specific credentials out of children.
-    for name in [
+    let base = [
         "PATH",
         "HOME",
         "USERPROFILE",
@@ -353,11 +353,18 @@ fn set_tool_environment(cmd: &mut Command) {
         "CARGO_HOME",
         "RUSTUP_HOME",
         "RUSTUP_TOOLCHAIN",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var_os(name).map(|value| (name, value)));
+    #[cfg(windows)]
+    let installed_sdk = platform::sdk_environment();
+    #[cfg(not(windows))]
+    let installed_sdk = std::iter::empty();
+    base.chain(installed_sdk)
+}
+
+fn set_tool_environment(cmd: &mut Command) {
+    cmd.env_clear().envs(tool_environment());
 }
 
 fn execute(

@@ -41,6 +41,11 @@ impl Group {
         Ok(Self { child, owned: true })
     }
 
+    /// The caller configured setsid before child exec, so PID also owns PGID.
+    pub(crate) fn for_terminal(child: Child) -> Self {
+        Self { child, owned: true }
+    }
+
     /// Check without reaping: until finish(), the kernel cannot reuse this
     /// PID as a different process group. This avoids killing an unrelated
     /// process when a short-lived leader has left descendants holding pipes.

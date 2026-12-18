@@ -44,17 +44,63 @@ fn hex_bytes(s: &OsString) -> Result<Vec<u8>, Box<dyn Error>> {
         .collect())
 }
 
+fn language_worker(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
+    match args {
+        [cmd] if cmd == "languages" => (),
+        [cmd, _file] if cmd == "symbols" || cmd == "diagnostics" => (),
+        [cmd, _file, _name] if cmd == "goto" => (),
+        _ => return Err(
+            "use lang languages, lang symbols FILE, lang diagnostics FILE, or lang goto FILE NAME"
+                .into(),
+        ),
+    }
+    let exe = std::env::current_exe()?
+        .with_file_name(format!("forma-lang{}", std::env::consts::EXE_SUFFIX));
+    if !exe.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(
+            "language worker is not installed next to Forma IDE; build the complete workspace"
+                .into(),
+        );
+    }
+    let cmd = forma_tools::CommandSpec::new(exe)
+        .args(args)
+        .timeout(std::time::Duration::from_secs(30))
+        .capture_limit(forma_tools::MAX_CAPTURE_BYTES);
+    let response = forma_tools::run(&cmd)?;
+    if response.stdout_truncated || response.stderr_truncated {
+        return Err("language worker exceeded its output budget".into());
+    }
+    if response.timed_out {
+        return Err("language worker timed out".into());
+    }
+    io::stdout().write_all(&response.stdout)?;
+    io::stderr().write_all(&response.stderr)?;
+    Ok(ExitCode::from(
+        response
+            .exit_code
+            .and_then(|code| u8::try_from(code).ok())
+            .unwrap_or(1),
+    ))
+}
+
 fn run() -> Result<ExitCode, Box<dyn Error>> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [] => forma_ui::run(None)?,
         [arg] if arg == "--help" || arg == "-h" => {
-            println!("Forma IDE\n  forma-ide [--] [FILE]\n  forma-ide inspect FILE OFFSET LENGTH\n  forma-ide line-offset FILE LINE_1_BASED\n  forma-ide find-bytes FILE START HEX\n  forma-ide patch-copy FILE DEST OFFSET DELETE_LEN HEX\n  forma-ide snapshot INPUT OUTPUT WIDTH HEIGHT SCALE\n  forma-ide run PROGRAM [ARG ...]\n  forma-ide tests list|run|retry PROJECT [OPTIONS]\n  forma-ide debug python PYTHON DEBUGPY_HOME SCRIPT LINE [--show-locals] [--stop]\n  forma-ide uuid\n  forma-ide base64 encode|decode\n  forma-ide color '#RRGGBB'");
+            println!("Forma IDE\n  forma-ide [--] [FILE]\n  forma-ide inspect FILE OFFSET LENGTH\n  forma-ide line-offset FILE LINE_1_BASED\n  forma-ide find-bytes FILE START HEX\n  forma-ide patch-copy FILE DEST OFFSET DELETE_LEN HEX\n  forma-ide snapshot INPUT OUTPUT WIDTH HEIGHT SCALE\n  forma-ide run PROGRAM [ARG ...]\n  forma-ide tests list|run|retry PROJECT [OPTIONS]\n  forma-ide lang languages|symbols|diagnostics|goto [FILE] [NAME]\n  forma-ide terminal [--cwd DIR] /absolute/executable [ARG ...]\n  forma-ide debug python PYTHON DEBUGPY_HOME SCRIPT LINE [--show-locals] [--stop]\n  forma-ide uuid\n  forma-ide base64 encode|decode\n  forma-ide timestamp from-unix|from-unix-ms|to-unix VALUE\n  forma-ide color '#RRGGBB'");
         }
         [arg] if arg == "--version" || arg == "-V" => {
             println!("Forma IDE {}", env!("CARGO_PKG_VERSION"))
         }
         [mode] if mode == "uuid" => println!("{}", local_tools::uuid_v4()?),
+        [mode, format, value] if mode == "timestamp" => println!(
+            "{}",
+            local_tools::timestamp(
+                format.to_str().ok_or("timestamp mode must be UTF-8")?,
+                value.to_str().ok_or("timestamp input must be UTF-8")?
+            )?
+        ),
         [mode, value] if mode == "color" => println!(
             "{}",
             local_tools::color(value.to_str().ok_or("color must be valid UTF-8")?)?
@@ -112,6 +158,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 number(length)?,
                 io::stdout().lock(),
             )?;
+        }
+        [mode, tail @ ..] if mode == "lang" => return language_worker(tail),
+        [mode, tail @ ..] if mode == "terminal" => {
+            return Ok(forma_tools::terminal::cli(tail)?);
         }
         [mode, tail @ ..] if mode == "debug" => {
             return Ok(forma_tools::dap::cli(tail)?);

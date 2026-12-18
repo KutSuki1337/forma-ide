@@ -73,6 +73,11 @@ pub enum Cmd {
     ByteGoto,
     BytePrev,
     ByteNext,
+    SelectTab(u64),
+    CloseTab(u64),
+    CloseCurrent,
+    NextTab,
+    PreviousTab,
     OpenFile(usize),
     MenuRow(usize),
 }
@@ -124,13 +129,20 @@ impl Cmd {
             ByteGoto => l.t("Go to byte offset", "К смещению", "转到字节偏移"),
             BytePrev => l.t("Previous page", "Предыдущая страница", "上一页"),
             ByteNext => l.t("Next page", "Следующая страница", "下一页"),
-            OpenFile(_) | MenuRow(_) => "",
+            SelectTab(_) | OpenFile(_) | MenuRow(_) => "",
+            CloseTab(_) | CloseCurrent => l.t("Close tab", "Закрыть вкладку", "关闭标签页"),
+            NextTab => l.t("Next tab", "Следующая вкладка", "下一个标签页"),
+            PreviousTab => l.t("Previous tab", "Предыдущая вкладка", "上一个标签页"),
         }
     }
     pub fn shortcut(self) -> &'static str {
         use Cmd::*;
         let mac = cfg!(target_os = "macos");
         match (self, mac) {
+            (CloseCurrent, true) => "⌘ W",
+            (CloseCurrent, false) => "Ctrl+W",
+            (NextTab, _) => "Ctrl+Tab",
+            (PreviousTab, _) => "Ctrl+Shift+Tab",
             (ByteGoto, true) => "⌘ G",
             (ByteGoto, false) => "Ctrl+G",
             (BytePrev, _) => "PgUp",
@@ -174,7 +186,7 @@ impl Menu {
     pub fn commands(self) -> &'static [Cmd] {
         use Cmd::*;
         match self {
-            Self::File => &[New, Open, Save, SaveAs, Close],
+            Self::File => &[New, Open, Save, SaveAs, CloseCurrent, Close],
             Self::Edit => &[Undo, Redo, Find],
             Self::View => &[
                 Sidebar, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
@@ -188,6 +200,7 @@ impl Menu {
 }
 #[derive(Clone)]
 pub enum Next {
+    CloseTab(u64),
     Open(PathBuf),
     New,
     Exit,
@@ -348,6 +361,7 @@ pub fn load_file(path: &Path, recover: bool) -> Result<Loaded, String> {
     })
 }
 pub struct Model {
+    pub owns_recovery: bool,
     pub page: Option<Page>,
     pub doc: Document,
     pub base: Arc<[u8]>,
@@ -366,7 +380,6 @@ pub struct Model {
     pub journal_at: Option<Instant>,
     pub generation: u64,
     pub busy: bool,
-    pub open_pending: bool,
     pub preedit: String,
     undo: Vec<(Selection, Selection)>,
     redo: Vec<(Selection, Selection)>,
@@ -375,6 +388,7 @@ pub struct Model {
 impl Model {
     pub fn new() -> Self {
         Self {
+            owns_recovery: false,
             doc: Document::untitled(),
             page: None,
             base: Arc::from([]),
@@ -393,7 +407,6 @@ impl Model {
             journal_at: None,
             generation: 0,
             busy: false,
-            open_pending: false,
             preedit: String::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -406,6 +419,7 @@ impl Model {
         self.base = v.base;
         self.files = v.files;
         self.journal_ok = v.journal_ok;
+        self.owns_recovery = v.recovered;
         self.cursor = 0;
         self.anchor = 0;
         self.first_row = 0;
@@ -432,16 +446,18 @@ impl Model {
             })
         });
     }
-    pub fn fresh(&mut self) {
-        self.load(Loaded {
-            doc: Document::untitled(),
-            page: None,
-            base: Arc::from([]),
-            files: Vec::new(),
-            warning: None,
-            journal_ok: true,
-            recovered: false,
-        })
+    pub fn copy_preferences(&mut self, other: &Model) {
+        self.lang = other.lang;
+        self.reduced = other.reduced;
+        self.sidebar = other.sidebar;
+        self.zoom = other.zoom;
+    }
+    pub fn journal_to_clear(&self) -> Option<PathBuf> {
+        if self.owns_recovery && self.journal_ok {
+            self.doc.path().map(Path::to_owned)
+        } else {
+            None
+        }
     }
     pub fn path(&self) -> Option<&Path> {
         self.page
@@ -487,12 +503,13 @@ impl Model {
         self.wanted_col = None;
         self.notice = None;
         if self.journal_ok && self.doc.path().is_some() {
+            self.owns_recovery = true;
             self.journal_at
                 .get_or_insert_with(|| Instant::now() + Duration::from_millis(180));
         }
     }
     pub fn insert(&mut self, s: &str) {
-        if self.open_pending || self.page.is_some() {
+        if self.page.is_some() {
             return;
         }
         let before = self.selection();
@@ -527,7 +544,7 @@ impl Model {
         }
     }
     pub fn history(&mut self, undo: bool) {
-        if self.open_pending || self.page.is_some() {
+        if self.page.is_some() {
             return;
         }
         if undo && self.doc.undo() {
@@ -630,6 +647,19 @@ impl Model {
         }
     }
     pub fn can(&self, c: Cmd) -> bool {
+        if self.busy
+            && matches!(
+                c,
+                Cmd::SelectTab(_)
+                    | Cmd::CloseTab(_)
+                    | Cmd::CloseCurrent
+                    | Cmd::NextTab
+                    | Cmd::PreviousTab
+                    | Cmd::Close
+            )
+        {
+            return false;
+        }
         if self.page.is_some()
             && matches!(
                 c,
@@ -642,8 +672,8 @@ impl Model {
             return self.page.is_some() && !self.busy;
         }
         match c {
-            Cmd::Undo => !self.open_pending && (!self.undo.is_empty() || self.doc.is_dirty()),
-            Cmd::Redo => !self.open_pending && !self.redo.is_empty(),
+            Cmd::Undo => !self.undo.is_empty() || self.doc.is_dirty(),
+            Cmd::Redo => !self.redo.is_empty(),
             Cmd::Open | Cmd::Save | Cmd::SaveAs | Cmd::New | Cmd::OpenFile(_) => !self.busy,
             _ => true,
         }

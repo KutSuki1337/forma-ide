@@ -1,0 +1,19 @@
+[package]
+name = "forma-lang"
+description = "Offline source structure and parser diagnostics for Forma"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+forma-text = { path = "../forma-text" }
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+syn = { version = "2.0.119", features = ["full","visit"] }
+rustpython-parser = { version = "0.4.0", default-features = false, features = ["num-bigint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "forma-lang"
+path = "src/main.rs"

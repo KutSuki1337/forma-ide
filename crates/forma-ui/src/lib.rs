@@ -7,6 +7,7 @@ mod model;
 mod render;
 mod scene;
 mod shell;
+mod tabs;
 mod text;
 mod theme;
 mod view;
