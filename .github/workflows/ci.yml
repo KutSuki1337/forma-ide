@@ -147,6 +147,22 @@ jobs:
           mkdir -p "$dir"
           python3 crates/forma-data/tests/check_typed_json.py target/release/forma-db >"$dir/sqlite-typed-json.log" 2>&1
 
+      - name: Linux SQLite query plan against independent SQLite
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 crates/forma-data/tests/check_query_plan.py target/release/forma-db >"$dir/sqlite-query-plan.log" 2>&1
+
+      - name: Linux SQLite table metadata against independent SQLite
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 crates/forma-data/tests/check_table_inspector.py target/release/forma-db >"$dir/sqlite-table-inspector.log" 2>&1
+
       - name: Install Linux desktop QA dependencies
         id: x11_tools
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
@@ -162,6 +178,10 @@ jobs:
       - name: Real Linux X11 window (pixel CPU, default scale)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
         run: python3 qa/ci_x11.py cpu
+
+      - name: Linux X11 collapsed-code search (visible glyphs and selection)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        run: python3 qa/ci_x11.py fold-find
 
       - name: Real Linux X11 window (CPU at 300% app scale)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}

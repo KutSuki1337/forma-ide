@@ -11,6 +11,8 @@ use std::process::ExitCode;
 mod backup_cli;
 #[path = "forma-db/browse_cli.rs"]
 mod browse_cli;
+#[path = "forma-db/explain_cli.rs"]
+mod explain_cli;
 #[path = "forma-db/json_transfer.rs"]
 mod json_transfer;
 #[path = "forma-db/migration.rs"]
@@ -19,7 +21,7 @@ mod migration;
 mod transfer;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "forma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\nforma-db <database> table-info TABLE\nforma-db <database> export-typed TABLE NEW_CSV\nforma-db <database> import-typed TABLE CSV\nforma-db <database> export-json TABLE NEW_JSON\nforma-db <database> import-json TABLE JSON\nforma-db <target> compare-schema|plan-schema|validate-schema|apply-schema <reference-db>\nforma-db <source> backup|restore <new-db> [--max-bytes N] [--timeout-ms N]\nforma-db <database> browse TABLE [--limit N] [--after CURSOR]\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB).\n\nTyped CSV preserves SQLite storage classes in versioned, checksummed CSV (not spreadsheet CSV). Export does not overwrite; import appends to a matching eligible table in one transaction.\n\nTyped JSON uses exact SQLite types in a versioned, checksummed JSON document, not arbitrary JSON. Export never overwrites; import only appends in one transaction. Up to 32 MiB and 50,000 rows.\n\nSchema: compare or plan without writing; validate runs and rolls back; apply requires interactive approval and never drops, renames or overwrites.\n\nBackup/restore: verified standalone SQLite snapshot with committed WAL data, no overwrite and no source changes. Maximum 128 MiB / 30 seconds; Ctrl+C cancels.\n\nBrowse: one bounded, read-only JSON page of typed values. Pass next_cursor to continue on the same table; oversized cell payloads are explicit omissions.";
+const USAGE: &str = "forma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\nforma-db <database> explain <SQL|-> [--param VALUE] [--limit N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> table-info TABLE\nforma-db <database> inspect-table TABLE [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> export-typed TABLE NEW_CSV\nforma-db <database> import-typed TABLE CSV\nforma-db <database> export-json TABLE NEW_JSON\nforma-db <database> import-json TABLE JSON\nforma-db <target> compare-schema|plan-schema|validate-schema|apply-schema <reference-db>\nforma-db <source> backup|restore <new-db> [--max-bytes N] [--timeout-ms N]\nforma-db <database> browse TABLE [--limit N] [--after CURSOR]\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB; 64 KiB for explain).\n\nInspect-table: show bounded JSON for one ordinary main table’s indexes and outgoing foreign keys, without reading user rows.\n\nExplain: show one read-only SQLite plan as bounded JSON without executing the query. Repeat --param by SQLite slot: null, i:INTEGER, r:REAL, t:TEXT or b:HEX. Do not pass credentials as CLI arguments.\n\nTyped CSV preserves SQLite storage classes in versioned, checksummed CSV (not spreadsheet CSV). Export does not overwrite; import appends to a matching eligible table in one transaction.\n\nTyped JSON uses exact SQLite types in a versioned, checksummed JSON document, not arbitrary JSON. Export never overwrites; import only appends in one transaction. Up to 32 MiB and 50,000 rows.\n\nSchema: compare or plan without writing; validate runs and rolls back; apply requires interactive approval and never drops, renames or overwrites.\n\nBackup/restore: verified standalone SQLite snapshot with committed WAL data, no overwrite and no source changes. Maximum 128 MiB / 30 seconds; Ctrl+C cancels.\n\nBrowse: one bounded, read-only JSON page of typed values. Pass next_cursor to continue on the same table; oversized cell payloads are explicit omissions.";
 
 fn main() -> ExitCode {
     match run() {
@@ -117,6 +119,32 @@ fn run() -> Result<(), Error> {
             }
             migration::run(name, &path, &reference, &mut out)?;
         }
+        Some("inspect-table") => {
+            let table = args
+                .next()
+                .ok_or("expected exact table name")?
+                .into_string()
+                .map_err(|_| "table name must be UTF-8")?;
+            let mut limits = forma_data::table_inspector::Limits::default();
+            while let Some(flag) = args.next() {
+                let value = args
+                    .next()
+                    .and_then(|s| s.to_str().and_then(|s| s.parse::<u64>().ok()))
+                    .ok_or("expected numeric table inspection limit")?;
+                match flag.to_str() {
+                    Some("--max-rows") => limits.max_rows = usize::try_from(value)?,
+                    Some("--max-bytes") => limits.max_bytes = usize::try_from(value)?,
+                    Some("--timeout-ms") => {
+                        limits.timeout = std::time::Duration::from_millis(value)
+                    }
+                    _ => return Err("unknown table inspection option".into()),
+                }
+            }
+            SqliteSession::open_read_only(path)?
+                .inspect_table(&table, limits)?
+                .write_json(&mut out)?;
+            writeln!(out)?;
+        }
         Some(name @ ("table-info" | "export-typed" | "import-typed")) => {
             let table = args
                 .next()
@@ -156,6 +184,17 @@ fn run() -> Result<(), Error> {
                 json_transfer::import(&path, &table, &json, &mut out)?;
             }
         }
+        Some("explain") => {
+            let arg = args
+                .next()
+                .ok_or("supply a quoted SELECT argument, or - for stdin")?;
+            let sql = read_sql(
+                arg,
+                forma_data::query_plan::MAX_PLAN_SQL_BYTES,
+                "query plan SQL exceeds 64 KiB",
+            )?;
+            explain_cli::run(&path, &sql, &mut args, &mut out)?;
+        }
         Some(name @ ("query" | "preview" | "commit")) => {
             let arg = args
                 .next()
@@ -163,7 +202,7 @@ fn run() -> Result<(), Error> {
             if args.next().is_some() {
                 return Err("SQL must be one quoted argument or - for stdin".into());
             }
-            let sql = read_sql(arg)?;
+            let sql = read_sql(arg, MAX_SQL_BYTES, "SQL exceeds 1 MiB")?;
             if name == "query" {
                 print_page(&mut out, SqliteSession::open_read_only(path)?.query(&sql)?)?;
             } else {
@@ -191,17 +230,21 @@ fn run() -> Result<(), Error> {
     Ok(())
 }
 
-fn read_sql(arg: OsString) -> Result<String, Error> {
+fn read_sql(arg: OsString, max_bytes: usize, oversize: &'static str) -> Result<String, Error> {
     if arg != "-" {
-        return arg.into_string().map_err(|_| "SQL must be UTF-8".into());
+        let sql = arg.into_string().map_err(|_| "SQL must be UTF-8")?;
+        if sql.len() > max_bytes {
+            return Err(oversize.into());
+        }
+        return Ok(sql);
     }
     let mut bytes = Vec::new();
     io::stdin()
         .lock()
-        .take((MAX_SQL_BYTES + 1) as u64)
+        .take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_SQL_BYTES {
-        return Err("SQL exceeds 1 MiB".into());
+    if bytes.len() > max_bytes {
+        return Err(oversize.into());
     }
     Ok(String::from_utf8(bytes)?)
 }

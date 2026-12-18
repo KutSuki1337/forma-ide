@@ -866,7 +866,16 @@ fn editor(
     let (row, col) = m.pos();
     let row_h = LINE * m.zoom;
     let fs = CODE_SIZE * m.zoom;
-    let sel = m.range();
+    let selections: Vec<_> = m
+        .carets()
+        .map(|c| c.range())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let extra_positions: Vec<_> = m
+        .extras
+        .iter()
+        .filter_map(|c| m.doc.position(c.cursor))
+        .collect();
     let code_x = l.code_x();
     let max_col = (((l.editor.right() - code_x) / fs).ceil() as usize * 3 + 32).clamp(64, 2048);
     f.scene.clip(l.editor);
@@ -899,10 +908,13 @@ fn editor(
                 f.scene.box_(Rect::new(x, y, 1., row_h), 0., GUIDE);
             }
         }
-        if !sel.is_empty() {
+        if !selections.is_empty() {
             let line_start = m.doc.offset_at(num, m.first_col).unwrap_or(0);
             let line_end = m.doc.offset_at(num, u64::MAX).unwrap_or(line_start);
-            if sel.start <= line_end && sel.end > line_start {
+            for sel in selections
+                .iter()
+                .filter(|s| s.start <= line_end && s.end > line_start)
+            {
                 let c0 = m
                     .doc
                     .position(sel.start.max(line_start))
@@ -933,6 +945,19 @@ fn editor(
             })
             .unwrap_or_default();
         t.draw(&mut f.scene, code_x, y, &run, CODE, &spans);
+        if m.overlay.is_none() {
+            for &(_, column) in extra_positions
+                .iter()
+                .filter(|(r, c)| *r == num && *c >= m.first_col)
+            {
+                if let Some(&dx) = run.carets.get((column - m.first_col) as usize) {
+                    let x = code_x + dx / s;
+                    f.scene
+                        .box_(Rect::new(x, y + 2., 1.5, row_h - 4.), 0., CARET);
+                    f.scene.box_(Rect::new(x, y + 2., 4., 1.5), 0., CARET);
+                }
+            }
+        }
         if num == row && col >= m.first_col {
             let x = code_x
                 + run
@@ -1289,6 +1314,15 @@ fn status(f: &mut Frame, t: &mut Text, m: &Model, state: crate::highlights::Stat
         Lang::En => format!("Ln {}, Col {}", row + 1, col + 1),
         Lang::Ru => format!("Стр. {}, стлб. {}", row + 1, col + 1),
         Lang::Zh => format!("行 {}，列 {}", row + 1, col + 1),
+    };
+    let pos = if m.extras.is_empty() {
+        pos
+    } else {
+        format!(
+            "{} {}   ·   {pos}",
+            m.extras.len() + 1,
+            l.t("cursors", "курс.", "个光标")
+        )
     };
     let enc = format!(
         "{}{}",

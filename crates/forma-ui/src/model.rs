@@ -1,9 +1,12 @@
+#[path = "multicursor.rs"]
+mod multi;
 use crate::bytes::Page;
 use crate::folding::{FoldState, FoldView, Revision, SourcePosition};
 use crate::lexical::Language;
 use crate::{layout::Layout, theme::LINE};
 use forma_recovery::Journal;
 use forma_text::Document;
+pub(super) use multi::Caret;
 use std::{
     fs,
     ops::Range,
@@ -51,6 +54,9 @@ impl Lang {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
+    AddCaretAbove,
+    AddCaretBelow,
+    KeepCaret,
     ReplacePanel,
     ReplaceNeedle,
     ReplaceText,
@@ -116,6 +122,21 @@ impl Cmd {
             SaveAs => l.t("Save as", "Сохранить как", "另存为"),
             Undo => l.t("Undo", "Отменить", "撤销"),
             Redo => l.t("Redo", "Повторить", "重做"),
+            AddCaretAbove => l.t(
+                "Add cursor above",
+                "Добавить курсор сверху",
+                "在上方添加光标",
+            ),
+            AddCaretBelow => l.t(
+                "Add cursor below",
+                "Добавить курсор снизу",
+                "在下方添加光标",
+            ),
+            KeepCaret => l.t(
+                "Keep primary cursor",
+                "Оставить основной курсор",
+                "保留主光标",
+            ),
             ReplacePanel => l.t("Find and replace…", "Найти и заменить…", "查找和替换…"),
             ReplaceNeedle => l.t("Find", "Найти", "查找"),
             ReplaceText => l.t("Replace with", "Заменить на", "替换为"),
@@ -201,6 +222,11 @@ impl Cmd {
         use Cmd::*;
         let mac = cfg!(target_os = "macos");
         match (self, mac) {
+            (AddCaretAbove, true) => "⌥ ⌘ ↑",
+            (AddCaretBelow, true) => "⌥ ⌘ ↓",
+            (AddCaretAbove, false) => "Ctrl+Alt+↑",
+            (AddCaretBelow, false) => "Ctrl+Alt+↓",
+            (KeepCaret, _) => "Esc",
             (ReplacePanel, true) => "⌥ ⌘ F",
             (ReplacePanel, false) => "Ctrl+H",
             (Fold, true) => "⇧ ⌘ [",
@@ -269,7 +295,18 @@ impl Menu {
         use Cmd::*;
         match self {
             Self::File => &[New, Open, Save, SaveAs, CloseCurrent, Close],
-            Self::Edit => &[Undo, Redo, Find, ReplacePanel, Symbols, Fold, Unfold],
+            Self::Edit => &[
+                Undo,
+                Redo,
+                Find,
+                ReplacePanel,
+                Symbols,
+                Fold,
+                Unfold,
+                AddCaretAbove,
+                AddCaretBelow,
+                KeepCaret,
+            ],
             Self::View => &[
                 Sidebar, TaskPanel, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
             ],
@@ -283,6 +320,9 @@ impl Menu {
                 Symbols,
                 Fold,
                 Unfold,
+                AddCaretAbove,
+                AddCaretBelow,
+                KeepCaret,
                 TaskPanel,
                 RunTask,
                 TestTask,
@@ -383,8 +423,10 @@ pub enum Overlay {
     Confirm(Next),
     TaskReview,
 }
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Selection {
+    extras: Vec<Caret>,
+    wanted: Option<u64>,
     cursor: u64,
     anchor: u64,
 }
@@ -475,6 +517,7 @@ pub fn load_file(path: &Path, recover: bool) -> Result<Loaded, String> {
     })
 }
 pub struct Model {
+    pub extras: Vec<Caret>,
     pub folds: FoldState,
     pub fold_tab: u64,
     pub owns_recovery: bool,
@@ -504,6 +547,7 @@ pub struct Model {
 impl Model {
     pub fn new() -> Self {
         Self {
+            extras: Vec::new(),
             folds: FoldState::default(),
             fold_tab: 1,
             owns_recovery: false,
@@ -532,6 +576,7 @@ impl Model {
         }
     }
     pub fn load(&mut self, v: Loaded) {
+        self.extras.clear();
         self.page = v.page;
         self.doc = v.doc;
         self.base = v.base;
@@ -641,11 +686,15 @@ impl Model {
     }
     fn selection(&self) -> Selection {
         Selection {
+            extras: self.extras.clone(),
+            wanted: self.wanted_col,
             cursor: self.cursor,
             anchor: self.anchor,
         }
     }
-    fn set_selection(&mut self, s: Selection) {
+    fn set_selection(&mut self, s: &Selection) {
+        self.wanted_col = s.wanted;
+        self.extras = s.extras.clone();
         self.cursor = s.cursor.min(self.doc.len_bytes());
         self.anchor = s.anchor.min(self.doc.len_bytes());
     }
@@ -676,12 +725,21 @@ impl Model {
         }
     }
     pub fn insert(&mut self, s: &str) {
+        if !self.extras.is_empty() {
+            self.edit_many(s, None);
+            return;
+        }
         if self.page.is_some() {
             return;
         }
         let top_source = self.source_at_top();
         let before = self.selection();
         let r = self.range();
+        // A no-op is not a document revision: adding selection history here
+        // would desynchronize the next Undo from its multi-cursor snapshot.
+        if r.is_empty() && s.is_empty() {
+            return;
+        }
         // A whole-document replacement creates a new coordinate space. Do
         // not leave a small new buffer scrolled past all of its leading text.
         let replaced_entire_buffer = r.start == 0 && r.end != 0 && r.end == self.doc.len_bytes();
@@ -728,6 +786,10 @@ impl Model {
         Ok((result.matches, result.changed))
     }
     pub fn erase(&mut self, back: bool) {
+        if !self.extras.is_empty() {
+            self.edit_many("", Some(back));
+            return;
+        }
         if self.range().is_empty() {
             self.anchor = if back {
                 self.doc.previous_offset(self.cursor)
@@ -746,24 +808,28 @@ impl Model {
         }
         let top_source = self.source_at_top();
         if undo && self.doc.undo() {
+            self.edited(top_source);
             if let Some((b, a)) = self.undo.pop() {
-                self.set_selection(b);
+                self.set_selection(&b);
                 self.redo.push((b, a));
             } else {
-                self.set_selection(self.selection());
+                self.set_selection(&self.selection());
             }
-            self.edited(top_source);
         } else if !undo && self.doc.redo() {
+            self.edited(top_source);
             if let Some((b, a)) = self.redo.pop() {
-                self.set_selection(a);
+                self.set_selection(&a);
                 self.undo.push((b, a));
             } else {
-                self.set_selection(self.selection());
+                self.set_selection(&self.selection());
             }
-            self.edited(top_source);
         }
     }
     pub fn move_h(&mut self, left: bool, extend: bool) {
+        if !self.extras.is_empty() {
+            self.move_many(multi::Motion::Horizontal(left), extend);
+            return;
+        }
         let range = self.range();
         let next = if !extend && !range.is_empty() {
             Some(if left { range.start } else { range.end })
@@ -797,6 +863,10 @@ impl Model {
         }
     }
     pub fn move_v(&mut self, lines: i64, extend: bool) {
+        if !self.extras.is_empty() {
+            self.move_many(multi::Motion::Vertical(lines), extend);
+            return;
+        }
         let (row, col) = self.pos();
         let col = self.wanted_col.unwrap_or(col);
         let Some(row) = self.fold_view().move_visible(row, lines) else {
@@ -808,6 +878,10 @@ impl Model {
         }
     }
     pub fn home_end(&mut self, end: bool, whole: bool, extend: bool) {
+        if !self.extras.is_empty() {
+            self.move_many(multi::Motion::Edge { end, whole }, extend);
+            return;
+        }
         let (row, _) = self.pos();
         let at = if whole {
             if end {
@@ -824,7 +898,12 @@ impl Model {
     }
     pub fn reveal(&mut self, l: Layout) {
         self.expose_caret();
-        let (row, col) = self.pos();
+        self.reveal_offset(l, self.cursor);
+    }
+    pub fn reveal_offset(&mut self, l: Layout, position: u64) {
+        let Some((row, col)) = self.doc.position(position) else {
+            return;
+        };
         let row = self.display_for(row);
         let rows = (l.editor.h / (LINE * self.zoom)).floor().max(1.) as u64;
         if row < self.first_row {
@@ -868,6 +947,8 @@ impl Model {
             return self.page.is_some() && !self.busy;
         }
         match c {
+            Cmd::KeepCaret => !self.extras.is_empty(),
+            Cmd::AddCaretAbove | Cmd::AddCaretBelow => self.page.is_none() && !self.busy,
             Cmd::Undo => !self.undo.is_empty() || self.doc.is_dirty(),
             Cmd::Redo => !self.redo.is_empty(),
             Cmd::Open

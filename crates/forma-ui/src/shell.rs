@@ -262,6 +262,7 @@ struct Shell {
     mods: ModifiersState,
     drag: bool,
     scroll_drag: bool,
+    extra_drag: Option<usize>,
     clipboard: Option<arboard::Clipboard>,
     forced_scale: Option<f32>,
     anim_at: Option<Instant>,
@@ -298,6 +299,7 @@ impl Shell {
             mods: ModifiersState::empty(),
             drag: false,
             scroll_drag: false,
+            extra_drag: None,
             clipboard: None,
             forced_scale: std::env::var("FORMA_SCALE")
                 .ok()
@@ -370,6 +372,7 @@ impl Shell {
         self.interaction.pressed = None;
         self.drag = false;
         self.scroll_drag = false;
+        self.extra_drag = None;
         self.frame = None;
         self.title();
         self.notify();
@@ -595,6 +598,7 @@ impl Shell {
         }
     }
     fn select_match(&mut self, r: std::ops::Range<u64>) {
+        self.m.clear_extra();
         self.m.select_to(r.end, false);
         self.m.select_to(r.start, true);
         self.m.expose_selection();
@@ -881,6 +885,7 @@ impl Shell {
         ) {
             self.m.select_to(self.m.cursor, false);
         }
+        self.m.project_extras();
         self.m.first_row = self.m.display_for(top);
         let lay = self.layout();
         let max = self
@@ -919,9 +924,17 @@ impl Shell {
             return;
         }
         match c {
+            AddCaretAbove | AddCaretBelow => {
+                if let Some(at) = self.m.add_vertical(if c == AddCaretAbove { -1 } else { 1 }) {
+                    let l = self.layout();
+                    self.m.reveal_offset(l, at);
+                }
+            }
+            KeepCaret => self.m.clear_extra(),
             ReplaceNeedle | ReplaceText | ReplacePrev | ReplaceNext | ReplaceOne | ReplaceAll
             | ReplaceBack | ReplaceConfirm => {}
             ReplacePanel => {
+                self.m.clear_extra();
                 self.replace.open(self.tabs.active(), &self.m);
                 self.m.preedit.clear();
                 self.m.overlay = Some(Overlay::Replace);
@@ -938,6 +951,7 @@ impl Shell {
             ),
             FoldRow(row) => self.folding(row, FoldAction::Toggle),
             Symbols => {
+                self.m.clear_extra();
                 self.prompt(Prompt::Symbols);
                 self.picker.open(self.tabs.active(), &self.m);
             }
@@ -1014,7 +1028,10 @@ impl Shell {
             SaveAs => self.prompt(Prompt::SaveAs),
             Undo => self.m.history(true),
             Redo => self.m.history(false),
-            Find => self.prompt(Prompt::Find),
+            Find => {
+                self.m.clear_extra();
+                self.prompt(Prompt::Find);
+            }
             ByteGoto => self.prompt(Prompt::ByteOffset),
             BytePrev | ByteNext => {
                 if let Some(p) = &self.m.page {
@@ -1201,6 +1218,7 @@ impl Shell {
                 f.anchor = 0;
                 f.cursor = f.value.len();
             } else {
+                self.m.clear_extra();
                 self.m.anchor = 0;
                 self.m.cursor = self.m.doc.len_bytes();
             }
@@ -1209,9 +1227,23 @@ impl Shell {
                 self.replace.field().map(|f| f.value[f.range()].to_owned())
             } else if let Some(Overlay::Prompt(_, f)) = &self.m.overlay {
                 Some(f.value[f.range()].to_owned())
+            } else if !self.m.extras.is_empty() {
+                self.m.copy_many()
             } else {
                 self.m.doc.slice(self.m.range()).ok()
             };
+            if !field
+                && !self.m.extras.is_empty()
+                && value.is_none()
+                && self.m.carets().any(|c| !c.range().is_empty())
+            {
+                self.m.err(self.m.lang.t(
+                    "Combined selection exceeds the clip limit; nothing copied or cut",
+                    "Выделения превышают лимит буфера; ничего не скопировано и не вырезано",
+                    "选区总量超出剪贴板上限；未复制或剪切",
+                ));
+                return true;
+            }
             if let Some(v) = value.filter(|v| !v.is_empty()) {
                 match self
                     .clipboard()
@@ -1266,6 +1298,32 @@ impl Shell {
             self.mods.control_key() && !self.mods.alt_key()
         };
         let k = e.logical_key.as_ref();
+        if self.m.overlay.is_none()
+            && !shift
+            && self.mods.alt_key()
+            && (if cfg!(target_os = "macos") {
+                self.mods.super_key() && !self.mods.control_key()
+            } else {
+                self.mods.control_key() && !self.mods.super_key()
+            })
+        {
+            let cmd = match k {
+                Key::Named(NamedKey::ArrowUp) => Some(Cmd::AddCaretAbove),
+                Key::Named(NamedKey::ArrowDown) => Some(Cmd::AddCaretBelow),
+                _ => None,
+            };
+            if let Some(c) = cmd {
+                self.command(c, el);
+                return;
+            }
+        }
+        if self.m.overlay.is_none()
+            && !self.m.extras.is_empty()
+            && k == Key::Named(NamedKey::Escape)
+        {
+            self.command(Cmd::KeepCaret, el);
+            return;
+        }
         if matches!(self.m.overlay, Some(Overlay::Replace)) {
             self.replace_key(&e, el, cmd, shift);
             return;
@@ -1526,7 +1584,13 @@ impl Shell {
     }
     fn pointer_move(&mut self, x: f32, y: f32) {
         self.interaction.pointer = (x, y);
-        if self.scroll_drag {
+        if let Some(i) = self.extra_drag {
+            if let Some((r, c)) = self.frame.as_ref().and_then(|f| f.position(x, y)) {
+                if let Some(p) = self.m.doc.offset_at(r, c) {
+                    self.m.extend_extra(i, p);
+                }
+            }
+        } else if self.scroll_drag {
             self.scroll_to(y);
         } else if self.drag {
             if let Some((r, c)) = self.frame.as_ref().and_then(|f| f.position(x, y)) {
@@ -1564,6 +1628,26 @@ impl Shell {
         if state == ElementState::Pressed {
             self.interaction.focus = None;
             self.interaction.pressed = hit.filter(|h| h.enabled).map(|h| h.cmd);
+            if hit.is_none()
+                && self.m.overlay.is_none()
+                && self.m.page.is_none()
+                && self.mods.alt_key()
+                && self.layout().editor.contains(p.0, p.1)
+            {
+                if !self.mods.control_key()
+                    && !self.mods.super_key()
+                    && !self.mods.shift_key()
+                    && !self.m.busy
+                {
+                    if let Some((r, c)) = self.frame.as_ref().and_then(|f| f.position(p.0, p.1)) {
+                        if let Some(at) = self.m.doc.offset_at(r, c) {
+                            self.extra_drag = self.m.add_caret(at, true);
+                        }
+                    }
+                }
+                self.notify();
+                return;
+            }
             if hit.is_none() && self.m.overlay.is_none() && self.m.page.is_some() {
                 if let Some(address) = self.frame.as_ref().and_then(|f| {
                     f.byte_cells
@@ -1584,6 +1668,7 @@ impl Shell {
                 } else if let Some((r, c)) = self.frame.as_ref().and_then(|f| f.position(p.0, p.1))
                 {
                     if let Some(pos) = self.m.doc.offset_at(r, c) {
+                        self.m.clear_extra();
                         self.m.select_to(pos, self.mods.shift_key());
                         self.drag = true;
                     }
@@ -1592,6 +1677,7 @@ impl Shell {
         } else {
             self.drag = false;
             self.scroll_drag = false;
+            self.extra_drag = None;
             let pressed = self.interaction.pressed.take();
             if let Some(cmd) = pressed {
                 if hit.is_some_and(|h| h.cmd == cmd && h.enabled) {
@@ -1861,6 +1947,7 @@ impl ApplicationHandler<Complete> for Shell {
                 self.m.preedit.clear();
                 self.drag = false;
                 self.scroll_drag = false;
+                self.extra_drag = None;
                 self.interaction.pressed = None;
                 self.notify();
             }

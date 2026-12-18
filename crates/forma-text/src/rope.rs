@@ -464,15 +464,13 @@ impl Rope {
             })
     }
 
-    /// Splice matches from the original immutable coordinate space. Do not
-    /// apply individual edits in reverse: merging a CR left of an edit with
-    /// an LF right of it can shift even a previous match's original boundary.
-    pub(crate) fn replace_ordered(
+    /// Reuse one physical-splicing algorithm for search and arbitrary edit
+    /// transactions. Inputs are sorted, non-overlapping original coordinates.
+    pub(crate) fn splice_ordered<'a>(
         &self,
-        ranges: &[Range<u64>],
-        with: &Self,
-        mut check: impl FnMut(&Self) -> Result<(), Error>,
-    ) -> Result<(Self, Option<u64>), Error> {
+        edits: impl IntoIterator<Item = (Range<u64>, &'a Self)>,
+        mut prefix: impl FnMut(&Self) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         let split = |node: Link, at| match node {
             Some(n) => n.split(at),
             None => (None, None),
@@ -480,21 +478,86 @@ impl Rope {
         let mut original = self.0.clone();
         let mut result = Self::default();
         let mut consumed = 0;
-        let mut first_caret = None;
-        for span in ranges {
+        for (span, with) in edits {
             let (gap, tail) = split(original, span.start - consumed);
             let (_, rest) = split(tail, span.end - span.start);
             result.0 = physical_concat(physical_concat(result.0, gap), with.0.clone());
             consumed = span.end;
             original = rest;
-            check(&result)?;
-            // Further appends can retag the last LF but cannot remove its
-            // existing logical position from the output prefix.
-            first_caret.get_or_insert_with(|| result.len());
+            // Another append can retag the last LF, but keeps its logical
+            // position. This prefix's end is a stable post-edit caret.
+            prefix(&result)?;
         }
         result.0 = physical_concat(result.0, original);
+        Ok(result)
+    }
+
+    /// Splice matches from the original immutable coordinate space. Do not
+    /// apply individual edits in reverse: merging a CR left of an edit with
+    /// an LF right of it may shift an earlier match.
+    pub(crate) fn replace_ordered(
+        &self,
+        ranges: &[Range<u64>],
+        with: &Self,
+        mut check: impl FnMut(&Self) -> Result<(), Error>,
+    ) -> Result<(Self, Option<u64>), Error> {
+        let mut first_caret = None;
+        let result = self.splice_ordered(ranges.iter().cloned().map(|r| (r, with)), |r| {
+            check(r)?;
+            first_caret.get_or_insert_with(|| r.len());
+            Ok(())
+        })?;
         check(&result)?;
         Ok((result, first_caret))
+    }
+
+    /// Compare a validated span to another rope, including its physical
+    /// newline styles. Only the bounded replacement is materialized.
+    pub(crate) fn same_layout(&self, at: Range<u64>, other: &Self) -> Result<bool, Error> {
+        if at.end - at.start != other.len() {
+            return Ok(false);
+        }
+        if at.is_empty() {
+            return Ok(true);
+        }
+        let piece = Self(
+            self.0
+                .as_ref()
+                .and_then(|n| n.split(at.start).1)
+                .and_then(|n| n.split(at.end - at.start).0),
+        );
+        let encoding = Encoding::Utf8;
+        let len = other.external_len(encoding, false);
+        if piece.external_len(encoding, false) != len {
+            return Ok(false);
+        }
+        let mut raw = Vec::with_capacity(len as usize);
+        other.write(encoding, false, &mut raw)?;
+        struct Compare<'a> {
+            left: &'a [u8],
+            same: bool,
+        }
+        impl Write for Compare<'_> {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.same {
+                    if let Some(left) = self.left.strip_prefix(data) {
+                        self.left = left;
+                    } else {
+                        self.same = false;
+                    }
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut comparison = Compare {
+            left: &raw,
+            same: true,
+        };
+        piece.write(encoding, false, &mut comparison)?;
+        Ok(comparison.same && comparison.left.is_empty())
     }
 
     // Caller has already validated range and UTF-8 boundaries.

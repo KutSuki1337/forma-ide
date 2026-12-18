@@ -17,6 +17,7 @@ MODES = {
     "vulkan": ("1920x1080x24", "native_x11.py", "--renderer", "vulkan"),
     "fallback": ("1920x1080x24", "native_x11.py", "--renderer", "fallback"),
     "hex": ("1920x1080x24", "native_hex_x11.py", "--renderer", "cpu"),
+    "fold-find": ("1920x1080x24", "native_fold_find.py"),
     "cpu-4k": ("3840x2160x24", "native_x11.py", "--renderer", "cpu",
                "--window-size", "3840x2160", "--require-x11-tiled"),
 }
@@ -39,8 +40,13 @@ def child(mode, directory):
         return 1
     stage(directory, "NATIVE_TEST")
     _, script, *args = MODES[mode]
-    command = [sys.executable, str(Path(__file__).with_name(script)), *args,
-               "--out", str(directory / "native")]
+    driver = Path(__file__).with_name(script)
+    command = [sys.executable, str(driver), *args]
+    if mode == "fold-find":
+        binary = driver.resolve().parents[1] / "target" / "release" / "forma-ide"
+        command += ["--binary", str(binary)]
+    else:
+        command += ["--out", str(directory / "native")]
     if mode == "hex":
         command += ["--fixture-parent", str(directory)]
     return subprocess.run(command, timeout=240, check=False).returncode

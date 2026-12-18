@@ -14,6 +14,39 @@ const CHECKS_PER_OPERATION: u32 = 20_000;
 pub(super) enum Mode {
     Read = 1,
     Write = 2,
+    Catalog = 3,
+}
+
+/// The only prepare-time pragmas the internal catalog reader may use. They
+/// take a table/index name, not a mutable PRAGMA setting.
+#[derive(Clone, Copy)]
+pub(super) enum CatalogPragma {
+    TableList,
+    IndexList,
+    IndexColumns,
+    ForeignKeys,
+}
+
+impl CatalogPragma {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::TableList => "table_list",
+            Self::IndexList => "index_list",
+            Self::IndexColumns => "index_xinfo",
+            Self::ForeignKeys => "foreign_key_list",
+        }
+    }
+
+    fn allows(name: &str) -> bool {
+        [
+            Self::TableList,
+            Self::IndexList,
+            Self::IndexColumns,
+            Self::ForeignKeys,
+        ]
+        .into_iter()
+        .any(|value| name.eq_ignore_ascii_case(value.name()))
+    }
 }
 
 pub(super) struct Gate {
@@ -54,6 +87,15 @@ impl Gate {
     }
 
     pub(super) fn enter_until(&self, mode: Mode, deadline: Option<Instant>) -> Scope<'_> {
+        self.enter_with_checks(mode, deadline, CHECKS_PER_OPERATION)
+    }
+
+    pub(super) fn enter_with_checks(
+        &self,
+        mode: Mode,
+        deadline: Option<Instant>,
+        checks: u32,
+    ) -> Scope<'_> {
         self.deadline_ns.store(
             deadline.map_or(u64::MAX, |t| {
                 t.saturating_duration_since(self.origin)
@@ -62,7 +104,8 @@ impl Gate {
             }),
             Relaxed,
         );
-        self.remaining.store(CHECKS_PER_OPERATION, Relaxed);
+        self.remaining
+            .store(checks.min(CHECKS_PER_OPERATION), Relaxed);
         self.mode.store(mode as u8, Relaxed);
         Scope(self)
     }
@@ -72,6 +115,17 @@ impl Gate {
         let mode = self.mode.load(Relaxed);
         if mode == HOST {
             return Authorization::Allow;
+        }
+        if mode == Mode::Catalog as u8 {
+            return match ctx.action {
+                Pragma {
+                    pragma_name,
+                    pragma_value: Some(_),
+                } if ctx.database_name == Some("main") && CatalogPragma::allows(pragma_name) => {
+                    Authorization::Allow
+                }
+                _ => Authorization::Deny,
+            };
         }
         if ctx.database_name.is_some_and(|db| db != "main") {
             return Authorization::Deny;

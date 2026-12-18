@@ -12,6 +12,7 @@ pub mod cargo_tests;
 pub mod dap;
 pub mod git;
 pub mod terminal;
+pub mod toolchains;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter};
@@ -52,6 +53,7 @@ pub struct CommandSpec {
     cwd: Option<PathBuf>,
     input: Option<Arc<[u8]>>,
     environment: Vec<(OsString, OsString)>,
+    isolated_version: bool,
     timeout: Duration,
     capture_limit: usize,
 }
@@ -64,6 +66,7 @@ impl CommandSpec {
             cwd: None,
             input: None,
             environment: Vec::new(),
+            isolated_version: false,
             timeout: Duration::from_secs(300),
             capture_limit: DEFAULT_CAPTURE_BYTES,
         }
@@ -486,7 +489,11 @@ fn execute(
     let (err_read, err_write) = io::pipe()?;
     let mut out = Capture::new(out_read, Stream::Stdout)?;
     let mut err = Capture::new(err_read, Stream::Stderr)?;
-    set_tool_environment(&mut cmd);
+    if spec.isolated_version {
+        toolchains::clear_version_environment(&mut cmd);
+    } else {
+        set_tool_environment(&mut cmd);
+    }
     cmd.args(&spec.args)
         .envs(spec.environment.iter().map(|(key, value)| (key, value)))
         .stdin(stdin)
@@ -494,6 +501,10 @@ fn execute(
         .stderr(err_write);
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
+    }
+    #[cfg(unix)]
+    if spec.isolated_version {
+        toolchains::prepare_exact_unix_exec(&mut cmd)?;
     }
     let mut group = platform::Group::spawn(&mut cmd)?;
     // The parent must not keep a writer alive; EOF belongs to the child tree.

@@ -6,8 +6,10 @@ pub mod database_backup;
 pub mod local_http;
 pub mod ollama_ask;
 mod policy;
+pub mod query_plan;
 pub mod reviewed_edit;
 pub mod schema_migration;
+pub mod table_inspector;
 pub mod table_viewer;
 pub mod typed_csv;
 pub mod typed_json;
@@ -208,16 +210,7 @@ impl SqliteSession {
     pub fn query(&self, sql: &str) -> Result<ResultPage> {
         validate_sql(sql)?;
         let _scope = self.gate.enter(Mode::Read);
-        let mut batch = Batch::new(&self.conn, sql);
-        let mut stmt = batch
-            .next()?
-            .ok_or(Error::Invalid("expected a SQL statement"))?;
-        if batch.next()?.is_some() {
-            return Err(Error::Invalid("query accepts exactly one statement"));
-        }
-        if !stmt.readonly() || stmt.column_count() == 0 {
-            return Err(Error::Invalid("query requires a read-only result set"));
-        }
+        let mut stmt = read_statement(&self.conn, sql)?;
         let columns: Vec<_> = stmt.column_names().map(str::to_owned).collect();
         let mut page = ResultPage {
             columns,
@@ -309,6 +302,22 @@ fn validate_sql(sql: &str) -> Result<()> {
         return Err(Error::Invalid("NUL in SQL text"));
     }
     Ok(())
+}
+
+// Only prepare under the caller's read authorizer scope. SQLite, not text
+// splitting, determines whether there is exactly one executable statement.
+fn read_statement<'db>(conn: &'db Connection, sql: &str) -> Result<rusqlite::Statement<'db>> {
+    let mut batch = Batch::new(conn, sql);
+    let stmt = batch
+        .next()?
+        .ok_or(Error::Invalid("expected a SQL statement"))?;
+    if batch.next()?.is_some() {
+        return Err(Error::Invalid("query accepts exactly one statement"));
+    }
+    if !stmt.readonly() || stmt.column_count() == 0 {
+        return Err(Error::Invalid("query requires a read-only result set"));
+    }
+    Ok(stmt)
 }
 
 fn execute_script(conn: &Connection, sql: &str) -> Result<usize> {

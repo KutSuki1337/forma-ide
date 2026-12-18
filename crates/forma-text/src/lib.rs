@@ -10,8 +10,14 @@ mod encoding;
 mod file_io;
 mod paged;
 pub use paged::{PagedDocument, SparseLineIndex, TextWindow, MAX_WINDOW_BYTES};
+mod batch;
 mod rope;
 mod search;
+pub use batch::{
+    BatchConflict, BatchResult, EditBatchPlan, TextEdit, MAX_BATCH_BYTES, MAX_BATCH_EDITS,
+    MAX_BATCH_TEXT_BYTES,
+};
+
 pub use encoding::Encoding;
 use rope::Rope;
 pub use search::{
@@ -64,16 +70,36 @@ pub enum Error {
     Cancelled,
     StaleIndex,
     StaleEdit,
+    ConflictingBatchEdits {
+        first: usize,
+        second: usize,
+        reason: BatchConflict,
+    },
     NonNormalizedNeedle,
     Limit(&'static str),
-    InvalidByteRange { start: u64, end: u64 },
-    InvalidRange { start: u64, end: u64 },
-    InvalidEncoding { encoding: Encoding, offset: u64 },
+    InvalidByteRange {
+        start: u64,
+        end: u64,
+    },
+    InvalidRange {
+        start: u64,
+        end: u64,
+    },
+    InvalidEncoding {
+        encoding: Encoding,
+        offset: u64,
+    },
     EncodingMismatch,
     EncodingRequired,
-    Unrepresentable { encoding: Encoding, ch: char },
+    Unrepresentable {
+        encoding: Encoding,
+        ch: char,
+    },
     UnsupportedBom(Encoding),
-    TooLarge { bytes: u64, limit: u64 },
+    TooLarge {
+        bytes: u64,
+        limit: u64,
+    },
     NoPath,
     ExternallyChanged(PathBuf),
     WouldOverwrite(PathBuf),
@@ -88,6 +114,14 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => e.fmt(f),
+            Self::ConflictingBatchEdits { first, second, reason } => {
+                let why = match reason {
+                    BatchConflict::DifferentText => "для одинакового диапазона задан разный текст",
+                    BatchConflict::Overlap => "диапазоны пересекаются",
+                    BatchConflict::Boundary => "курсор находится на границе заменяемого диапазона",
+                };
+                write!(f, "правки {} и {} несовместимы: {why}", first + 1, second + 1)
+            }
             Self::StaleEdit => f.write_str("замена относится к предыдущей редакции; повторите поиск"),
             Self::NonNormalizedNeedle => f.write_str("образец ищется в нормализованном тексте; используйте LF вместо CR"),
             Self::StaleIndex => f.write_str("индекс строк относится к предыдущей редакции; перестройте индекс"),
