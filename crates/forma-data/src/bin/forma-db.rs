@@ -21,7 +21,7 @@ mod migration;
 mod transfer;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "forma-db --strict-read-only <snapshot.db> schema|query|preview-select [SQL|-]\nforma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\nforma-db <database> preview-select -\nforma-db <database> complete table PREFIX [--limit N]\nforma-db <database> complete column TABLE PREFIX [--limit N]\nforma-db <database> explain <SQL|-> [--param VALUE] [--limit N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> table-info TABLE\nforma-db <database> inspect-table TABLE [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> er-graph [--max-nodes N] [--max-edges N] [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> export-typed TABLE NEW_CSV\nforma-db <database> import-typed TABLE CSV\nforma-db <database> export-json TABLE NEW_JSON\nforma-db <database> import-json TABLE JSON\nforma-db <target> compare-schema|plan-schema|validate-schema|apply-schema <reference-db>\nforma-db <before-db> compare-schema-json <after-db> [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <source> backup|restore <new-db> [--max-bytes N] [--timeout-ms N]\nforma-db <database> browse TABLE [--limit N] [--after CURSOR]\n\nStrict read-only: select an existing standalone rollback-journal snapshot without journal companions. Refuses WAL before opening; does not create, checkpoint, recover or copy a database. Only schema, query and preview-select are supported.\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB; 64 KiB for explain).\n\nInspect-table: show bounded JSON for one ordinary main table’s indexes and outgoing foreign keys, without reading user rows.\n\nPreview-select: read a structured SELECT draft from stdin (up to 32 KiB). Show a read-only SQL template and binding types, without executing the query or showing binding values.\nExample draft: [\"FORMA-SQLITE-SELECT\",1,\"table\",[\"column\"],[],[],10].\n\nComplete: quote real catalog names for one identifier fragment, not a SQL statement or editor buffer. Use an empty prefix to list a bounded initial set.\n\nExplain: show one read-only SQLite plan as bounded JSON without executing the query. Repeat --param by SQLite slot: null, i:INTEGER, r:REAL, t:TEXT or b:HEX. Do not pass credentials as CLI arguments.\n\nTyped CSV preserves SQLite storage classes in versioned, checksummed CSV (not spreadsheet CSV). Export does not overwrite; import appends to a matching eligible table in one transaction.\n\nTyped JSON uses exact SQLite types in a versioned, checksummed JSON document, not arbitrary JSON. Export never overwrites; import only appends in one transaction. Up to 32 MiB and 50,000 rows.\n\nSchema JSON: compare supported catalog metadata on two existing read-only SQLite databases. Does not compare raw definitions, test equivalence, or execute migrations.\n\nSchema: compare or plan without writing; validate runs and rolls back; apply requires interactive approval and never drops, renames or overwrites.\n\nBackup/restore: verified standalone SQLite snapshot with committed WAL data, no overwrite and no source changes. Maximum 128 MiB / 30 seconds; Ctrl+C cancels.\n\nBrowse: one bounded, read-only JSON page of typed values. Pass next_cursor to continue on the same table; oversized cell payloads are explicit omissions.";
+const USAGE: &str = "forma-db --strict-read-only <snapshot.db> schema|query|preview-select|preview-cell [SQL|-]\nforma-db --strict-read-only <snapshot.db> schema --catalog-json\nforma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\nforma-db <database> preview-select|preview-cell -\nforma-db <database> complete table PREFIX [--limit N]\nforma-db <database> complete column TABLE PREFIX [--limit N]\nforma-db <database> explain <SQL|-> [--param VALUE] [--limit N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> table-info TABLE\nforma-db <database> inspect-table TABLE [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> er-graph [--max-nodes N] [--max-edges N] [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> export-typed TABLE NEW_CSV\nforma-db <database> import-typed TABLE CSV\nforma-db <database> export-json TABLE NEW_JSON\nforma-db <database> import-json TABLE JSON\nforma-db <target> compare-schema|plan-schema|validate-schema|apply-schema <reference-db>\nforma-db <before-db> compare-schema-json <after-db> [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <source> backup|restore <new-db> [--max-bytes N] [--timeout-ms N]\nforma-db <database> browse TABLE [--limit N] [--after CURSOR]\n\nStrict read-only: select an existing standalone rollback-journal snapshot without journal companions. Refuses WAL before opening; does not create, checkpoint, recover or copy a database. Only schema, query, preview-select and preview-cell are supported. Add --catalog-json to strict schema for a bounded table/column catalog without DDL, defaults or row values.\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB; 64 KiB for explain).\n\nInspect-table: show bounded JSON for one ordinary main table’s indexes and outgoing foreign keys, without reading user rows.\n\nPreview-select: read a structured SELECT draft from stdin (up to 32 KiB). Show a read-only SQL template and binding types, without executing the query or showing binding values.\nExample draft: [\"FORMA-SQLITE-SELECT\",1,\"table\",[\"column\"],[],[],10].\n\nPreview-cell: read a typed single-cell draft from stdin (up to 32 KiB). Requires a standalone UTF-8 snapshot, exact full declared primary key and expected value. Does not output row values or execute an update.\n\nComplete: quote real catalog names for one identifier fragment, not a SQL statement or editor buffer. Use an empty prefix to list a bounded initial set.\n\nExplain: show one read-only SQLite plan as bounded JSON without executing the query. Repeat --param by SQLite slot: null, i:INTEGER, r:REAL, t:TEXT or b:HEX. Do not pass credentials as CLI arguments.\n\nTyped CSV preserves SQLite storage classes in versioned, checksummed CSV (not spreadsheet CSV). Export does not overwrite; import appends to a matching eligible table in one transaction.\n\nTyped JSON uses exact SQLite types in a versioned, checksummed JSON document, not arbitrary JSON. Export never overwrites; import only appends in one transaction. Up to 32 MiB and 50,000 rows.\n\nSchema JSON: compare supported catalog metadata on two existing read-only SQLite databases. Does not compare raw definitions, test equivalence, or execute migrations.\n\nSchema: compare or plan without writing; validate runs and rolls back; apply requires interactive approval and never drops, renames or overwrites.\n\nBackup/restore: verified standalone SQLite snapshot with committed WAL data, no overwrite and no source changes. Maximum 128 MiB / 30 seconds; Ctrl+C cancels.\n\nBrowse: one bounded, read-only JSON page of typed values. Pass next_cursor to continue on the same table; oversized cell payloads are explicit omissions.";
 
 fn main() -> ExitCode {
     match run() {
@@ -33,6 +33,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
+            if let Some(error) = e.downcast_ref::<forma_data::strict_catalog::Error>() {
+                let mut err = io::stderr().lock();
+                let _ = error.write_json(&mut err).and_then(|()| writeln!(err));
+                return ExitCode::FAILURE;
+            }
             eprintln!("forma-db: {}", e.to_string().escape_debug());
             if backup_cli::exit_cancelled(&e) {
                 ExitCode::from(130)
@@ -60,15 +65,26 @@ fn run() -> Result<(), Error> {
         (if strict { args.next() } else { first }).ok_or("missing database path (see --help)")?,
     );
     let action = args.next().ok_or("missing action (see --help)")?;
-    if strict && !matches!(action.to_str(), Some("schema" | "query" | "preview-select")) {
-        return Err("strict read-only supports only schema, query and preview-select; legacy preview executes a transaction".into());
+    if strict
+        && !matches!(
+            action.to_str(),
+            Some("schema" | "query" | "preview-select" | "preview-cell")
+        )
+    {
+        return Err("strict read-only supports only schema, query, preview-select and preview-cell; legacy preview executes a transaction".into());
     }
     match action.to_str() {
         Some("create" | "schema") => {
-            if args.next().is_some() {
+            let extra = args.next();
+            if action == "schema" && extra.as_deref().is_some_and(|arg| arg == "--catalog-json") {
+                if !strict || args.next().is_some() {
+                    return Err(forma_data::strict_catalog::Error::InvalidArguments.into());
+                }
+                forma_data::strict_catalog::Catalog::read_snapshot(path)?.write_json(&mut out)?;
+                writeln!(out)?;
+            } else if extra.is_some() {
                 return Err("unexpected arguments (see --help)".into());
-            }
-            if action == "create" {
+            } else if action == "create" {
                 SqliteSession::create_new(path)?;
                 writeln!(out, "created")?;
             } else {
@@ -301,6 +317,24 @@ fn run() -> Result<(), Error> {
                 SqliteSession::open_read_only(path)?.preview_select(&draft)?
             };
             preview.write_json(&mut out)?;
+            writeln!(out)?;
+        }
+        Some("preview-cell") => {
+            use forma_data::cell_edit::{Draft, Review, MAX_DRAFT_BYTES};
+            if args.next().as_deref().and_then(|s| s.to_str()) != Some("-") || args.next().is_some()
+            {
+                return Err("provide the SQLite cell-edit draft via stdin (preview-cell -)".into());
+            }
+            let mut input = Vec::new();
+            io::stdin()
+                .lock()
+                .take((MAX_DRAFT_BYTES + 1) as u64)
+                .read_to_end(&mut input)?;
+            let draft = Draft::from_json(&input)?;
+            drop(input);
+            Review::preview_on(path, draft)?
+                .preview()
+                .write_json(&mut out)?;
             writeln!(out)?;
         }
         Some("explain") => {

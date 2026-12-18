@@ -103,6 +103,9 @@ pub enum Cmd {
     ByteGoto,
     BytePrev,
     ByteNext,
+    DatabaseOpen,
+    DatabaseTable(usize),
+    DatabaseColumn(usize),
     TerminalPanel,
     TerminalPrepare,
     TerminalStop,
@@ -228,6 +231,8 @@ impl Cmd {
                 "展开当前行",
             ),
             SymbolRow(_) | FoldRow(_) => "",
+            DatabaseOpen => l.t("SQLite schema…", "Схема SQLite…", "SQLite 架构…"),
+            DatabaseTable(_) | DatabaseColumn(_) => "",
             TerminalPanel => l.t("Terminal panel", "Панель терминала", "终端面板"),
             TerminalPrepare => l.t("Set up terminal…", "Настроить терминал…", "设置终端…"),
             TerminalStop => l.t("Stop terminal", "Остановить терминал", "停止终端"),
@@ -286,6 +291,8 @@ impl Cmd {
             (Unfold, false) => "Ctrl+Shift+]",
             (Symbols, true) => "⇧ ⌘ O",
             (Symbols, false) => "Ctrl+Shift+O",
+            (DatabaseOpen, true) => "⇧ ⌘ D",
+            (DatabaseOpen, false) => "Ctrl+Shift+D",
             (TerminalPanel, true) => "⇧ ⌘ J",
             (TerminalPanel, false) => "Ctrl+Shift+J",
             (TerminalPrepare, _) => "F9",
@@ -368,6 +375,7 @@ impl Menu {
                 Sidebar,
                 TaskPanel,
                 TerminalPanel,
+                DatabaseOpen,
                 ByteGoto,
                 ZoomIn,
                 ZoomOut,
@@ -399,6 +407,7 @@ impl Menu {
                 TerminalPanel,
                 TerminalPrepare,
                 TerminalStop,
+                DatabaseOpen,
                 TaskUp,
                 TaskDown,
                 ByteGoto,
@@ -423,6 +432,7 @@ pub enum Next {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Prompt {
+    DatabaseFile,
     TerminalProgram,
     TerminalDirectory,
     Symbols,
@@ -489,6 +499,7 @@ impl Field {
     }
 }
 pub enum Overlay {
+    DatabaseSchema,
     Replace,
     Menu(Menu, usize),
     Prompt(Prompt, Field),
@@ -1074,6 +1085,7 @@ impl Model {
             | Cmd::SaveAs
             | Cmd::New
             | Cmd::ReplacePanel
+            | Cmd::DatabaseOpen
             | Cmd::OpenFile(_) => !self.busy,
             _ => true,
         }

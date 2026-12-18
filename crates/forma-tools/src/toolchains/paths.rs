@@ -91,6 +91,16 @@ impl LocalPaths {
         Ok(file)
     }
 
+    pub(crate) fn plain_native_file(&self, path: &Path) -> io::Result<PathBuf> {
+        let file = self.plain_file(path)?;
+        if !has_native_header(&file)? {
+            return Err(input(
+                "select a local native executable, not a shell wrapper",
+            ));
+        }
+        Ok(file)
+    }
+
     pub(crate) fn native_binary(&self, tool: Tool, path: &Path) -> io::Result<PathBuf> {
         let file = self.plain_file(path)?;
         if managed_launcher(tool, path, &file) {

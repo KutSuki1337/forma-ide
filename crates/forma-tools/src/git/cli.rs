@@ -4,10 +4,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use super::{
-    display_patch, BranchHead, DiffSide, GitRepo, HunkSide, Tracking, DEFAULT_BRANCH_LIMIT,
+    display_patch, preview_blame, preview_switch, BlamePreview, BlameRange, BranchHead, DiffSide,
+    GitRepo, HunkSide, SwitchIndex, SwitchStatus, SwitchTarget, Tracking, DEFAULT_BRANCH_LIMIT,
 };
 
-const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git branches REPO [--limit N]\n       forma-ide git log REPO [COUNT]\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git hunk-preview REPO --stage|--unstage -- RELATIVE_FILE\n       forma-ide git hunk-apply REPO --stage|--unstage NUMBER --confirm TOKEN -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
+const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git branches REPO [--limit N]\n       forma-ide git switch-preview REPO --to LOCAL_BRANCH\n       forma-ide git log REPO [COUNT]\n       forma-ide git blame REPO --commit FULL_OID --lines FIRST LAST -- RELATIVE_FILE\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git hunk-preview REPO --stage|--unstage -- RELATIVE_FILE\n       forma-ide git hunk-apply REPO --stage|--unstage NUMBER --confirm TOKEN -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
 
 pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
     if matches!(args,[flag] if flag=="-h" || flag=="--help") {
@@ -88,6 +89,61 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
                 writeln!(out, "Limit reached; more local branches exist.")?;
             }
         }
+        (Some("switch-preview"), [flag, target]) if flag == "--to" => {
+            let Some(target) = target.to_str() else {
+                return usage();
+            };
+            let snapshot = preview_switch(Path::new(dir), target)?;
+            let mut out = io::stdout().lock();
+            writeln!(out, "switch preview: {}", snapshot.status.code())?;
+            match snapshot.head {
+                Some(BranchHead::Attached { branch, oid }) => {
+                    writeln!(out, "HEAD: attached {} ({oid})", branch.display_branch())?
+                }
+                Some(BranchHead::Detached { oid }) => writeln!(out, "HEAD: detached ({oid})")?,
+                Some(BranchHead::Unborn { branch }) => {
+                    writeln!(out, "HEAD: unborn {}", branch.display_branch())?
+                }
+                None => writeln!(out, "HEAD: not_verified")?,
+            }
+            let target = snapshot.target_name.display_branch();
+            match snapshot.target {
+                SwitchTarget::LocalCommit(oid) => writeln!(out, "target: {target} ({oid})")?,
+                SwitchTarget::Missing => writeln!(out, "target: {target} (absent locally)")?,
+                SwitchTarget::NotVerified => writeln!(out, "target: {target} (not_verified)")?,
+            }
+            match snapshot.index {
+                SwitchIndex::Clean => writeln!(out, "index: clean")?,
+                SwitchIndex::Staged { paths } => writeln!(out, "index: staged paths: {paths}")?,
+                SwitchIndex::Conflicted { paths } => {
+                    writeln!(out, "index: conflicted paths: {paths}")?
+                }
+                SwitchIndex::NotVerified => writeln!(out, "index: not_verified")?,
+            }
+            for (name, count) in [
+                (
+                    "tracked worktree changes",
+                    snapshot.worktree.tracked_changes,
+                ),
+                ("untracked/ignored roots", snapshot.worktree.extra_roots),
+            ] {
+                match count {
+                    Some(count) => writeln!(out, "{name}: {count}")?,
+                    None => writeln!(out, "{name}: not_verified")?,
+                }
+            }
+            for reason in snapshot.reasons {
+                writeln!(out, "reason: {}", reason.code())?;
+            }
+            writeln!(
+                out,
+                "checkout policy: not_verified (user/system configuration not loaded)"
+            )?;
+            writeln!(out, "Read-only observation; no switch attempted.")?;
+            if snapshot.status != SwitchStatus::ObservedClean {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         (Some("log"), [] | [_]) => {
             let count = if let Some(value) = tail.first() {
                 let Some(count) = value.to_str().and_then(|s| s.parse().ok()) else {
@@ -107,6 +163,39 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
                     commit.unix_seconds,
                     commit.display_subject()
                 )?;
+            }
+        }
+        (Some("blame"), [commit, oid, lines, first, last, separator, selected])
+            if commit == "--commit" && lines == "--lines" && separator == "--" =>
+        {
+            let (Some(oid), Some(first), Some(last)) = (
+                oid.to_str(),
+                first.to_str().and_then(|n| n.parse().ok()),
+                last.to_str().and_then(|n| n.parse().ok()),
+            ) else {
+                return usage();
+            };
+            let range = BlameRange::new(first, last)?;
+            let preview = preview_blame(Path::new(dir), oid, range, Path::new(selected))?;
+            let mut out = io::stdout().lock();
+            match preview {
+                BlamePreview::Snapshot(snapshot) => {
+                    writeln!(out, "commit: {}", snapshot.commit_oid)?;
+                    writeln!(out, "blob: {}", snapshot.blob_oid)?;
+                    writeln!(out, "file lines: {}", snapshot.file_lines)?;
+                    writeln!(out, "line\toriginal line\tcommit")?;
+                    for row in snapshot.lines {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{}",
+                            row.line, row.original_line, row.commit_oid
+                        )?;
+                    }
+                }
+                BlamePreview::Unavailable(reason) => {
+                    writeln!(out, "blame unavailable: {}", reason.code())?;
+                    return Ok(ExitCode::FAILURE);
+                }
             }
         }
         (Some("diff"), [scope] | [scope, _]) => {

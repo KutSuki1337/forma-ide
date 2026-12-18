@@ -1,6 +1,9 @@
+#[path = "shell_db_schema.rs"]
+mod database_io;
 #[path = "shell_terminal.rs"]
 mod terminal_io;
 use crate::bytes::{self, Grid, Page};
+use crate::db_schema;
 use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
 use crate::folding::{SourcePosition, Status as FoldStatus};
 use crate::highlights::{self, Hub};
@@ -51,6 +54,7 @@ struct Saved {
     warning: Option<String>,
 }
 enum Complete {
+    Database(db_schema::Reply),
     Regex(crate::regex_find::Reply),
     Replace(crate::replace::Reply),
     Folds(fold_jobs::Reply),
@@ -170,6 +174,7 @@ pub fn snapshot(
             tabs: &Strip::single(&m),
             tasks: &Tasks::default(),
             terminal: &terminal_panel::Panel::default(),
+            database: None,
             picker: None,
             regex: None,
             replace: None,
@@ -240,7 +245,20 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let rx = RxFinder::new(move |result| {
         let _ = rx_proxy.send_event(Complete::Regex(result));
     });
-    let mut app = Shell::new(tx, path, highlighter, picker, fold_jobs, replace, rx);
+    let db_proxy = events.create_proxy();
+    let db_viewer = db_schema::Viewer::new(move |result| {
+        let _ = db_proxy.send_event(Complete::Database(result));
+    });
+    let mut app = Shell::new(
+        tx,
+        path,
+        highlighter,
+        picker,
+        fold_jobs,
+        replace,
+        rx,
+        db_viewer,
+    );
     let result = events.run_app(&mut app);
     let error = app.fatal.take();
     // Normal window close waits in the event loop. This is only the bounded
@@ -268,6 +286,7 @@ struct Shell {
     tabs: Tabs,
     tasks: Tasks,
     terminal: terminal_panel::Panel,
+    db_viewer: db_schema::Viewer,
     term_ime: Composition,
     resume_terminal_after_close_cancel: bool,
     highlighter: Hub,
@@ -291,6 +310,7 @@ struct Shell {
     pixel_scroll: f32,
 }
 impl Shell {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         jobs: mpsc::SyncSender<Job>,
         path: Option<PathBuf>,
@@ -299,6 +319,7 @@ impl Shell {
         fold_jobs: fold_jobs::Jobs,
         replace: crate::replace::Panel,
         rx: RxFinder,
+        db_viewer: db_schema::Viewer,
     ) -> Self {
         Self {
             m: Model::new(),
@@ -312,6 +333,7 @@ impl Shell {
             tabs: Tabs::new(),
             tasks: Tasks::default(),
             terminal: terminal_panel::Panel::default(),
+            db_viewer,
             term_ime: Composition::default(),
             resume_terminal_after_close_cancel: false,
             highlighter,
@@ -389,6 +411,7 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.db_close();
         self.terminal_focus(false);
         self.terminal.discard_setup();
         self.rx.close();
@@ -434,6 +457,7 @@ impl Shell {
             ));
             return;
         }
+        self.db_close();
         if matches!(this, Next::Exit) && !discard {
             if !matches!(self.m.overlay, Some(Overlay::Confirm(Next::Exit))) {
                 self.resume_terminal_after_close_cancel = self.in_terminal();
@@ -1112,6 +1136,15 @@ impl Shell {
                 self.picker.open(self.tabs.active(), &self.m);
             }
             SymbolRow(i) => self.pick(i),
+            DatabaseOpen => self.db_prompt(),
+            DatabaseTable(index) => {
+                let rows = self.db_geometry().rows(db_schema::List::Tables);
+                self.db_viewer.select_table(index, rows);
+            }
+            DatabaseColumn(index) => {
+                let rows = self.db_geometry().rows(db_schema::List::Columns);
+                self.db_viewer.select_column(index, rows);
+            }
             TerminalPanel => {
                 if self.terminal.open {
                     self.hide_terminal();
@@ -1272,6 +1305,7 @@ impl Shell {
                 }
             }
             Cancel => {
+                self.db_close();
                 let resume_terminal = matches!(self.m.overlay, Some(Overlay::Confirm(Next::Exit)))
                     && std::mem::take(&mut self.resume_terminal_after_close_cancel);
                 if self.rx.on() {
@@ -1340,6 +1374,7 @@ impl Shell {
                         }
                         match kind {
                             Prompt::Symbols => {}
+                            Prompt::DatabaseFile => self.db_submit(field),
                             Prompt::TerminalProgram | Prompt::TerminalDirectory => {
                                 self.term_field(kind, field)
                             }
@@ -1374,7 +1409,8 @@ impl Shell {
                         }
                     }
                     Some(
-                        Overlay::Confirm(_)
+                        Overlay::DatabaseSchema
+                        | Overlay::Confirm(_)
                         | Overlay::TaskReview
                         | Overlay::TerminalReview
                         | Overlay::TerminalClosing
@@ -1533,7 +1569,7 @@ impl Shell {
         }
     }
     fn key(&mut self, e: KeyEvent, el: &ActiveEventLoop) {
-        if e.state != ElementState::Pressed || self.terminal_key(&e, el) {
+        if e.state != ElementState::Pressed || self.terminal_key(&e, el) || self.db_key(&e, el) {
             return;
         }
         let shift = self.mods.shift_key();
@@ -2186,6 +2222,13 @@ impl Shell {
         self.sync_picker();
         self.sync_folding();
         self.sync_replace();
+        if matches!(self.m.overlay, Some(Overlay::DatabaseSchema)) {
+            let g = self.db_geometry();
+            self.db_viewer.reflow(
+                g.rows(db_schema::List::Tables),
+                g.rows(db_schema::List::Columns),
+            );
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -2201,6 +2244,7 @@ impl Shell {
                 tabs: &self.tabs.strip(&self.m),
                 tasks: &self.tasks,
                 terminal: &self.terminal,
+                database: Some(&self.db_viewer),
                 regex: Some(&self.rx),
                 picker: Some(&self.picker),
                 replace: Some(&self.replace),
@@ -2281,6 +2325,13 @@ impl ApplicationHandler<Complete> for Shell {
     }
     fn user_event(&mut self, _: &ActiveEventLoop, msg: Complete) {
         match msg {
+            Complete::Database(reply) => {
+                if !matches!(self.m.overlay, Some(Overlay::DatabaseSchema))
+                    || !self.db_viewer.accept(self.tabs.active(), reply)
+                {
+                    return;
+                }
+            }
             Complete::Open(v) => {
                 self.m.busy = false;
                 match v {
@@ -2506,6 +2557,12 @@ impl ApplicationHandler<Complete> for Shell {
                 button: MouseButton::Left,
                 ..
             } => self.pointer(state, el),
+            WindowEvent::MouseWheel { delta, .. }
+                if matches!(self.m.overlay, Some(Overlay::DatabaseSchema)) =>
+            {
+                self.db_scroll(delta);
+                self.notify();
+            }
             WindowEvent::MouseWheel { delta, .. }
                 if matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Symbols, _))) =>
             {

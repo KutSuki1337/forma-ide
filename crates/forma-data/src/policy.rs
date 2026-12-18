@@ -41,7 +41,9 @@ impl CatalogPragma {
 
     fn allows(name: &str, value: Option<&str>) -> bool {
         if value.is_none() {
-            return name.eq_ignore_ascii_case(Self::TableList.name());
+            return [Self::TableList.name(), "encoding", "schema_version"]
+                .into_iter()
+                .any(|pragma| name.eq_ignore_ascii_case(pragma));
         }
         [
             Self::TableList,

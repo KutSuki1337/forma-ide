@@ -482,7 +482,7 @@ fn validate_ref(bytes: &[u8]) -> bool {
     })
 }
 
-fn reference(bytes: &[u8]) -> io::Result<GitRef> {
+pub(super) fn reference(bytes: &[u8]) -> io::Result<GitRef> {
     validate_ref(bytes)
         .then(|| GitRef(bytes.to_vec()))
         .ok_or_else(malformed)

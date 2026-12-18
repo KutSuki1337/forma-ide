@@ -4,7 +4,7 @@ use crate::policy::{CatalogPragma, Mode};
 use crate::typed_csv::ColumnInfo;
 use crate::{read_statement, Error, Result, SqliteSession, MAX_COLUMNS};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, Statement};
+use rusqlite::{Connection, OptionalExtension, PrepFlags, Row, Statement};
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -304,8 +304,11 @@ pub(crate) fn pragma<'db>(
     // SQLite does not accept a bound parameter in direct PRAGMA syntax. Use a
     // SQL string literal (doubled apostrophes, not an identifier) and `main`.
     // Direct PRAGMAs also avoid names being shadowed by tables/virtual tables.
-    let sql = format!("PRAGMA main.{}('{}')", kind.name(), arg.replace('\'', "''"));
-    read_statement(db, &sql)
+    read_statement(db, &pragma_with_argument(kind, arg))
+}
+
+fn pragma_with_argument(kind: CatalogPragma, arg: &str) -> String {
+    format!("PRAGMA main.{}('{}')", kind.name(), arg.replace('\'', "''"))
 }
 
 pub(crate) fn system_name(name: &str) -> bool {
@@ -405,7 +408,7 @@ pub(crate) fn columns(
     width: usize,
     budget: &mut Budget,
 ) -> Result<Vec<CatalogColumn>> {
-    read_columns(db, table, width, budget, true)
+    read_columns(db, table, Some(width), budget, true)
 }
 
 /// Structural projection for graphs: do not access the default-value field
@@ -416,24 +419,49 @@ pub(crate) fn column_structure(
     width: usize,
     budget: &mut Budget,
 ) -> Result<Vec<CatalogColumn>> {
-    read_columns(db, table, width, budget, false)
+    read_columns(db, table, Some(width), budget, false)
+}
+
+// Only for callers that already verified an exact physical ordinary table.
+// This avoids table_list, whose implementation may initialize unrelated
+// virtual tables or views while finding their metadata widths.
+pub(crate) fn physical_column_structure(
+    db: &Connection,
+    table: &str,
+    budget: &mut Budget,
+) -> Result<Vec<CatalogColumn>> {
+    read_columns(db, table, None, budget, false)
 }
 
 fn read_columns(
     db: &Connection,
     table: &str,
-    width: usize,
+    width: Option<usize>,
     budget: &mut Budget,
     default_presence: bool,
 ) -> Result<Vec<CatalogColumn>> {
-    let mut stmt = pragma(db, CatalogPragma::TableColumns, table)?;
+    let mut stmt = if width.is_some() {
+        pragma(db, CatalogPragma::TableColumns, table)?
+    } else {
+        // Direct prepare with NO_VTAB prevents an eponymous or declared
+        // module from connecting even if the caller's catalog entry is invalid.
+        let sql = pragma_with_argument(CatalogPragma::TableColumns, table);
+        let statement = db.prepare_with_flags(&sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)?;
+        if !statement.readonly()
+            || statement.parameter_count() != 0
+            || statement.column_count() != 7
+        {
+            return Err(BAD_METADATA);
+        }
+        statement
+    };
     let mut rows = stmt.query([])?;
-    let mut result = Vec::with_capacity(width);
+    let mut result = Vec::with_capacity(width.unwrap_or(0));
     let mut names = std::collections::BTreeSet::new();
     while let Some(row) = rows.next()? {
         budget.row()?;
         let position: u32 = row.get("cid")?;
-        if position as usize >= width {
+        if position as usize >= width.unwrap_or(MAX_COLUMNS) {
             return Err(BAD_METADATA);
         }
         let kind = match row.get::<_, i64>("hidden")? {
@@ -442,6 +470,13 @@ fn read_columns(
             3 => "stored_generated",
             _ => "unsupported_column_kind",
         };
+        if width.is_none() {
+            for field in ["name", "type"] {
+                if matches!(row.get_ref(field)?, ValueRef::Text(text) if text.len() > MAX_NAME) {
+                    return Err(BYTE_LIMIT);
+                }
+            }
+        }
         let info = ColumnInfo {
             name: budget.text(row, "name")?,
             declared_type: budget.text(row, "type")?,
@@ -460,7 +495,7 @@ fn read_columns(
         });
     }
     result.sort_unstable_by_key(|column| column.position);
-    if result.len() != width
+    if width.map_or_else(|| result.is_empty(), |expected| result.len() != expected)
         || result
             .iter()
             .enumerate()

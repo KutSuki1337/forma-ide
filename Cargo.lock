@@ -874,6 +874,8 @@ dependencies = [
 name = "forma-tools"
 version = "0.1.0"
 dependencies = [
+ "cap-fs-ext",
+ "cap-std",
  "crossterm",
  "libc",
  "rustix 1.1.6",

@@ -1,7 +1,9 @@
 //! Native Carbon workspace, with one scene for GPU, CPU and offscreen export.
 //! No WebView, external editor component or widget toolkit is used.
 #![forbid(unsafe_code)]
+mod bundled;
 mod bytes;
+mod db_schema;
 mod fold_jobs;
 mod folding;
 mod highlights;

@@ -4,6 +4,8 @@ mod column_view;
 mod find_view;
 #[path = "view_replace.rs"]
 mod replacement_view;
+#[path = "view_db_schema.rs"]
+pub(crate) mod schema_view;
 #[path = "view_symbols.rs"]
 mod symbol_view;
 #[path = "view_terminal.rs"]
@@ -362,6 +364,7 @@ pub struct Workspace<'a> {
     pub tabs: &'a crate::tabs::Strip,
     pub tasks: &'a crate::tasks::Tasks,
     pub terminal: &'a crate::terminal_panel::Panel,
+    pub database: Option<&'a crate::db_schema::Viewer>,
 }
 pub fn build(
     m: &Model,
@@ -1440,6 +1443,11 @@ fn overlay_view(
         f.scene.box_(l.bounds, 0., Ink(0, 0, 0, 101));
     }
     match o {
+        Overlay::DatabaseSchema => {
+            if let Some(viewer) = workspace.database {
+                schema_view::show(f, t, m, viewer, i, dt);
+            }
+        }
         Overlay::Replace => {
             if let Some(p) = workspace.replace {
                 replacement_view::pane(f, t, m, p, i);
@@ -1521,6 +1529,7 @@ fn overlay_view(
                     Cmd::Language => Icon::Globe,
                     Cmd::Close => Icon::Close,
                     Cmd::Sidebar => Icon::Panel,
+                    Cmd::DatabaseOpen => Icon::Database,
                     Cmd::TerminalPanel | Cmd::TerminalPrepare | Cmd::TerminalStop => Icon::Terminal,
                     _ => Icon::Keyboard,
                 };
@@ -1570,6 +1579,7 @@ fn overlay_view(
             let popup = Rect::new(left, top, w, 145.);
             f.scene.border(popup, 10., 1., EDGE, MODAL);
             let c = match p {
+                Prompt::DatabaseFile => Cmd::DatabaseOpen,
                 Prompt::Symbols => Cmd::Symbols,
                 Prompt::Program | Prompt::Arguments | Prompt::WorkingDir => Cmd::RunTask,
                 Prompt::TerminalProgram | Prompt::TerminalDirectory => Cmd::TerminalPrepare,
@@ -1588,6 +1598,11 @@ fn overlay_view(
                         "Program · absolute executable path",
                         "Программа: абсолютный путь",
                         "程序：可执行文件绝对路径",
+                    ),
+                    Prompt::DatabaseFile => lang.t(
+                        "SQLite snapshot · absolute file path",
+                        "Снимок SQLite: абсолютный путь к файлу",
+                        "SQLite 快照：绝对文件路径",
                     ),
                     Prompt::TerminalProgram => lang.t(
                         "Terminal · executable path",
@@ -1626,7 +1641,10 @@ fn overlay_view(
             let field_r = Rect::new(left + 16., top + 43., w - 32., 34.);
             f.scene.border(field_r, 6., 1., AMBER, CHROME);
             let h = field_r.h;
-            let private = matches!(p, Prompt::TerminalProgram | Prompt::TerminalDirectory);
+            let private = matches!(
+                p,
+                Prompt::DatabaseFile | Prompt::TerminalProgram | Prompt::TerminalDirectory
+            );
             let run = if private {
                 Rc::new(t.shape_once(&field.value, Face::Code, 13., h, f.scene.scale))
             } else {
@@ -1647,7 +1665,13 @@ fn overlay_view(
                 );
             }
             if field.value.is_empty() && m.preedit.is_empty() {
-                let hint = if *p == Prompt::Arguments {
+                let hint = if *p == Prompt::DatabaseFile {
+                    lang.t(
+                        "Existing standalone SQLite file only",
+                        "Только существующий автономный файл SQLite",
+                        "仅限现有的独立 SQLite 文件",
+                    )
+                } else if *p == Prompt::Arguments {
                     r#"["one argument", "--flag"]"#
                 } else if matches!(
                     p,
@@ -1711,6 +1735,27 @@ fn overlay_view(
                 }
             }
             f.scene.full_clip();
+            if *p == Prompt::DatabaseFile {
+                ui(
+                    t,
+                    f,
+                    Rect::new(left + 17., top + 78., w - 34., 18.),
+                    if let Some((note, true)) = &m.notice {
+                        note
+                    } else {
+                        lang.t(
+                            "Schema only. No rows, no changes.",
+                            "Только схема. Без строк и изменений.",
+                            "仅架构，不读取数据行，不修改文件。",
+                        )
+                    },
+                    if m.notice.as_ref().is_some_and(|(_, err)| *err) {
+                        ERROR
+                    } else {
+                        MUTED
+                    },
+                );
+            }
             let submit = button(
                 f,
                 m,

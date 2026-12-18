@@ -4,14 +4,21 @@
 //! clean/smudge/process filters. This is not a filesystem sandbox: Git still
 //! interprets the trusted repository's ordinary object/configuration format.
 
+mod blame;
 mod branches;
 mod cli;
 mod commit;
 mod hunk;
 mod index;
+mod local_read;
 mod parse;
 mod secrets;
+mod switch_preview;
 
+pub use blame::{
+    preview_blame, BlameLine, BlamePreview, BlameRange, BlameSnapshot, BlameUnavailable,
+    MAX_BLAME_LINES,
+};
 pub use branches::{
     BranchHead, BranchListing, GitRef, LocalBranch, Tracking, TrackingUnavailable, Upstream,
     DEFAULT_BRANCH_LIMIT, MAX_BRANCH_LIMIT,
@@ -20,6 +27,10 @@ pub use cli::cli;
 pub use commit::{CommitPreview, CommitReceipt};
 pub use hunk::{GitHunk, HunkChange, HunkPreview, HunkRange, HunkSide};
 pub use index::IndexChange;
+pub use switch_preview::{
+    preview_switch, SwitchIndex, SwitchPreview, SwitchReason, SwitchStatus, SwitchTarget,
+    SwitchWorktree,
+};
 
 use std::collections::BTreeSet;
 use std::fs;

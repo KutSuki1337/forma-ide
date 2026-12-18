@@ -2,6 +2,7 @@
 //! No project scripts, extension loading, network transports or model execution.
 #![forbid(unsafe_code)]
 
+pub mod cell_edit;
 pub mod database_backup;
 pub mod er_graph;
 pub mod local_http;
@@ -13,6 +14,7 @@ pub mod schema_compare;
 pub mod schema_migration;
 pub mod select_builder;
 pub mod sql_completion;
+pub mod strict_catalog;
 pub mod strict_read_only;
 pub mod table_inspector;
 pub mod table_viewer;
@@ -186,7 +188,7 @@ impl SqliteSession {
         Self::initialize_connection(conn, writable)
     }
 
-    fn initialize_connection(mut conn: Connection, writable: bool) -> Result<Self> {
+    fn configure_connection(conn: &Connection) -> Result<()> {
         conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
@@ -195,6 +197,11 @@ impl SqliteSession {
         conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_RESULT_BYTES as i32)?;
         conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES as i32)?;
         conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, MAX_COLUMNS as i32)?;
+        Ok(())
+    }
+
+    fn initialize_connection(mut conn: Connection, writable: bool) -> Result<Self> {
+        Self::configure_connection(&conn)?;
         // Force header/schema validation on open rather than reporting success first.
         conn.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
             row.get::<_, i64>(0)

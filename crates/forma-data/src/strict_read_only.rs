@@ -55,7 +55,16 @@ pub struct Reader {
 }
 impl Reader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let source = Source::check(path.as_ref())?;
+        Self::open_with(path.as_ref(), |conn| {
+            SqliteSession::initialize_connection(conn, false)
+        })
+    }
+
+    pub(crate) fn open_with(
+        path: &Path,
+        configure: impl FnOnce(Connection) -> crate::Result<SqliteSession>,
+    ) -> Result<Self, Error> {
+        let source = Source::check(path)?;
         let conn = Connection::open_with_flags(
             &source.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -71,7 +80,7 @@ impl Reader {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .map_err(as_sqlite)?;
         source.confirm()?;
-        let session = SqliteSession::initialize_connection(conn, false).map_err(as_query)?;
+        let session = configure(conn).map_err(as_query)?;
         source.confirm()?;
         Ok(Self { session, source })
     }
@@ -85,11 +94,24 @@ impl Reader {
     pub fn preview_select(&self, draft: &Draft) -> Result<Preview, Error> {
         self.read(|session| session.preview_select(draft))
     }
-    fn read<T>(&self, read: impl FnOnce(&SqliteSession) -> crate::Result<T>) -> Result<T, Error> {
+    pub(crate) fn read<T>(
+        &self,
+        read: impl FnOnce(&SqliteSession) -> crate::Result<T>,
+    ) -> Result<T, Error> {
         self.source.confirm()?;
         let output = read(&self.session);
         self.source.confirm()?;
         output.map_err(as_query)
+    }
+
+    pub(crate) fn source(&self) -> &Source {
+        &self.source
+    }
+
+    pub(crate) fn retain_source(self) -> Source {
+        let Self { session, source } = self;
+        drop(session);
+        source
     }
 }
 
@@ -153,7 +175,7 @@ impl Stamp {
     }
 }
 
-struct Source {
+pub(crate) struct Source {
     path: PathBuf,
     file: cap_std::fs::File,
     stamp: Stamp,
@@ -192,6 +214,16 @@ impl Source {
         source.confirm()?;
         Ok(source)
     }
+    pub(crate) fn still_selected(&self, selected: &Path) -> bool {
+        // Check the user-selected spelling as well as the resolved path.
+        Stamp::path(selected).ok().as_ref() == Some(&self.stamp)
+            && selected.canonicalize().ok().as_ref() == Some(&self.path)
+    }
+
+    pub(crate) fn same_origin(&self, other: &Self) -> bool {
+        self.path == other.path && self.stamp.identity == other.stamp.identity
+    }
+
     fn no_companions(&self) -> Result<(), Error> {
         for suffix in ["-wal", "-shm", "-journal"] {
             match fs::symlink_metadata(companion(&self.path, suffix)) {
