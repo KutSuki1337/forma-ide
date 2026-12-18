@@ -213,6 +213,11 @@ fn stop_and_timeout_reap_leader_and_same_group_child() {
         .wait()
         .unwrap();
     assert!(timed.timed_out && !timed.stopped);
+    assert_eq!(
+        timed.signal,
+        Some(libc::SIGKILL),
+        "PTY hangup must not win shutdown"
+    );
 }
 
 #[test]

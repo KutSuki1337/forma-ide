@@ -17,8 +17,10 @@ pub(super) fn check_local(_: &Path) -> io::Result<()> {
 }
 
 pub(super) struct Device {
-    input: Option<File>,
+    // Field drop order also keeps the master open during emergency group
+    // cleanup if supervision returns before explicitly finishing.
     process: platform::Group,
+    input: Option<File>,
 }
 
 pub(super) struct Output(File);
@@ -97,8 +99,8 @@ pub(super) fn launch(spec: &TerminalSpec) -> io::Result<(Device, Output)> {
     drop(command);
     Ok((
         Device {
-            input: Some(input),
             process: platform::Group::for_terminal(child),
+            input: Some(input),
         },
         output,
     ))
@@ -140,15 +142,15 @@ impl Device {
     }
 
     pub(super) fn finish(&mut self, observed_exit: bool) -> io::Result<(Option<i32>, Option<i32>)> {
-        // With the output duplicate closed, dropping the input master makes
-        // the kernel hang up the controlling terminal / foreground group.
-        // Our Group then kills remaining members of the original owned PGID.
-        self.input.take();
+        // The output reader has closed its duplicate. Keep the final
+        // master open until the owned group is killed and the leader reaped;
+        // a terminal hangup must not race the explicit shutdown signal.
         let status = if observed_exit {
             self.process.finish_after_observed_exit()?
         } else {
             self.process.finish()?
         };
+        self.input.take();
         Ok((status.code(), status.signal()))
     }
 }

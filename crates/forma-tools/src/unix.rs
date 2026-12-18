@@ -91,15 +91,11 @@ impl Group {
         }
     }
 
-    pub fn finish(&mut self) -> io::Result<ExitStatus> {
-        self.finish_inner(false)
-    }
-
     pub fn finish_after_observed_exit(&mut self) -> io::Result<ExitStatus> {
-        self.finish_inner(true)
+        self.finish()
     }
 
-    fn finish_inner(&mut self, observed_exit: bool) -> io::Result<ExitStatus> {
+    pub fn finish(&mut self) -> io::Result<ExitStatus> {
         debug_assert!(self.owned);
         let pgid = self.child.id() as libc::pid_t;
         // SAFETY: process_group(0) made this leader's PID the owned PGID;
@@ -108,19 +104,17 @@ impl Group {
         let group_error = (rc == -1).then(io::Error::last_os_error);
         // Some Darwin releases keep the unreaped leader's PGID reserved but
         // reject killpg with EPERM if none of its members can be signaled.
-        // Tolerate only an already-ended group that the OS positively proves
-        // is all zombies. Do not mask permission failures on stop/timeout,
-        // or infer group cleanup merely because the pipes reached EOF.
+        // Tolerate only a group freshly proven to be all zombies while its
+        // leader is still pinned. It can exit between a stop/timeout decision
+        // and SIGKILL. A live or unverified group still returns the error;
+        // the earlier observation and pipe EOF are not cleanup evidence.
         #[cfg(target_os = "macos")]
-        let finished_group = observed_exit
-            && group_error.as_ref().and_then(io::Error::raw_os_error) == Some(libc::EPERM)
+        let finished_group = group_error.as_ref().and_then(io::Error::raw_os_error)
+            == Some(libc::EPERM)
             && self.exited()?
             && darwin_group_exited(pgid);
         #[cfg(not(target_os = "macos"))]
-        let finished_group = {
-            let _ = observed_exit;
-            false
-        };
+        let finished_group = false;
         // Protect against a tool that changed its own process group. The
         // leader may already be a zombie; its original status is preserved.
         let kill_error = self.child.kill().err();
@@ -223,6 +217,14 @@ mod darwin_tests {
         let mut group = exited_shell("exit 13");
         assert!(darwin_group_exited(group.child.id() as libc::pid_t));
         assert_eq!(group.finish_after_observed_exit().unwrap().code(), Some(13));
+    }
+
+    #[test]
+    fn stop_cleanup_accepts_a_group_that_exited_before_its_kill() {
+        let mut group = exited_shell("exit 17");
+        assert!(darwin_group_exited(group.child.id() as libc::pid_t));
+        // Exercise the stop/deadline route, not finish_after_observed_exit.
+        assert_eq!(group.finish().unwrap().code(), Some(17));
     }
 
     #[test]
