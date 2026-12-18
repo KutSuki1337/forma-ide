@@ -1,3 +1,5 @@
+#[path = "view_replace.rs"]
+mod replacement_view;
 #[path = "view_symbols.rs"]
 mod symbol_view;
 #[path = "view_tasks.rs"]
@@ -343,6 +345,7 @@ fn rect_rule(s: &mut Scene, r: Rect, c: Ink) {
 }
 #[derive(Clone, Copy)]
 pub struct Workspace<'a> {
+    pub replace: Option<&'a crate::replace::Panel>,
     pub picker: Option<&'a crate::symbols::Picker>,
     pub paint: crate::highlights::Paint<'a>,
     pub tabs: &'a crate::tabs::Strip,
@@ -366,7 +369,7 @@ pub fn build(
         m.sidebar,
         m.doc.line_count(),
     )
-    .with_tasks(tasks.open);
+    .with_tasks(tasks.open || matches!(m.overlay, Some(Overlay::Replace)));
     let mut f = Frame {
         review_max: 0,
         scene: Scene::new(w, h, scale),
@@ -706,7 +709,7 @@ pub fn build(
         Rect::new(0., l.toolbar.bottom() - 1., width, 1.),
         BORDER,
     );
-    if tasks.open {
+    if tasks.open && !matches!(m.overlay, Some(Overlay::Replace)) {
         tool_pane::pane(&mut f, t, m, tasks, i, dt);
     }
     rect_rule(&mut f.scene, Rect::new(0., l.status.y, width, 1.), BORDER);
@@ -1350,8 +1353,15 @@ fn overlay_view(
     let w = (l.bounds.w - 24.).clamp(120., 540.);
     let left = (l.bounds.w - w) / 2.;
     let top = (l.bounds.h * 0.16).clamp(34., 110.);
-    f.scene.box_(l.bounds, 0., Ink(0, 0, 0, 101));
+    if !matches!(o, Overlay::Replace) {
+        f.scene.box_(l.bounds, 0., Ink(0, 0, 0, 101));
+    }
     match o {
+        Overlay::Replace => {
+            if let Some(p) = workspace.replace {
+                replacement_view::pane(f, t, m, p, i);
+            }
+        }
         Overlay::TaskReview => tool_pane::review(f, t, m, tasks, i, dt),
         Overlay::Menu(menu, idx) => {
             let entries = menu.commands();

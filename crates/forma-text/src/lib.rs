@@ -11,8 +11,13 @@ mod file_io;
 mod paged;
 pub use paged::{PagedDocument, SparseLineIndex, TextWindow, MAX_WINDOW_BYTES};
 mod rope;
+mod search;
 pub use encoding::Encoding;
 use rope::Rope;
+pub use search::{
+    MatchSummary, ReplaceAll, ReplaceAllPlan, SearchDirection, MAX_LITERAL_BYTES,
+    MAX_LITERAL_MATCHES, MAX_REPLACE_BYTES,
+};
 use std::{
     collections::VecDeque,
     fmt, fs, io,
@@ -58,6 +63,8 @@ pub enum Error {
     Io(io::Error),
     Cancelled,
     StaleIndex,
+    StaleEdit,
+    NonNormalizedNeedle,
     Limit(&'static str),
     InvalidByteRange { start: u64, end: u64 },
     InvalidRange { start: u64, end: u64 },
@@ -81,6 +88,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => e.fmt(f),
+            Self::StaleEdit => f.write_str("замена относится к предыдущей редакции; повторите поиск"),
+            Self::NonNormalizedNeedle => f.write_str("образец ищется в нормализованном тексте; используйте LF вместо CR"),
             Self::StaleIndex => f.write_str("индекс строк относится к предыдущей редакции; перестройте индекс"),
             Self::Cancelled => f.write_str("операция отменена"),
             Self::Limit(reason) => f.write_str(reason),

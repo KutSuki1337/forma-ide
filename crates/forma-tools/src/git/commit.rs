@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
@@ -40,21 +40,21 @@ pub struct CommitReceipt {
 }
 
 #[derive(Clone, Eq, PartialEq)]
-struct Head {
-    branch: String,
-    oid: Option<String>,
+pub(super) struct Head {
+    pub(super) branch: String,
+    pub(super) oid: Option<String>,
 }
 
-struct Snapshot {
+pub(super) struct Snapshot {
     _temp: TempDir,
-    index: PathBuf,
+    pub(super) index: PathBuf,
     objects: PathBuf,
     empty_hooks: PathBuf,
     alternates: OsString,
 }
 
 impl Snapshot {
-    fn new(repo: &GitRepo, bytes: &[u8]) -> io::Result<Self> {
+    pub(super) fn new(repo: &GitRepo, bytes: &[u8]) -> io::Result<Self> {
         let parent = std::env::temp_dir().canonicalize()?;
         local_path(&parent)?;
         if parent.starts_with(&repo.root) {
@@ -92,14 +92,18 @@ impl Snapshot {
         })
     }
 
-    fn temporary(&self, command: CommandSpec) -> CommandSpec {
+    pub(super) fn directory(&self) -> &Path {
+        self.index.parent().expect("private index has a parent")
+    }
+
+    pub(super) fn temporary(&self, command: CommandSpec) -> CommandSpec {
         command
             .env("GIT_INDEX_FILE", &self.index)
             .env("GIT_OBJECT_DIRECTORY", &self.objects)
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alternates)
     }
 
-    fn command(&self, command: CommandSpec) -> CommandSpec {
+    pub(super) fn command(&self, command: CommandSpec) -> CommandSpec {
         let mut hooks = OsString::from("core.hooksPath=");
         hooks.push(&self.empty_hooks);
         command.arg("-c").arg(hooks).args([
@@ -115,40 +119,64 @@ impl Snapshot {
     }
 }
 
-struct Lock {
+pub(super) struct Lock {
     path: PathBuf,
     file: Option<File>,
+    owns_path: bool,
 }
 
 impl Lock {
-    fn index(repo: &GitRepo) -> io::Result<Self> {
+    pub(super) fn index(repo: &GitRepo) -> io::Result<Self> {
         let path = repo.git_dir.join("index.lock");
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "repository index is locked; finish the other Git operation first",
-                    )
-                } else {
-                    e
-                }
-            })?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "repository index is locked; finish the other Git operation first",
+                )
+            } else {
+                e
+            }
+        })?;
         Ok(Self {
             path,
             file: Some(file),
+            owns_path: true,
         })
+    }
+
+    pub(super) fn prepare_replace(
+        &mut self,
+        data: &[u8],
+        permissions: fs::Permissions,
+    ) -> io::Result<()> {
+        let lock = self.file.as_mut().expect("owned open index lock");
+        lock.write_all(data)?;
+        lock.set_permissions(permissions)?;
+        lock.sync_all()
+    }
+
+    pub(super) fn replace(mut self, index: &Path) -> io::Result<()> {
+        self.file.take();
+        fs::rename(&self.path, index)?;
+        // After the atomic rename another Git operation can own a fresh lock.
+        self.owns_path = false;
+        Ok(())
     }
 }
 impl Drop for Lock {
     fn drop(&mut self) {
         self.file.take();
-        // This was an exclusively created disposable lock. We never replace
-        // or modify the index using it and never remove a pre-existing lock.
-        let _ = fs::remove_file(&self.path);
+        if self.owns_path {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -198,7 +226,7 @@ impl GitRepo {
             return Err(stale());
         }
         self.scan_commit(&plan)?;
-        self.check_hooks()?;
+        self.check_commit_hooks()?;
         let (name, email) = self.commit_identity()?;
         self.verify_unchanged(&plan.head, &initial)?;
 
@@ -263,6 +291,11 @@ impl GitRepo {
 
     fn commit_preflight(&self) -> io::Result<()> {
         self.require_modern_git()?;
+        self.require_ordinary_layout()?;
+        self.check_commit_hooks()
+    }
+
+    pub(super) fn require_ordinary_layout(&self) -> io::Result<()> {
         for entry in [
             "commondir",
             "MERGE_HEAD",
@@ -283,10 +316,22 @@ impl GitRepo {
                 Err(e) => return Err(e),
             }
         }
-        self.check_hooks()
+        Ok(())
     }
 
-    fn check_hooks(&self) -> io::Result<()> {
+    fn check_commit_hooks(&self) -> io::Result<()> {
+        self.require_no_hooks(&[
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "post-rewrite",
+            "reference-transaction",
+            "pre-auto-gc",
+        ])
+    }
+
+    pub(super) fn require_no_hooks(&self, hooks_to_check: &[&str]) -> io::Result<()> {
         // Detect effective hooks configuration without loading it into the
         // subsequent commit commands. Ask for the key name only, not values.
         let mut probe = self.base_config(false).args([
@@ -340,15 +385,7 @@ impl GitRepo {
             Err(e) => return Err(e),
             Ok(_) => {}
         }
-        for name in [
-            "pre-commit",
-            "prepare-commit-msg",
-            "commit-msg",
-            "post-commit",
-            "post-rewrite",
-            "reference-transaction",
-            "pre-auto-gc",
-        ] {
+        for name in hooks_to_check {
             let meta = match fs::symlink_metadata(hooks.join(name)) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -365,7 +402,7 @@ impl GitRepo {
                 true
             };
             if active {
-                return Err(input_error("active Git commit/reference hook found; use regular Git to honor project checks"));
+                return Err(input_error("active Git commit/reference or index hook found; use regular Git to honor project checks"));
             }
         }
         Ok(())
@@ -414,31 +451,11 @@ impl GitRepo {
         Ok((name, email))
     }
 
-    fn read_index(&self) -> io::Result<Vec<u8>> {
-        let path = self.git_dir.join("index");
-        let meta = fs::symlink_metadata(&path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                input_error("there is no staged Git index")
-            } else {
-                e
-            }
-        })?;
-        if !meta.file_type().is_file() || meta.len() > MAX_INDEX_BYTES as u64 {
-            return Err(input_error(
-                "commit preview requires a direct Git index no larger than 8 MiB",
-            ));
-        }
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(MAX_INDEX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_INDEX_BYTES {
-            return Err(input_error("Git index grew beyond its preview limit"));
-        }
-        Ok(bytes)
+    pub(super) fn read_index(&self) -> io::Result<Vec<u8>> {
+        read_index_file(&self.git_dir.join("index"))
     }
 
-    fn commit_head(&self) -> io::Result<Head> {
+    pub(super) fn commit_head(&self) -> io::Result<Head> {
         let command = self.base().args(["symbolic-ref", "--quiet", "HEAD"]);
         let result = complete(run(&command)?)?;
         if !result.success() {
@@ -468,14 +485,14 @@ impl GitRepo {
         })
     }
 
-    fn verify_unchanged(&self, head: &Head, index: &[u8]) -> io::Result<()> {
+    pub(super) fn verify_unchanged(&self, head: &Head, index: &[u8]) -> io::Result<()> {
         if self.commit_head()? != *head || self.read_index()? != index {
             return Err(stale());
         }
         Ok(())
     }
 
-    fn prepare_commit(&self, index: &[u8]) -> io::Result<Plan> {
+    pub(super) fn require_unsplit_index(&self) -> io::Result<()> {
         // Git refreshes the real shared-index companion's mtime even when
         // reading a private GIT_INDEX_FILE. Refuse this layout without asking
         // Git to open our copied index. Check after reading the primary index:
@@ -497,6 +514,11 @@ impl GitRepo {
                 return Err(input_error("split-index metadata is present; use regular Git to commit without touching it during preview"));
             }
         }
+        Ok(())
+    }
+
+    fn prepare_commit(&self, index: &[u8]) -> io::Result<Plan> {
+        self.require_unsplit_index()?;
         let head = self.commit_head()?;
         let snapshot = Snapshot::new(self, index)?;
         let local = snapshot.command(self.base());
@@ -599,6 +621,39 @@ impl GitRepo {
     }
 }
 
+pub(super) fn read_index_file(path: &Path) -> io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            input_error("there is no staged Git index")
+        } else {
+            e
+        }
+    })?;
+    if !meta.file_type().is_file() || meta.len() > MAX_INDEX_BYTES as u64 {
+        return Err(input_error(
+            "commit preview requires a direct Git index no larger than 8 MiB",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(input_error("Git index is no longer a direct file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INDEX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_INDEX_BYTES {
+        return Err(input_error("Git index grew beyond its preview limit"));
+    }
+    Ok(bytes)
+}
+
 fn changes(raw: &[u8]) -> io::Result<Changes> {
     let mut fields = parse::fields(raw)?;
     let mut changes = Changes {
@@ -637,7 +692,7 @@ fn line(bytes: &[u8]) -> &[u8] {
     let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     bytes.strip_suffix(b"\r").unwrap_or(bytes)
 }
-fn oid_line(bytes: &[u8]) -> io::Result<String> {
+pub(super) fn oid_line(bytes: &[u8]) -> io::Result<String> {
     parse::object_id(line(bytes))
 }
 fn invalid() -> io::Error {

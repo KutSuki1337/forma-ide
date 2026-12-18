@@ -139,6 +139,14 @@ jobs:
           mkdir -p "$dir"
           python3 crates/forma-data/tests/check_cli.py target/release/forma-db >"$dir/sqlite-cli.log" 2>&1
 
+      - name: Linux SQLite typed JSON interchange against independent SQLite
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 crates/forma-data/tests/check_typed_json.py target/release/forma-db >"$dir/sqlite-typed-json.log" 2>&1
+
       - name: Install Linux desktop QA dependencies
         id: x11_tools
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}

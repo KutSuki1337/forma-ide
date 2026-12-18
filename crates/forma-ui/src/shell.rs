@@ -46,6 +46,7 @@ struct Saved {
     warning: Option<String>,
 }
 enum Complete {
+    Replace(crate::replace::Reply),
     Folds(fold_jobs::Reply),
     Symbols(symbols::Reply),
     Highlight(highlights::Reply),
@@ -163,6 +164,7 @@ pub fn snapshot(
             tabs: &Strip::single(&m),
             tasks: &Tasks::default(),
             picker: None,
+            replace: None,
             paint: highlights::Paint {
                 lexical: lexical.as_ref(),
                 state,
@@ -222,7 +224,11 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let fold_jobs = fold_jobs::Jobs::new(move |result| {
         let _ = fold_proxy.send_event(Complete::Folds(result));
     });
-    let mut app = Shell::new(tx, path, highlighter, picker, fold_jobs);
+    let replace_proxy = events.create_proxy();
+    let replace = crate::replace::Panel::new(move |result| {
+        let _ = replace_proxy.send_event(Complete::Replace(result));
+    });
+    let mut app = Shell::new(tx, path, highlighter, picker, fold_jobs, replace);
     let result = events.run_app(&mut app);
     let error = app.fatal.take();
     drop(app);
@@ -249,6 +255,7 @@ struct Shell {
     highlighter: Hub,
     picker: Picker,
     fold_jobs: fold_jobs::Jobs,
+    replace: crate::replace::Panel,
     journal_pending: bool,
     page_pending: bool,
     copy_after_page: bool,
@@ -268,6 +275,7 @@ impl Shell {
         highlighter: Hub,
         picker: Picker,
         fold_jobs: fold_jobs::Jobs,
+        replace: crate::replace::Panel,
     ) -> Self {
         Self {
             m: Model::new(),
@@ -283,6 +291,7 @@ impl Shell {
             highlighter,
             picker,
             fold_jobs,
+            replace,
             journal_pending: false,
             page_pending: false,
             copy_after_page: false,
@@ -314,7 +323,7 @@ impl Shell {
             self.m.sidebar,
             self.m.doc.line_count(),
         )
-        .with_tasks(self.tasks.open)
+        .with_tasks(self.tasks.open || matches!(self.m.overlay, Some(Overlay::Replace)))
     }
     fn notify(&self) {
         if let Some(w) = &self.window {
@@ -346,6 +355,7 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.replace.close();
         self.picker.close();
         self.fold_jobs.cancel();
         self.m.fold_tab = self.tabs.active();
@@ -577,6 +587,181 @@ impl Shell {
             self.m.overlay = Some(Overlay::Prompt(kind, field));
         }
     }
+    fn sync_replace(&mut self) {
+        if matches!(self.m.overlay, Some(Overlay::Replace)) {
+            self.replace.ensure(self.tabs.active(), &self.m);
+        } else if !self.replace.keep_quick(self.tabs.active(), &self.m) {
+            self.replace.close();
+        }
+    }
+    fn select_match(&mut self, r: std::ops::Range<u64>) {
+        self.m.select_to(r.end, false);
+        self.m.select_to(r.start, true);
+        self.m.expose_selection();
+        self.m.reveal(self.layout());
+        self.notify();
+    }
+    fn replace_cmd(&mut self, c: Cmd) -> bool {
+        use Cmd::*;
+        if !matches!(
+            c,
+            ReplaceNeedle
+                | ReplaceText
+                | ReplacePrev
+                | ReplaceNext
+                | ReplaceOne
+                | ReplaceAll
+                | ReplaceBack
+                | ReplaceConfirm
+        ) {
+            return false;
+        }
+        if !matches!(self.m.overlay, Some(Overlay::Replace)) {
+            return true;
+        }
+        self.sync_replace();
+        if !self.replace.can(c) {
+            return true;
+        }
+        match c {
+            ReplaceNeedle | ReplaceText => {
+                self.replace.focus = c;
+            }
+            ReplacePrev | ReplaceNext => {
+                self.replace
+                    .navigate(self.tabs.active(), &self.m, c == ReplacePrev)
+            }
+            ReplaceAll => self.replace.confirm(),
+            ReplaceBack => {
+                self.replace.back();
+                self.replace.note = crate::replace::Note::Discarded;
+            }
+            ReplaceConfirm => self.replace.prepare(self.tabs.active(), &self.m),
+            ReplaceOne => {
+                if let Some(r) = self.replace.selected.clone() {
+                    let needle = &self.replace.needle.value;
+                    if self.m.doc.slice(r.clone()).as_deref().ok() != Some(needle.as_str()) {
+                        self.replace.note = crate::replace::Note::Stale;
+                    } else if needle == &self.replace.replacement.value {
+                        self.replace.after_edit(&self.m, 1, false);
+                    } else {
+                        self.m.select_to(r.end, false);
+                        self.m.select_to(r.start, true);
+                        let before = self.m.generation;
+                        self.m.insert(&self.replace.replacement.value);
+                        if self.m.generation != before {
+                            self.replace.after_edit(&self.m, 1, true);
+                        } else {
+                            self.replace.note = crate::replace::Note::Stale;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.m.preedit.clear();
+        self.sync_replace();
+        self.title();
+        self.notify();
+        true
+    }
+    fn replace_key(&mut self, e: &KeyEvent, el: &ActiveEventLoop, cmd: bool, shift: bool) {
+        use Cmd::*;
+        let k = e.logical_key.as_ref();
+        if k == Key::Named(NamedKey::Escape) {
+            self.command(
+                if self.replace.review {
+                    ReplaceBack
+                } else {
+                    Cancel
+                },
+                el,
+            );
+            return;
+        }
+        if !self.m.preedit.is_empty() {
+            return;
+        }
+        if k == Key::Named(NamedKey::Tab) || k == Key::Named(NamedKey::F6) {
+            self.replace.tab(shift);
+            self.notify();
+            return;
+        }
+        if self.replace.review {
+            match k {
+                Key::Named(NamedKey::ArrowRight | NamedKey::ArrowLeft) => self.replace.tab(false),
+                Key::Named(NamedKey::Enter | NamedKey::Space) if !cmd => {
+                    self.command(self.replace.focus, el)
+                }
+                _ => {}
+            }
+            return;
+        }
+        if k == Key::Named(NamedKey::F3) {
+            self.command(if shift { ReplacePrev } else { ReplaceNext }, el);
+            return;
+        }
+        if k == Key::Named(NamedKey::Enter) {
+            let action = if cmd && shift {
+                ReplaceAll
+            } else if cmd {
+                ReplaceOne
+            } else {
+                match self.replace.focus {
+                    ReplaceNeedle => {
+                        if shift {
+                            ReplacePrev
+                        } else {
+                            ReplaceNext
+                        }
+                    }
+                    ReplaceText => ReplaceOne,
+                    other => other,
+                }
+            };
+            self.command(action, el);
+            return;
+        }
+        if cmd {
+            if let Key::Character(c) = k {
+                if self.replace.field().is_some() {
+                    self.clip_key(&c.to_lowercase());
+                }
+            }
+            return;
+        }
+        let Some(f) = self.replace.field_mut() else {
+            if k == Key::Named(NamedKey::Space) {
+                self.command(self.replace.focus, el);
+            }
+            return;
+        };
+        match k {
+            Key::Named(NamedKey::Backspace) => {
+                f.backspace(true);
+                self.replace.note = crate::replace::Note::None;
+            }
+            Key::Named(NamedKey::Delete) => {
+                f.backspace(false);
+                self.replace.note = crate::replace::Note::None;
+            }
+            Key::Named(NamedKey::ArrowLeft) => f.go(f.left(), shift),
+            Key::Named(NamedKey::ArrowRight) => f.go(f.right(), shift),
+            Key::Named(NamedKey::Home) => f.go(0, shift),
+            Key::Named(NamedKey::End) => f.go(f.value.len(), shift),
+            _ => {
+                if let Some(s) = e
+                    .text
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                {
+                    self.replace.insert_input(s);
+                }
+            }
+        }
+        self.sync_replace();
+        self.notify();
+    }
     fn sync_picker(&mut self) {
         if let Some(Overlay::Prompt(Prompt::Symbols, field)) = &self.m.overlay {
             self.picker.validate_current(self.tabs.active(), &self.m);
@@ -730,7 +915,19 @@ impl Shell {
             return;
         }
         use Cmd::*;
+        if self.replace_cmd(c) {
+            return;
+        }
         match c {
+            ReplaceNeedle | ReplaceText | ReplacePrev | ReplaceNext | ReplaceOne | ReplaceAll
+            | ReplaceBack | ReplaceConfirm => {}
+            ReplacePanel => {
+                self.replace.open(self.tabs.active(), &self.m);
+                self.m.preedit.clear();
+                self.m.overlay = Some(Overlay::Replace);
+                self.interaction.focus = None;
+                self.sync_replace();
+            }
             Fold | Unfold => self.folding(
                 self.m.pos().0,
                 if c == Fold {
@@ -867,6 +1064,7 @@ impl Shell {
                 }
             }
             Cancel => {
+                self.replace.close();
                 if self.m.folds.cancel_pending(self.m.fold_revision()) {
                     self.fold_jobs.cancel();
                     self.fold_note("Folding cancelled", "Сворачивание отменено", "已取消折叠");
@@ -917,7 +1115,10 @@ impl Shell {
                                 self.start_next(Next::Open(PathBuf::from(field.value)), el, false)
                             }
                             Prompt::SaveAs => self.save(Some(PathBuf::from(field.value))),
-                            Prompt::Find => self.m.find(&field.value),
+                            Prompt::Find => {
+                                self.replace
+                                    .quick(self.tabs.active(), &self.m, &field.value)
+                            }
                             Prompt::ByteOffset => {
                                 if let Some(p) = &self.m.page {
                                     match bytes::parse_address(&field.value, p.len()) {
@@ -935,7 +1136,7 @@ impl Shell {
                             }
                         }
                     }
-                    Some(Overlay::Confirm(_) | Overlay::TaskReview) => {}
+                    Some(Overlay::Confirm(_) | Overlay::TaskReview | Overlay::Replace) => {}
                     Some(Overlay::Menu(k, n)) => {
                         if let Some(cmd) = k.commands().get(n) {
                             self.command(*cmd, el);
@@ -966,7 +1167,9 @@ impl Shell {
         if !matches!(k, "x" | "v" | "c" | "a") {
             return false;
         }
-        let field = matches!(self.m.overlay, Some(Overlay::Prompt(..)));
+        let replacing =
+            matches!(self.m.overlay, Some(Overlay::Replace)) && self.replace.field().is_some();
+        let field = replacing || matches!(self.m.overlay, Some(Overlay::Prompt(..)));
         if !field && self.m.overlay.is_some() {
             return false;
         }
@@ -989,7 +1192,12 @@ impl Shell {
                 Err(e) => self.m.err(e),
             }
         } else if k == "a" {
-            if let Some(Overlay::Prompt(_, f)) = &mut self.m.overlay {
+            if replacing {
+                if let Some(f) = self.replace.field_mut() {
+                    f.anchor = 0;
+                    f.cursor = f.value.len();
+                }
+            } else if let Some(Overlay::Prompt(_, f)) = &mut self.m.overlay {
                 f.anchor = 0;
                 f.cursor = f.value.len();
             } else {
@@ -997,7 +1205,9 @@ impl Shell {
                 self.m.cursor = self.m.doc.len_bytes();
             }
         } else {
-            let value = if let Some(Overlay::Prompt(_, f)) = &self.m.overlay {
+            let value = if replacing {
+                self.replace.field().map(|f| f.value[f.range()].to_owned())
+            } else if let Some(Overlay::Prompt(_, f)) = &self.m.overlay {
                 Some(f.value[f.range()].to_owned())
             } else {
                 self.m.doc.slice(self.m.range()).ok()
@@ -1018,6 +1228,7 @@ impl Shell {
     fn input(&mut self, s: &str) {
         self.interaction.focus = None;
         match &mut self.m.overlay {
+            Some(Overlay::Replace) => self.replace.insert_input(s),
             Some(Overlay::Prompt(_, f)) => f.insert(s),
             Some(_) => {}
             None => self.m.insert(s),
@@ -1055,6 +1266,10 @@ impl Shell {
             self.mods.control_key() && !self.mods.alt_key()
         };
         let k = e.logical_key.as_ref();
+        if matches!(self.m.overlay, Some(Overlay::Replace)) {
+            self.replace_key(&e, el, cmd, shift);
+            return;
+        }
         if self.mods.control_key() && k == Key::Named(NamedKey::Tab) && self.m.overlay.is_none() {
             self.command(
                 if shift {
@@ -1152,6 +1367,10 @@ impl Shell {
                     return;
                 }
                 let c = match key.as_str() {
+                    "h" if !cfg!(target_os = "macos") => Some(Cmd::ReplacePanel),
+                    "f" if cfg!(target_os = "macos") && self.mods.alt_key() => {
+                        Some(Cmd::ReplacePanel)
+                    }
                     "o" if shift => Some(Cmd::Symbols),
                     "o" => Some(Cmd::Open),
                     "s" if shift => Some(Cmd::SaveAs),
@@ -1385,6 +1604,7 @@ impl Shell {
     fn redraw(&mut self, el: &ActiveEventLoop) {
         self.sync_picker();
         self.sync_folding();
+        self.sync_replace();
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -1400,6 +1620,7 @@ impl Shell {
                 tabs: &self.tabs.strip(&self.m),
                 tasks: &self.tasks,
                 picker: Some(&self.picker),
+                replace: Some(&self.replace),
                 paint: self.highlighter.view(self.tabs.active(), &self.m),
             },
             &mut self.interaction,
@@ -1547,6 +1768,34 @@ impl ApplicationHandler<Complete> for Shell {
                     Err(e) => self.m.err(e),
                 }
                 self.copy_after_page = false;
+            }
+            Complete::Replace(reply) => {
+                self.sync_replace();
+                match self.replace.accept(reply, self.tabs.active(), &self.m) {
+                    crate::replace::Effect::Nothing => {}
+                    crate::replace::Effect::Quick(Ok(Some(r))) => {
+                        self.select_match(r);
+                        self.m.notice = None;
+                    }
+                    crate::replace::Effect::Quick(Ok(None)) => self.m.err(self.m.lang.t(
+                        "No match in this file",
+                        "Совпадений нет",
+                        "文件中没有匹配项",
+                    )),
+                    crate::replace::Effect::Quick(Err(())) => self.m.err(self.m.lang.t(
+                        "Search could not finish within its limits",
+                        "Поиск не завершён в пределах лимитов",
+                        "查找未能在限制内完成",
+                    )),
+                    crate::replace::Effect::Select(r) => self.select_match(r),
+                    crate::replace::Effect::Apply(p) => match self.m.apply_replacements(p) {
+                        Ok((n, changed)) => self.replace.after_edit(&self.m, n, changed),
+                        Err(_) => self.replace.note = crate::replace::Note::Stale,
+                    },
+                }
+                self.sync_replace();
+                self.title();
+                self.notify();
             }
             Complete::Folds(reply) => {
                 self.sync_folding();
@@ -1728,6 +1977,7 @@ impl ApplicationHandler<Complete> for Shell {
         let now = Instant::now();
         self.sync_picker();
         self.sync_folding();
+        self.sync_replace();
         if self.highlighter.tick(self.tabs.active(), &self.m, now) {
             self.notify();
         }

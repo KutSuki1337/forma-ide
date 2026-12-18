@@ -6,12 +6,14 @@
 
 mod cli;
 mod commit;
+mod hunk;
 mod index;
 mod parse;
 mod secrets;
 
 pub use cli::cli;
 pub use commit::{CommitPreview, CommitReceipt};
+pub use hunk::{GitHunk, HunkChange, HunkPreview, HunkRange, HunkSide};
 pub use index::IndexChange;
 
 use std::collections::BTreeSet;

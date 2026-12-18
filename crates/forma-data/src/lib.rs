@@ -10,6 +10,7 @@ pub mod reviewed_edit;
 pub mod schema_migration;
 pub mod table_viewer;
 pub mod typed_csv;
+pub mod typed_json;
 
 use policy::{Gate, Mode};
 use rusqlite::config::DbConfig;
@@ -28,6 +29,7 @@ pub const MAX_SQL_BYTES: usize = 1 << 20;
 pub const MAX_RESULT_ROWS: usize = 256;
 pub const MAX_RESULT_BYTES: usize = 2 << 20;
 const MAX_COLUMNS: usize = 256;
+const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub enum Error {
@@ -172,7 +174,7 @@ impl SqliteSession {
             path,
             mode | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        conn.busy_timeout(Duration::from_secs(2))?;
+        conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)?;

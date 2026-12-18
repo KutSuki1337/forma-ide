@@ -3,9 +3,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::{display_patch, DiffSide, GitRepo};
+use super::{display_patch, DiffSide, GitRepo, HunkSide};
 
-const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git log REPO [COUNT]\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
+const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git log REPO [COUNT]\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git hunk-preview REPO --stage|--unstage -- RELATIVE_FILE\n       forma-ide git hunk-apply REPO --stage|--unstage NUMBER --confirm TOKEN -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
 
 pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
     if matches!(args,[flag] if flag=="-h" || flag=="--help") {
@@ -100,6 +100,50 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
             };
             writeln!(io::stdout().lock(), "{report}: {}", result.path.display())?;
         }
+        (Some("hunk-preview"), [direction, separator, path]) if separator == "--" => {
+            let Some(side) = hunk_side(direction) else {
+                return usage();
+            };
+            let preview = GitRepo::open(Path::new(dir))?.preview_hunks(side, Path::new(path))?;
+            let mut out = io::stdout().lock();
+            writeln!(out, "hunks: {}", preview.path.display())?;
+            for hunk in preview.hunks {
+                writeln!(
+                    out,
+                    "hunk {} confirmation: {}",
+                    hunk.number, hunk.confirmation
+                )?;
+                if let Some(patch) = hunk.display_patch() {
+                    out.write_all(patch.as_bytes())?;
+                } else {
+                    writeln!(out, "(content withheld: possible private credentials)")?;
+                }
+            }
+        }
+        (Some("hunk-apply"), [direction, number, confirm, token, separator, path])
+            if confirm == "--confirm" && separator == "--" =>
+        {
+            let (Some(side), Some(number), Some(token)) = (
+                hunk_side(direction),
+                number.to_str().and_then(|n| n.parse().ok()),
+                token.to_str(),
+            ) else {
+                return usage();
+            };
+            let change =
+                GitRepo::open(Path::new(dir))?.apply_hunk(side, Path::new(path), number, token)?;
+            let label = if side == HunkSide::Stage {
+                "staged"
+            } else {
+                "unstaged"
+            };
+            writeln!(
+                io::stdout().lock(),
+                "{label} hunk {}: {}",
+                change.number,
+                change.path.display()
+            )?;
+        }
         (Some("commit-preview"), []) => {
             let plan = GitRepo::open(Path::new(dir))?.preview_commit()?;
             let mut out = io::stdout().lock();
@@ -162,4 +206,12 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
 fn usage() -> io::Result<ExitCode> {
     writeln!(io::stderr().lock(), "{USAGE}")?;
     Ok(ExitCode::from(2))
+}
+
+fn hunk_side(flag: &std::ffi::OsStr) -> Option<HunkSide> {
+    match flag.to_str() {
+        Some("--stage") => Some(HunkSide::Stage),
+        Some("--unstage") => Some(HunkSide::Unstage),
+        _ => None,
+    }
 }

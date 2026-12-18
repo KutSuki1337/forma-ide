@@ -9,6 +9,7 @@ mod layout;
 mod lexical;
 mod model;
 mod render;
+mod replace;
 mod scene;
 mod shell;
 mod symbols;

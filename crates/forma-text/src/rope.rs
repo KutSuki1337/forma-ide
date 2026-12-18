@@ -218,6 +218,33 @@ impl Node {
         }
     }
 
+    fn visit_bytes<B>(
+        &self,
+        span: Range<u64>,
+        reverse: bool,
+        visit: &mut impl FnMut(&[u8]) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        use std::ops::ControlFlow;
+        if span.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        match &self.kind {
+            Kind::Leaf(text, _) => visit(&text.as_bytes()[span.start as usize..span.end as usize]),
+            Kind::Branch(left, right) => {
+                let split = left.count.bytes;
+                let l = span.start.min(split)..span.end.min(split);
+                let r = span.start.saturating_sub(split)..span.end.saturating_sub(split);
+                if reverse {
+                    right.visit_bytes(r, reverse, visit)?;
+                    left.visit_bytes(l, reverse, visit)
+                } else {
+                    left.visit_bytes(l, reverse, visit)?;
+                    right.visit_bytes(r, reverse, visit)
+                }
+            }
+        }
+    }
+
     fn append_range(&self, at: Range<u64>, to: &mut String) {
         if at.is_empty() {
             return;
@@ -422,6 +449,52 @@ impl Rope {
             physical_concat(left, with.0.clone()),
             right,
         ))
+    }
+
+    pub(crate) fn visit_bytes<B>(
+        &self,
+        span: Range<u64>,
+        reverse: bool,
+        visit: &mut impl FnMut(&[u8]) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        self.0
+            .as_ref()
+            .map_or(std::ops::ControlFlow::Continue(()), |n| {
+                n.visit_bytes(span, reverse, visit)
+            })
+    }
+
+    /// Splice matches from the original immutable coordinate space. Do not
+    /// apply individual edits in reverse: merging a CR left of an edit with
+    /// an LF right of it can shift even a previous match's original boundary.
+    pub(crate) fn replace_ordered(
+        &self,
+        ranges: &[Range<u64>],
+        with: &Self,
+        mut check: impl FnMut(&Self) -> Result<(), Error>,
+    ) -> Result<(Self, Option<u64>), Error> {
+        let split = |node: Link, at| match node {
+            Some(n) => n.split(at),
+            None => (None, None),
+        };
+        let mut original = self.0.clone();
+        let mut result = Self::default();
+        let mut consumed = 0;
+        let mut first_caret = None;
+        for span in ranges {
+            let (gap, tail) = split(original, span.start - consumed);
+            let (_, rest) = split(tail, span.end - span.start);
+            result.0 = physical_concat(physical_concat(result.0, gap), with.0.clone());
+            consumed = span.end;
+            original = rest;
+            check(&result)?;
+            // Further appends can retag the last LF but cannot remove its
+            // existing logical position from the output prefix.
+            first_caret.get_or_insert_with(|| result.len());
+        }
+        result.0 = physical_concat(result.0, original);
+        check(&result)?;
+        Ok((result, first_caret))
     }
 
     // Caller has already validated range and UTF-8 boundaries.

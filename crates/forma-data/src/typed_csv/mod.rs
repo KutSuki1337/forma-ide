@@ -179,7 +179,9 @@ impl TableSpec {
         }
         let encoding: String = db.pragma_query_value(None, "encoding", |r| r.get(0))?;
         if encoding != "UTF-8" {
-            return Err(Error::Invalid("typed CSV requires a UTF-8 SQLite database"));
+            return Err(Error::Invalid(
+                "typed transfer requires a UTF-8 SQLite database",
+            ));
         }
         // Metadata SQL is host-authored and fixed, while table names here are bound.
         let meta=db.query_row("SELECT ncol, wr, strict FROM pragma_table_list(?1) WHERE schema='main' AND name=?1 COLLATE BINARY AND type='table'",[name],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))).optional()?;
@@ -189,7 +191,7 @@ impl TableSpec {
         let width = width as usize;
         if !(1..=MAX_COLUMNS).contains(&width) || without_rowid {
             return Err(Error::Invalid(
-                "typed CSV requires an ordinary rowid table within column limits",
+                "typed transfer requires an ordinary rowid table within column limits",
             ));
         }
         let has_triggers=db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=?1 COLLATE NOCASE)",[name],|r|r.get(0))?;
@@ -199,7 +201,7 @@ impl TableSpec {
         while let Some(row) = rows.next()? {
             if row.get::<_, i64>(4)? != 0 {
                 return Err(Error::Invalid(
-                    "typed CSV does not transfer generated or hidden columns",
+                    "typed transfer does not include generated or hidden columns",
                 ));
             }
             let col = ColumnInfo {

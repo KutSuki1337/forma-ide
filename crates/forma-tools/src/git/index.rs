@@ -6,7 +6,9 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path};
 
-use super::{complete, execute, failed, input_error, parse, run, GitPath, GitRepo, MAX_PATH};
+use super::{
+    complete, execute, failed, input_error, parse, run, CommandSpec, GitPath, GitRepo, MAX_PATH,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexChange {
@@ -16,15 +18,15 @@ pub struct IndexChange {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Blob {
-    mode: String,
-    oid: String,
+pub(super) struct Blob {
+    pub(super) mode: String,
+    pub(super) oid: String,
 }
 
-struct Selection {
-    argument: OsString,
-    bytes: Vec<u8>,
-    existing: bool,
+pub(super) struct Selection {
+    pub(super) argument: OsString,
+    pub(super) bytes: Vec<u8>,
+    pub(super) existing: bool,
 }
 
 impl GitRepo {
@@ -131,8 +133,15 @@ impl GitRepo {
     }
 
     fn index_file(&self, file: &Selection) -> io::Result<Option<Blob>> {
-        let command = self
-            .base()
+        self.index_file_from(file, self.base())
+    }
+
+    pub(super) fn index_file_from(
+        &self,
+        file: &Selection,
+        command: CommandSpec,
+    ) -> io::Result<Option<Blob>> {
+        let command = command
             .args(["ls-files", "--stage", "--full-name", "-z", "--"])
             .arg(&file.argument);
         let out = execute(&command, "read selected index entry")?;
@@ -162,6 +171,10 @@ impl GitRepo {
         let Some(head) = self.head_oid()? else {
             return Ok(None);
         };
+        self.head_file_at(file, &head)
+    }
+
+    pub(super) fn head_file_at(&self, file: &Selection, head: &str) -> io::Result<Option<Blob>> {
         let command = self
             .base()
             .args(["ls-tree", "--full-tree", "-z"])
@@ -213,7 +226,7 @@ fn malformed() -> io::Error {
 }
 
 impl Selection {
-    fn new(root: &Path, selected: &Path) -> io::Result<Self> {
+    pub(super) fn new(root: &Path, selected: &Path) -> io::Result<Self> {
         let mut argument = OsString::new();
         let mut actual = root.to_path_buf();
         let mut components = selected.components().peekable();

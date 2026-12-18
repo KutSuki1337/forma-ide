@@ -51,6 +51,15 @@ impl Lang {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
+    ReplacePanel,
+    ReplaceNeedle,
+    ReplaceText,
+    ReplacePrev,
+    ReplaceNext,
+    ReplaceOne,
+    ReplaceAll,
+    ReplaceBack,
+    ReplaceConfirm,
     Fold,
     Unfold,
     FoldRow(u64),
@@ -107,6 +116,14 @@ impl Cmd {
             SaveAs => l.t("Save as", "Сохранить как", "另存为"),
             Undo => l.t("Undo", "Отменить", "撤销"),
             Redo => l.t("Redo", "Повторить", "重做"),
+            ReplacePanel => l.t("Find and replace…", "Найти и заменить…", "查找和替换…"),
+            ReplaceNeedle => l.t("Find", "Найти", "查找"),
+            ReplaceText => l.t("Replace with", "Заменить на", "替换为"),
+            ReplacePrev => l.t("Previous", "Назад", "上一个"),
+            ReplaceNext => l.t("Next", "Далее", "下一个"),
+            ReplaceOne => l.t("Replace", "Заменить", "替换"),
+            ReplaceAll | ReplaceConfirm => l.t("Replace all", "Заменить все", "全部替换"),
+            ReplaceBack => l.t("Cancel", "Отмена", "取消"),
             Find => l.t("Find in file", "Найти в файле", "在文件中查找"),
             Sidebar => l.t(
                 "Toggle explorer",
@@ -184,6 +201,8 @@ impl Cmd {
         use Cmd::*;
         let mac = cfg!(target_os = "macos");
         match (self, mac) {
+            (ReplacePanel, true) => "⌥ ⌘ F",
+            (ReplacePanel, false) => "Ctrl+H",
             (Fold, true) => "⇧ ⌘ [",
             (Fold, false) => "Ctrl+Shift+[",
             (Unfold, true) => "⇧ ⌘ ]",
@@ -250,14 +269,37 @@ impl Menu {
         use Cmd::*;
         match self {
             Self::File => &[New, Open, Save, SaveAs, CloseCurrent, Close],
-            Self::Edit => &[Undo, Redo, Find, Symbols, Fold, Unfold],
+            Self::Edit => &[Undo, Redo, Find, ReplacePanel, Symbols, Fold, Unfold],
             Self::View => &[
                 Sidebar, TaskPanel, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
             ],
             Self::All => &[
-                Open, New, Save, SaveAs, Find, Symbols, Fold, Unfold, TaskPanel, RunTask, TestTask,
-                StopTask, CopyTask, ClearTask, TaskUp, TaskDown, ByteGoto, Undo, Redo, Sidebar,
-                ZoomIn, ZoomOut, ZoomReset, Language, Motion,
+                Open,
+                New,
+                Save,
+                SaveAs,
+                Find,
+                ReplacePanel,
+                Symbols,
+                Fold,
+                Unfold,
+                TaskPanel,
+                RunTask,
+                TestTask,
+                StopTask,
+                CopyTask,
+                ClearTask,
+                TaskUp,
+                TaskDown,
+                ByteGoto,
+                Undo,
+                Redo,
+                Sidebar,
+                ZoomIn,
+                ZoomOut,
+                ZoomReset,
+                Language,
+                Motion,
             ],
         }
     }
@@ -335,6 +377,7 @@ impl Field {
     }
 }
 pub enum Overlay {
+    Replace,
     Menu(Menu, usize),
     Prompt(Prompt, Field),
     Confirm(Next),
@@ -666,6 +709,24 @@ impl Model {
             Err(e) => self.err(e),
         }
     }
+    pub fn apply_replacements(
+        &mut self,
+        plan: forma_text::ReplaceAllPlan,
+    ) -> Result<(usize, bool), forma_text::Error> {
+        let before = self.selection();
+        let top = self.source_at_top();
+        let result = self.doc.apply_replace_all(plan)?;
+        if result.changed {
+            self.select_to(result.caret.unwrap_or(self.cursor), false);
+            if self.undo.len() >= 256 {
+                self.undo.remove(0);
+            }
+            self.undo.push((before, self.selection()));
+            self.redo.clear();
+            self.edited(top);
+        }
+        Ok((result.matches, result.changed))
+    }
     pub fn erase(&mut self, back: bool) {
         if self.range().is_empty() {
             self.anchor = if back {
@@ -781,31 +842,6 @@ impl Model {
             self.first_col = col.saturating_sub(cols.saturating_sub(4));
         }
     }
-    pub fn find(&mut self, query: &str) {
-        if query.is_empty() {
-            return;
-        }
-        // Explicit literal search. Materialization is bounded by the ordinary
-        // document cap; paged files are not fed to this operation.
-        let text = self.doc.text();
-        let start = self.range().end.min(text.len() as u64) as usize;
-        if let Some(i) = text[start..]
-            .find(query)
-            .map(|i| i + start)
-            .or_else(|| text[..start].find(query))
-        {
-            self.anchor = i as u64;
-            self.cursor = (i + query.len()) as u64;
-            self.expose_selection();
-            self.notice = None;
-        } else {
-            self.err(self.lang.t(
-                "No match in this file",
-                "Совпадений нет",
-                "文件中没有匹配项",
-            ));
-        }
-    }
     pub fn can(&self, c: Cmd) -> bool {
         if self.busy
             && matches!(
@@ -823,7 +859,7 @@ impl Model {
         if self.page.is_some()
             && matches!(
                 c,
-                Cmd::Save | Cmd::SaveAs | Cmd::Find | Cmd::Undo | Cmd::Redo
+                Cmd::Save | Cmd::SaveAs | Cmd::Find | Cmd::ReplacePanel | Cmd::Undo | Cmd::Redo
             )
         {
             return false;
@@ -834,7 +870,12 @@ impl Model {
         match c {
             Cmd::Undo => !self.undo.is_empty() || self.doc.is_dirty(),
             Cmd::Redo => !self.redo.is_empty(),
-            Cmd::Open | Cmd::Save | Cmd::SaveAs | Cmd::New | Cmd::OpenFile(_) => !self.busy,
+            Cmd::Open
+            | Cmd::Save
+            | Cmd::SaveAs
+            | Cmd::New
+            | Cmd::ReplacePanel
+            | Cmd::OpenFile(_) => !self.busy,
             _ => true,
         }
     }
