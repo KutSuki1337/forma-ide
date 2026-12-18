@@ -4,9 +4,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::{OutputChannel, PythonLaunch, PythonSession};
+use super::{step_over_once, OutputChannel, PythonLaunch, PythonSession};
 
-const USAGE: &str = "Usage: forma-ide debug python PYTHON DEBUGPY_HOME SCRIPT LINE [--show-locals] [--stop] [--threads-only]\nRuns the selected trusted local script with debugpy 1.8.16. DEBUGPY_HOME contains the debugpy package. Continues after the first breakpoint, unless --stop terminates while paused. With --threads-only, inspect paused thread IDs only, then terminate without continuing; cannot combine with --show-locals or --stop. Locals and script output are displayed only with --show-locals. Nothing is written to a log.";
+const USAGE: &str = "Usage: forma-ide debug python PYTHON DEBUGPY_HOME SCRIPT LINE [--show-locals] [--stop] [--threads-only] [--step-over]\nRuns the selected trusted local script with debugpy 1.8.16. DEBUGPY_HOME contains the debugpy package. Continues after the first breakpoint, unless --stop terminates while paused. With --threads-only, inspect paused thread IDs only, then terminate without continuing; cannot combine with --show-locals or --stop. With --step-over, step once from the exact breakpoint in a single observed paused thread, then terminate; cannot combine with other options. Locals and script output are displayed only with --show-locals. Nothing is written to a log.";
 
 fn escaped(text: &str) -> String {
     let mut result = String::new();
@@ -43,6 +43,7 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
     let mut reveal = false;
     let mut stop_after = false;
     let mut threads_only = false;
+    let mut step = false;
     for flag in options {
         if flag == "--show-locals" && !reveal {
             reveal = true;
@@ -50,16 +51,32 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
             stop_after = true;
         } else if flag == "--threads-only" && !threads_only {
             threads_only = true;
+        } else if flag == "--step-over" && !step {
+            step = true;
         } else {
             return usage();
         }
     }
-    if threads_only && (reveal || stop_after) {
+    if (threads_only || step) && (reveal || stop_after) || (threads_only && step) {
         return usage();
     }
     let mut spec = PythonLaunch::new(Path::new(python), Path::new(adapter), Path::new(script));
     spec.breakpoints.push(line);
-    match debug(&spec, reveal, stop_after, threads_only) {
+    let run = if step {
+        step_over_once(&spec).and_then(|report| {
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "step over: line {} -> line {}; thread {}",
+                report.from_line, report.to_line, report.thread_id
+            )?;
+            writeln!(out, "debuggee terminated while paused")?;
+            Ok(0)
+        })
+    } else {
+        debug(&spec, reveal, stop_after, threads_only)
+    };
+    match run {
         Ok(code) => Ok(ExitCode::from(code)),
         Err(error) => {
             writeln!(io::stderr().lock(), "forma-ide debug: {error}")?;

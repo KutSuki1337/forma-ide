@@ -385,3 +385,66 @@ fn thread_errors_and_stale_responses_discard_the_session_and_reap_its_owned_chil
         assert_fixture_closed(dir.path(), pid);
     }
 }
+
+#[test]
+#[ignore = "requires separately provisioned local debugpy 1.8.16 and CPython"]
+fn actual_debugpy_steps_over_one_call_and_terminates_at_the_following_line() {
+    let dir = tempdir().unwrap();
+    let (python, home) = adapter();
+    let script = dir.path().join("step fixture λ.py");
+    let source = include_str!("fixtures/step_over.py");
+    let line = |marker: &str| {
+        source
+            .lines()
+            .position(|line| line.ends_with(marker))
+            .unwrap() as u32
+            + 1
+    };
+    let from = line("# FORMA_STEP_OVER_FROM");
+    let to = line("# FORMA_STEP_OVER_TO");
+    std::fs::write(&script, source).unwrap();
+    let mut launch = PythonLaunch::new(python, home, script.clone());
+    launch.breakpoints.push(from);
+    let step = forma_tools::dap::step_over_once(&launch).unwrap();
+    assert_eq!((step.from_line, step.to_line), (from, to));
+    assert!(step.thread_id > 0);
+    assert_eq!(
+        std::fs::read(dir.path().join("step-over-call-ran")).unwrap(),
+        b"synthetic call completed"
+    );
+    assert!(!dir.path().join("step-over-following-line-ran").exists());
+    assert_eq!(std::fs::read_to_string(script).unwrap(), source);
+    assert!(!dir.path().join("__pycache__").exists());
+
+    // Verify only the known PID emitted by this owned synthetic child.
+    #[cfg(target_os = "linux")]
+    {
+        let pid: u32 = std::fs::read_to_string(dir.path().join("step-over-owned-pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        assert_fixture_closed(dir.path(), pid);
+    }
+}
+
+#[test]
+#[ignore = "requires separately provisioned local debugpy 1.8.16 and CPython"]
+fn actual_debugpy_refuses_step_over_with_more_than_one_reported_thread() {
+    let dir = tempdir().unwrap();
+    let error = forma_tools::dap::step_over_once(&threads_spec(dir.path(), 1, false)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "step-over requires one verified paused thread"
+    );
+    assert!(!dir.path().join("between-thread-stops").exists());
+    #[cfg(target_os = "linux")]
+    {
+        let pid: u32 = std::fs::read_to_string(dir.path().join("paused-fixture-pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        assert_fixture_closed(dir.path(), pid);
+    }
+}

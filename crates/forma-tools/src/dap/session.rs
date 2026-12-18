@@ -43,6 +43,7 @@ pub(super) struct Session {
     answers: BTreeMap<u64, Value>,
     events: VecDeque<Event>,
     execution_generation: u64,
+    last_continued: Option<u64>,
     capture_output: bool,
     output: VecDeque<DebugOutput>,
     output_bytes: usize,
@@ -62,6 +63,7 @@ impl Session {
             answers: BTreeMap::new(),
             events: VecDeque::new(),
             execution_generation: 0,
+            last_continued: None,
             capture_output,
             output: VecDeque::new(),
             output_bytes: 0,
@@ -146,6 +148,15 @@ impl Session {
 
     pub(super) fn is_current(&self, generation: u64) -> bool {
         !self.terminated && !self.exited && self.execution_generation == generation
+    }
+
+    pub(super) fn is_step_stop(&self, before: u64, stopped: u64) -> bool {
+        self.is_current(stopped)
+            && match stopped.checked_sub(before) {
+                Some(1) => true,
+                Some(2) => self.last_continued == before.checked_add(1),
+                _ => false,
+            }
     }
 
     fn event_until(&mut self, name: &'static str, end: Instant) -> io::Result<Event> {
@@ -265,6 +276,7 @@ impl Session {
                             execution_generation: self.execution_generation,
                         });
                     }
+                    "continued" => self.last_continued = Some(self.execution_generation),
                     "exited" => {
                         self.exited = true;
                         self.exit_code = msg["body"]["exitCode"]

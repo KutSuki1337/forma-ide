@@ -8,12 +8,14 @@
 mod cli;
 mod frame;
 mod session;
+mod step_over;
 mod threads;
 mod transport;
 
 pub use cli::cli;
 pub use frame::{FrameDecoder, FramedReader, FramedWriter, MAX_FRAME};
 pub use session::{DebugOutput, OutputChannel};
+pub use step_over::{step_over_once, StepOverReport};
 pub use threads::PausedThreads;
 
 use std::io;
@@ -122,20 +124,29 @@ pub struct Variable {
 pub struct PythonSession {
     session: Session,
     breakpoints: Vec<Breakpoint>,
+    program: PathBuf,
     pause: Option<Pause>,
     terminate_supported: bool,
 }
 
 impl PythonSession {
     pub fn launch(spec: &PythonLaunch) -> io::Result<Self> {
-        Self::launch_inner(spec, true)
+        Self::launch_inner(spec, true, false)
     }
 
     fn launch_quiet(spec: &PythonLaunch) -> io::Result<Self> {
-        Self::launch_inner(spec, false)
+        Self::launch_inner(spec, false, false)
     }
 
-    fn launch_inner(spec: &PythonLaunch, capture_output: bool) -> io::Result<Self> {
+    fn launch_for_step(spec: &PythonLaunch) -> io::Result<Self> {
+        Self::launch_inner(spec, false, true)
+    }
+
+    fn launch_inner(
+        spec: &PythonLaunch,
+        capture_output: bool,
+        require_exact_breakpoint: bool,
+    ) -> io::Result<Self> {
         if spec.timeout < Duration::from_millis(100) || spec.timeout > Duration::from_secs(60) {
             return Err(input("debug timeout must be between 100 ms and 60 s"));
         }
@@ -213,11 +224,27 @@ impl PythonSession {
         if breakpoints.len() != spec.breakpoints.len() {
             return Err(invalid("adapter returned the wrong number of breakpoints"));
         }
+        if require_exact_breakpoint
+            && !matches!(
+                (spec.breakpoints.as_slice(), breakpoints.as_slice()),
+                ([line], [bp]) if bp.verified && bp.line == Some(*line)
+            )
+        {
+            if session.abort().is_err() {
+                return Err(invalid(
+                    "unverified breakpoint; debuggee cleanup was not confirmed",
+                ));
+            }
+            return Err(invalid(
+                "adapter did not verify the exact step-over breakpoint",
+            ));
+        }
         session.call("configurationDone", json!({}))?;
         session.response(start)?;
         Ok(Self {
             session,
             breakpoints,
+            program,
             pause: None,
             terminate_supported,
         })
