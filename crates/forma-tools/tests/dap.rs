@@ -222,3 +222,166 @@ fn rejects_unpinned_adapter_before_running_interpreter() {
     };
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
+
+fn threads_spec(dir: &std::path::Path, workers: usize, two_stops: bool) -> PythonLaunch {
+    let (python, home) = adapter();
+    let script = dir.join("paused threads synthetic.py");
+    let text = include_str!("fixtures/paused_threads.py")
+        .replace("FORMA_WORKER_COUNT", &workers.to_string());
+    let marker = |needle: &str| {
+        text.lines()
+            .position(|line| line.ends_with(needle))
+            .unwrap() as u32
+            + 1
+    };
+    std::fs::write(&script, &text).unwrap();
+    let mut launch = PythonLaunch::new(python, home, script);
+    launch.breakpoints.push(marker("# FORMA_FIRST_PAUSE"));
+    if two_stops {
+        launch.breakpoints.push(marker("# FORMA_SECOND_PAUSE"));
+    }
+    launch
+}
+
+fn fixture_pid(dir: &std::path::Path) -> u32 {
+    let pid: u32 = std::fs::read_to_string(dir.join("paused-fixture-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    #[cfg(target_os = "linux")]
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    pid
+}
+
+fn assert_fixture_closed(dir: &std::path::Path, _pid: u32) {
+    assert!(!dir.join("after-thread-stops").exists());
+    #[cfg(target_os = "linux")]
+    {
+        let address = format!("/proc/{_pid}");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while std::path::Path::new(&address).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !std::path::Path::new(&address).exists(),
+            "owned fixture process must be reaped"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires separately provisioned local debugpy 1.8.16 and CPython"]
+fn actual_debugpy_paused_threads_tracks_two_verified_stops_without_names() {
+    let dir = tempdir().unwrap();
+    let spec = threads_spec(dir.path(), 1, true);
+    let mut session = PythonSession::launch(&spec).unwrap();
+    assert!(session.breakpoints().iter().all(|bp| bp.verified));
+    assert_eq!(
+        session.paused_threads().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let stop = session.wait_for_stop().unwrap();
+    let pid = fixture_pid(dir.path());
+    assert_eq!(stop.reason, "breakpoint");
+    let first = session.paused_threads().unwrap();
+    assert_eq!(first.stopped_thread_id, stop.thread_id);
+    assert_eq!(first.all_threads_stopped, Some(true));
+    assert!(first.thread_ids.len() >= 2);
+    assert!(first.thread_ids.contains(&stop.thread_id));
+    assert!(!format!("{first:?}").contains("THREAD_PRIVATE"));
+    assert!(!dir.path().join("between-thread-stops").exists());
+    assert_eq!(session.paused_threads().unwrap(), first);
+    session.continue_execution(stop.thread_id).unwrap();
+    assert_eq!(
+        session.paused_threads().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let second_stop = session.wait_for_stop().unwrap();
+    let second = session.paused_threads().unwrap();
+    assert!(second.generation > first.generation);
+    assert_eq!(second.stopped_thread_id, second_stop.thread_id);
+    assert_eq!(second.thread_ids, first.thread_ids);
+    assert!(dir.path().join("between-thread-stops").is_file());
+    session.terminate().unwrap();
+    assert_fixture_closed(dir.path(), pid);
+}
+
+#[test]
+#[ignore = "requires separately provisioned local debugpy 1.8.16 and CPython"]
+fn actual_debugpy_over_limit_threads_abort_and_reap_the_paused_debuggee() {
+    let dir = tempdir().unwrap();
+    let mut session = PythonSession::launch(&threads_spec(dir.path(), 64, false)).unwrap();
+    assert_eq!(session.wait_for_stop().unwrap().reason, "breakpoint");
+    let pid = fixture_pid(dir.path());
+    let error = session.paused_threads().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("1 to 64 rows"));
+    assert!(!error.to_string().contains("THREAD_PRIVATE"));
+    assert_eq!(
+        session.paused_threads().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!dir.path().join("between-thread-stops").exists());
+    assert_fixture_closed(dir.path(), pid);
+}
+
+#[test]
+#[ignore = "requires explicitly supplied local CPython; synthetic protocol failure fixture only"]
+fn thread_errors_and_stale_responses_discard_the_session_and_reap_its_owned_child() {
+    let (python, _) = adapter();
+    for scenario in [
+        "duplicate",
+        "continued",
+        "newer_stop",
+        "exited",
+        "terminated",
+        "timeout",
+    ] {
+        let dir = tempdir().unwrap();
+        let peer = dir.path().join("debugpy/adapter");
+        let metadata = dir.path().join("debugpy-1.8.16.dist-info");
+        std::fs::create_dir_all(&peer).unwrap();
+        std::fs::create_dir_all(&metadata).unwrap();
+        std::fs::write(
+            metadata.join("METADATA"),
+            "Name: debugpy\nVersion: 1.8.16\n\n",
+        )
+        .unwrap();
+        std::fs::write(
+            peer.join("__main__.py"),
+            include_str!("fixtures/dap_threads_peer.py"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("peer-scenario"), scenario).unwrap();
+        let child = dir.path().join("owned-child.py");
+        std::fs::write(&child, "import os, time\nfrom pathlib import Path\nPath('pending-fixture-pid').write_text(str(os.getpid()))\nPath('pending-fixture-pid').replace('paused-fixture-pid')\ntime.sleep(50)\nPath('after-thread-stops').touch()\n").unwrap();
+        let mut spec = PythonLaunch::new(&python, dir.path(), child);
+        spec.breakpoints.push(1);
+        spec.timeout = Duration::from_secs(2);
+        let mut session = PythonSession::launch(&spec).unwrap();
+        assert_eq!(session.wait_for_stop().unwrap().thread_id, 11);
+        let pid = fixture_pid(dir.path());
+        let started = Instant::now();
+        let error = session.paused_threads().unwrap_err();
+        if scenario == "timeout" {
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        } else if scenario == "duplicate" {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("duplicate debug thread ID"));
+        } else {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                error.to_string().contains("changed state"),
+                "{scenario}: {error}"
+            );
+        }
+        assert!(!error.to_string().contains("PEER_UNSHARED"));
+        assert_eq!(
+            session.paused_threads().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_fixture_closed(dir.path(), pid);
+    }
+}

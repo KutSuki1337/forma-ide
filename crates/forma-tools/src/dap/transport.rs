@@ -36,7 +36,10 @@ impl Transport {
         platform::prepare_reader(&stdout_r)?;
         let mut cmd = platform::command(python.as_os_str())?;
         set_tool_environment(&mut cmd);
-        cmd.args(["-I", "-S", "-B"])
+        // Unlike the adapter and debuggee, the pinned adapter invokes its
+        // launcher via bare Python. Suppress its package bytecode too.
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1")
+            .args(["-I", "-S", "-B"])
             .arg(adapter)
             .current_dir(cwd)
             .stdin(stdin_r)
@@ -74,6 +77,10 @@ impl Transport {
         Ok(())
     }
 
+    pub(super) fn buffered(&mut self) -> io::Result<Option<Value>> {
+        self.decoder.next_frame()
+    }
+
     pub(super) fn next(&mut self, deadline: Instant) -> io::Result<Value> {
         let mut buf = [0; 8192];
         loop {
@@ -99,6 +106,8 @@ impl Transport {
             return Ok(());
         }
         self.input.take();
+        // A closed transport never retains an unparsed response or output.
+        self.decoder = FrameDecoder::new();
         let limit = Instant::now() + self.cleanup_budget;
         let mut buf = [0; 8192];
         while Instant::now() < limit {

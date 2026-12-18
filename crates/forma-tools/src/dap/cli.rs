@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use super::{OutputChannel, PythonLaunch, PythonSession};
 
-const USAGE: &str = "Usage: forma-ide debug python PYTHON DEBUGPY_HOME SCRIPT LINE [--show-locals] [--stop]\nRuns the selected trusted local script with debugpy 1.8.16. DEBUGPY_HOME contains the debugpy package. Continues after the first breakpoint, unless --stop terminates while paused. Locals and script output are displayed only with --show-locals. Nothing is written to a log.";
+const USAGE: &str = "Usage: forma-ide debug python PYTHON DEBUGPY_HOME SCRIPT LINE [--show-locals] [--stop] [--threads-only]\nRuns the selected trusted local script with debugpy 1.8.16. DEBUGPY_HOME contains the debugpy package. Continues after the first breakpoint, unless --stop terminates while paused. With --threads-only, inspect paused thread IDs only, then terminate without continuing; cannot combine with --show-locals or --stop. Locals and script output are displayed only with --show-locals. Nothing is written to a log.";
 
 fn escaped(text: &str) -> String {
     let mut result = String::new();
@@ -42,18 +42,24 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
     };
     let mut reveal = false;
     let mut stop_after = false;
+    let mut threads_only = false;
     for flag in options {
         if flag == "--show-locals" && !reveal {
             reveal = true;
         } else if flag == "--stop" && !stop_after {
             stop_after = true;
+        } else if flag == "--threads-only" && !threads_only {
+            threads_only = true;
         } else {
             return usage();
         }
     }
+    if threads_only && (reveal || stop_after) {
+        return usage();
+    }
     let mut spec = PythonLaunch::new(Path::new(python), Path::new(adapter), Path::new(script));
     spec.breakpoints.push(line);
-    match debug(&spec, reveal, stop_after) {
+    match debug(&spec, reveal, stop_after, threads_only) {
         Ok(code) => Ok(ExitCode::from(code)),
         Err(error) => {
             writeln!(io::stderr().lock(), "forma-ide debug: {error}")?;
@@ -67,8 +73,17 @@ fn usage() -> io::Result<ExitCode> {
     Ok(ExitCode::from(2))
 }
 
-fn debug(spec: &PythonLaunch, reveal: bool, stop_after: bool) -> io::Result<u8> {
-    let mut session = PythonSession::launch(spec)?;
+fn debug(
+    spec: &PythonLaunch,
+    reveal: bool,
+    stop_after: bool,
+    threads_only: bool,
+) -> io::Result<u8> {
+    let mut session = if threads_only {
+        PythonSession::launch_quiet(spec)?
+    } else {
+        PythonSession::launch(spec)?
+    };
     let stopped = session.wait_for_stop()?;
     if stopped.reason != "breakpoint" {
         return Err(io::Error::other(
@@ -110,6 +125,32 @@ fn debug(spec: &PythonLaunch, reveal: bool, stop_after: bool) -> io::Result<u8> 
         return Err(io::Error::other(
             "adapter did not verify the line at which the script paused",
         ));
+    }
+    if threads_only {
+        let inventory = session.paused_threads()?;
+        // Publish the review only after the explicit termination succeeds.
+        session.terminate()?;
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "paused thread inventory: {}",
+            inventory.thread_ids.len()
+        )?;
+        writeln!(out, "stopped thread: {}", inventory.stopped_thread_id)?;
+        writeln!(
+            out,
+            "all threads stopped: {}",
+            match inventory.all_threads_stopped {
+                Some(true) => "yes (adapter reported)",
+                Some(false) => "no",
+                None => "not reported",
+            }
+        )?;
+        for id in inventory.thread_ids {
+            writeln!(out, "thread: {id}")?;
+        }
+        writeln!(out, "debuggee terminated while paused")?;
+        return Ok(0);
     }
     let mut out = io::stdout().lock();
     writeln!(

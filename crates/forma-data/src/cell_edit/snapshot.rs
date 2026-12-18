@@ -2,7 +2,9 @@
 //! must never be serialized or exposed through diagnostics.
 use super::{Draft, Exact, MAX_KEY_PARTS};
 use crate::policy::{Gate, Mode};
-use crate::table_inspector::{self as inspector, Budget, CatalogColumn, IndexOrigin, IndexTarget};
+use crate::table_inspector::{
+    self as inspector, Budget, CatalogColumn, Index, IndexOrigin, IndexTarget,
+};
 use crate::typed_csv::quote;
 use crate::{read_statement, Error, Result, SqliteSession};
 use rusqlite::{config::DbConfig, limits::Limit, params_from_iter, Connection, PrepFlags, Row};
@@ -28,20 +30,39 @@ const ROW_BYTES: Error = Error::Invalid("SQLite cell-edit row byte limit exceede
 // A fresh strict native READONLY connection. Install caps and the gate before
 // opening a SQLite read snapshot or forcing schema initialization.
 pub(super) fn configure(mut conn: Connection) -> Result<SqliteSession> {
-    SqliteSession::configure_connection(&conn)?;
-    conn.busy_timeout(BUSY)?;
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
-    conn.set_limit(Limit::SQLITE_LIMIT_SCHEMA, MAX_SCHEMA_ROWS as i32)?;
-    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SCHEMA_BYTES as i32)?;
-    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES as i32)?;
-    conn.set_limit(Limit::SQLITE_LIMIT_VDBE_OP, COMPILED_OPS)?;
-    conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, MAX_KEY_PARTS as i32)?;
+    configure_limits(&conn, MAX_KEY_PARTS)?;
     let gate = Gate::install(&mut conn)?;
     Ok(SqliteSession {
         conn,
         gate,
         writable: false,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn configure_scratch(mut conn: Connection, draft: &Draft) -> Result<SqliteSession> {
+    configure_limits(&conn, MAX_KEY_PARTS + 1)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    let gate = Gate::install_for_scratch_cell(&mut conn, &draft.table, &draft.column)?;
+    // Even on this native handle the generic user-script transaction API is
+    // disallowed. Only the private single-cell statement is allowed to write.
+    Ok(SqliteSession {
+        conn,
+        gate,
+        writable: false,
+    })
+}
+
+fn configure_limits(conn: &Connection, slots: usize) -> Result<()> {
+    SqliteSession::configure_connection(conn)?;
+    conn.busy_timeout(BUSY)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_SCHEMA, MAX_SCHEMA_ROWS as i32)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SCHEMA_BYTES as i32)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES as i32)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_VDBE_OP, COMPILED_OPS)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, slots as i32)?;
+    Ok(())
 }
 
 /// The exact SQLite catalog and one row in declared column order. No digests
@@ -61,69 +82,173 @@ pub(super) fn capture(
     draft: &Draft,
     before: Option<&ExactState>,
     deadline: Instant,
+    for_scratch: bool,
 ) -> Result<ExactState> {
+    inspector::with_snapshot(session, deadline, |db| {
+        Ok(inspect_current(session, db, draft, before, deadline, for_scratch)?.state)
+    })
+}
+
+struct Shape {
+    columns: Vec<CatalogColumn>,
+    key: Vec<KeyColumn>,
+    target: usize,
+}
+struct Observed {
+    state: ExactState,
+    #[cfg(target_os = "linux")]
+    shape: Shape,
+}
+
+fn inspect_current(
+    session: &SqliteSession,
+    db: &Connection,
+    draft: &Draft,
+    before: Option<&ExactState>,
+    deadline: Instant,
+    for_scratch: bool,
+) -> Result<Observed> {
     let mut budget = Budget::bounded(MAX_SCHEMA_ROWS, MAX_SCHEMA_BYTES, deadline);
     budget.check()?;
-    inspector::with_snapshot(session, deadline, |db| {
-        let schema = read_schema(session, db, deadline)?;
-        if before.is_some_and(|prior| prior.schema != schema) {
-            return Err(SCHEMA_CHANGED);
-        }
-        schema.require_physical_table(&draft.table)?;
-        let (columns, key) = {
-            let _scope = session
-                .gate
-                .enter_with_checks(Mode::Catalog, Some(deadline), CHECKS);
-            let columns = inspector::physical_column_structure(db, &draft.table, &mut budget)?;
-            if columns.iter().any(|column| column.kind != "ordinary") {
-                return Err(Error::Invalid(
-                    "SQLite cell-edit does not accept tables with generated or hidden columns",
-                ));
-            }
-            let key = declared_key(db, draft, &columns, &mut budget)?;
-            (columns, key)
-        };
-        let selected =
-            columns
-                .iter()
-                .find(|c| c.info.name == draft.column)
-                .ok_or(Error::Invalid(
-                    "exact SQLite cell-edit target column not found",
-                ))?;
-        if selected.info.primary_key_position != 0 {
+    let schema = read_schema(session, db, deadline)?;
+    if before.is_some_and(|prior| prior.schema != schema) {
+        return Err(SCHEMA_CHANGED);
+    }
+    schema.require_physical_table(&draft.table)?;
+    let (columns, key) = {
+        let _scope = session
+            .gate
+            .enter_with_checks(Mode::Catalog, Some(deadline), CHECKS);
+        let columns = inspector::physical_column_structure(db, &draft.table, &mut budget)?;
+        if columns.iter().any(|column| column.kind != "ordinary") {
             return Err(Error::Invalid(
-                "SQLite cell-edit cannot propose a primary key change",
+                "SQLite cell-edit does not accept tables with generated or hidden columns",
             ));
         }
-        if selected.info.not_null && draft.proposed == Exact::Null {
+        let (key, indexes) = declared_key(db, draft, &columns, &mut budget)?;
+        if for_scratch {
+            schema.require_isolated_target(db, &draft.table, &indexes, &mut budget)?;
+        }
+        (columns, key)
+    };
+    let selected = columns
+        .iter()
+        .find(|c| c.info.name == draft.column)
+        .ok_or(Error::Invalid(
+            "exact SQLite cell-edit target column not found",
+        ))?;
+    if selected.info.primary_key_position != 0 {
+        return Err(Error::Invalid(
+            "SQLite cell-edit cannot propose a primary key change",
+        ));
+    }
+    if selected.info.not_null && draft.proposed == Exact::Null {
+        return Err(Error::Invalid(
+            "SQLite cell-edit cannot propose NULL for a NOT NULL column",
+        ));
+    }
+    let target = selected.position as usize;
+    let shape = Shape {
+        columns,
+        key,
+        target,
+    };
+    let row = match read_row(session, db, draft, &shape, &draft.expected, deadline)? {
+        RowRead::Exact(row) => row,
+        _ if before.is_some() => return Err(ROW_CHANGED),
+        RowRead::Missing => return Err(KEY_NOT_FOUND),
+        RowRead::Unexpected => {
             return Err(Error::Invalid(
-                "SQLite cell-edit cannot propose NULL for a NOT NULL column",
-            ));
+                "SQLite cell-edit expected value does not exactly match the selected cell",
+            ))
         }
-        let row = match read_row(
-            session,
-            db,
-            draft,
-            &columns,
-            &key,
-            selected.position as usize,
-            deadline,
-        )? {
-            RowRead::Exact(row) => row,
-            _ if before.is_some() => return Err(ROW_CHANGED),
-            RowRead::Missing => return Err(KEY_NOT_FOUND),
-            RowRead::Unexpected => {
-                return Err(Error::Invalid(
-                    "SQLite cell-edit expected value does not exactly match the selected cell",
-                ))
-            }
-        };
-        if before.is_some_and(|prior| prior.row != row) {
-            return Err(ROW_CHANGED);
-        }
-        budget.check()?;
-        Ok(ExactState { schema, row })
+    };
+    if before.is_some_and(|prior| prior.row != row) {
+        return Err(ROW_CHANGED);
+    }
+    budget.check()?;
+    Ok(Observed {
+        state: ExactState { schema, row },
+        #[cfg(target_os = "linux")]
+        shape,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn apply_locked(
+    session: &SqliteSession,
+    db: &Connection,
+    draft: &Draft,
+    before: &ExactState,
+    deadline: Instant,
+) -> Result<()> {
+    if db.is_autocommit() {
+        return Err(Error::Invalid(
+            "scratch edit requires an active write transaction",
+        ));
+    }
+    let observed = inspect_current(session, db, draft, Some(before), deadline, true)?;
+    let shape = observed.shape;
+    let keys = key_terms(&shape, 2);
+    let sql = format!(
+        "UPDATE OR ABORT main.{} AS \"t\" SET {} = ?1 WHERE {}",
+        quote(&draft.table),
+        quote(&draft.column),
+        keys.join(" AND ")
+    );
+    if sql.len() > MAX_SQL_BYTES || Instant::now() >= deadline {
+        return Err(Error::Invalid(
+            "scratch edit UPDATE preparation limit exceeded",
+        ));
+    }
+    let changes_before = db.total_changes();
+    let changes = {
+        let _scope = session
+            .gate
+            .enter_with_checks(Mode::SingleCell, Some(deadline), CHECKS);
+        let mut stmt = db.prepare_with_flags(&sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)?;
+        if stmt.readonly()
+            || stmt.is_explain() != 0
+            || stmt.column_count() != 0
+            || stmt.parameter_count() != shape.key.len() + 1
+        {
+            return Err(Error::Invalid(
+                "scratch edit UPDATE statement verification failed",
+            ));
+        }
+        stmt.execute(params_from_iter(
+            std::iter::once(&draft.proposed).chain(draft.key.iter().map(|part| &part.value)),
+        ))?
+    };
+    if changes != 1
+        || db.changes() != 1
+        || db.total_changes().checked_sub(changes_before) != Some(1)
+    {
+        return Err(Error::Invalid(
+            "scratch edit did not change exactly one row",
+        ));
+    }
+    let verified = read_row(session, db, draft, &shape, &draft.proposed, deadline)?;
+    match verified {
+        RowRead::Exact(row)
+            if row.len() == before.row.len()
+                && row
+                    .iter()
+                    .zip(&before.row)
+                    .enumerate()
+                    .all(|(i, (new, old))| i == shape.target || new == old) => {}
+        _ => {
+            return Err(Error::Invalid(
+                "scratch edit failed exact typed read-back; no copy published",
+            ))
+        }
+    }
+    if read_schema(session, db, deadline)? != before.schema || Instant::now() >= deadline {
+        return Err(Error::Invalid(
+            "scratch edit final schema or deadline check failed",
+        ));
+    }
+    Ok(())
 }
 
 fn read_schema(session: &SqliteSession, db: &Connection, deadline: Instant) -> Result<Schema> {
@@ -164,6 +289,53 @@ fn read_schema(session: &SqliteSession, db: &Connection, deadline: Instant) -> R
 }
 
 impl Schema {
+    fn require_isolated_target(
+        &self,
+        db: &Connection,
+        target: &str,
+        indexes: &[Index],
+        budget: &mut Budget,
+    ) -> Result<()> {
+        if indexes.iter().any(|index| {
+            index.partial
+                || index
+                    .terms
+                    .iter()
+                    .any(|term| matches!(&term.target, IndexTarget::Expression))
+        }) {
+            return Err(Error::Invalid(
+                "scratch cell edit does not accept partial or expression indexes on the target",
+            ));
+        }
+        // require_physical_table has checked the whole schema for virtual
+        // definitions and the selected table for triggers before this scan.
+        for entry in &self.records {
+            let [_, Exact::Text(kind), Exact::Text(name), ..] = entry.as_slice() else {
+                return Err(BAD_CATALOG);
+            };
+            if kind != b"table" {
+                continue;
+            }
+            let name = std::str::from_utf8(name).map_err(|_| BAD_CATALOG)?;
+            if inspector::system_name(name) {
+                continue;
+            }
+            if !inspector::valid_table_name(name) {
+                return Err(BAD_CATALOG);
+            }
+            budget.row()?;
+            let outgoing = inspector::foreign_keys(db, name, budget)?;
+            if (name == target && !outgoing.is_empty())
+                || outgoing
+                    .iter()
+                    .any(|key| key.references_table.eq_ignore_ascii_case(target))
+            {
+                return Err(Error::Invalid("scratch cell edit does not accept incoming or outgoing foreign keys on the target"));
+            }
+        }
+        Ok(())
+    }
+
     fn require_physical_table(&self, selected: &str) -> Result<()> {
         let selected = selected.as_bytes();
         let mut found = false;
@@ -219,7 +391,7 @@ fn declared_key(
     draft: &Draft,
     columns: &[CatalogColumn],
     budget: &mut Budget,
-) -> Result<Vec<KeyColumn>> {
+) -> Result<(Vec<KeyColumn>, Vec<Index>)> {
     let mut declared: Vec<_> = columns
         .iter()
         .filter(|c| c.info.primary_key_position != 0)
@@ -252,10 +424,13 @@ fn declared_key(
         {
             return Err(KEY_UNSUPPORTED);
         }
-        return Ok(vec![KeyColumn {
-            column: column.position as usize,
-            collate: "BINARY",
-        }]);
+        return Ok((
+            vec![KeyColumn {
+                column: column.position as usize,
+                collate: "BINARY",
+            }],
+            indexes,
+        ));
     };
     if !index.unique || index.partial || primary.next().is_some() {
         return Err(KEY_UNSUPPORTED);
@@ -282,7 +457,7 @@ fn declared_key(
     if keys.len() != declared.len() {
         return Err(KEY_UNSUPPORTED);
     }
-    Ok(keys)
+    Ok((keys, indexes))
 }
 
 enum RowRead {
@@ -291,31 +466,37 @@ enum RowRead {
     Exact(Vec<Exact>),
 }
 
-fn read_row(
-    session: &SqliteSession,
-    db: &Connection,
-    draft: &Draft,
-    columns: &[CatalogColumn],
-    key: &[KeyColumn],
-    target: usize,
-    deadline: Instant,
-) -> Result<RowRead> {
-    let names = columns
-        .iter()
-        .map(|column| format!("\"t\".{}", quote(&column.info.name)))
-        .collect::<Vec<_>>();
-    let terms = key
+fn key_terms(shape: &Shape, start_slot: usize) -> Vec<String> {
+    shape
+        .key
         .iter()
         .enumerate()
         .map(|(i, part)| {
             format!(
-                "{} COLLATE {} = ?{}",
-                names[part.column],
+                "\"t\".{} COLLATE {} = ?{}",
+                quote(&shape.columns[part.column].info.name),
                 part.collate,
-                i + 1
+                i + start_slot
             )
         })
+        .collect()
+}
+
+fn read_row(
+    session: &SqliteSession,
+    db: &Connection,
+    draft: &Draft,
+    shape: &Shape,
+    expected: &Exact,
+    deadline: Instant,
+) -> Result<RowRead> {
+    let columns = &shape.columns;
+    let key = &shape.key;
+    let names = columns
+        .iter()
+        .map(|column| format!("\"t\".{}", quote(&column.info.name)))
         .collect::<Vec<_>>();
+    let terms = key_terms(shape, 1);
     let sql = format!(
         "SELECT {} FROM main.{} AS \"t\" WHERE {} LIMIT 2",
         names.join(", "),
@@ -344,7 +525,7 @@ fn read_row(
         }
     }
     // Do not retain other cells if the expected old value is already stale.
-    if !exact_match(row.get_ref(target)?, draft.expected.as_ref()) {
+    if !exact_match(row.get_ref(shape.target)?, expected.as_ref()) {
         return Ok(RowRead::Unexpected);
     }
     let mut budget = MAX_ROW_BYTES;

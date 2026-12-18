@@ -1,5 +1,7 @@
 //! Read-only review of a proposed change to one explicitly selected SQLite
 //! cell. No data definition, user SQL, execution or durable confirmation token.
+#[cfg(target_os = "linux")]
+pub mod scratch;
 mod snapshot;
 
 use crate::strict_read_only::{self as strict, Reader, Source};
@@ -209,10 +211,19 @@ impl Review {
         path: impl AsRef<Path>,
         draft: Draft,
     ) -> std::result::Result<Self, strict::Error> {
+        Self::inspect_on(path.as_ref(), draft, false)
+    }
+
+    fn inspect_on(
+        path: &Path,
+        draft: Draft,
+        for_scratch: bool,
+    ) -> std::result::Result<Self, strict::Error> {
         let deadline = Instant::now() + snapshot::DEADLINE;
         let selected = std::path::absolute(path).map_err(|_| strict::Error::InvalidSource)?;
         let reader = open_selected(&selected)?;
-        let before = reader.read(|db| snapshot::capture(db, &draft, None, deadline))?;
+        let before =
+            reader.read(|db| snapshot::capture(db, &draft, None, deadline, for_scratch))?;
         if !reader.source().still_selected(&selected) {
             return Err(strict::Error::Changed);
         }
@@ -258,7 +269,8 @@ impl Review {
         {
             return Err(strict::Error::Changed);
         }
-        reader.read(|db| snapshot::capture(db, &self.draft, Some(&self.before), deadline))?;
+        reader
+            .read(|db| snapshot::capture(db, &self.draft, Some(&self.before), deadline, false))?;
         if !reader.source().still_selected(&self.selected) {
             return Err(strict::Error::Changed);
         }

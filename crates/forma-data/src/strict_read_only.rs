@@ -181,7 +181,7 @@ pub(crate) struct Source {
     stamp: Stamp,
 }
 impl Source {
-    fn check(selected: &Path) -> Result<Self, Error> {
+    pub(crate) fn check(selected: &Path) -> Result<Self, Error> {
         let selected_meta = fs::symlink_metadata(selected).map_err(|_| Error::InvalidSource)?;
         if !selected_meta.is_file() {
             return Err(Error::InvalidSource);
@@ -214,6 +214,16 @@ impl Source {
         source.confirm()?;
         Ok(source)
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn file(&self) -> &cap_std::fs::File {
+        &self.file
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn len(&self) -> u64 {
+        self.stamp.length
+    }
+
     pub(crate) fn still_selected(&self, selected: &Path) -> bool {
         // Check the user-selected spelling as well as the resolved path.
         Stamp::path(selected).ok().as_ref() == Some(&self.stamp)
@@ -233,7 +243,7 @@ impl Source {
         }
         Ok(())
     }
-    fn confirm(&self) -> Result<(), Error> {
+    pub(crate) fn confirm(&self) -> Result<(), Error> {
         if Stamp::handle(&self.file).ok().as_ref() != Some(&self.stamp)
             || Stamp::path(&self.path).ok().as_ref() != Some(&self.stamp)
             || self.no_companions().is_err()

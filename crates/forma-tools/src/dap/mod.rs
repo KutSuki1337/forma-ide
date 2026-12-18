@@ -8,11 +8,13 @@
 mod cli;
 mod frame;
 mod session;
+mod threads;
 mod transport;
 
 pub use cli::cli;
 pub use frame::{FrameDecoder, FramedReader, FramedWriter, MAX_FRAME};
 pub use session::{DebugOutput, OutputChannel};
+pub use threads::PausedThreads;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,7 @@ use serde_json::{json, Value};
 
 use frame::invalid;
 use session::Session;
+use threads::Pause;
 use transport::Transport;
 
 /// Runtime adapter reviewed and exercised by the first native Linux gate.
@@ -119,12 +122,20 @@ pub struct Variable {
 pub struct PythonSession {
     session: Session,
     breakpoints: Vec<Breakpoint>,
-    stopped: bool,
+    pause: Option<Pause>,
     terminate_supported: bool,
 }
 
 impl PythonSession {
     pub fn launch(spec: &PythonLaunch) -> io::Result<Self> {
+        Self::launch_inner(spec, true)
+    }
+
+    fn launch_quiet(spec: &PythonLaunch) -> io::Result<Self> {
+        Self::launch_inner(spec, false)
+    }
+
+    fn launch_inner(spec: &PythonLaunch, capture_output: bool) -> io::Result<Self> {
         if spec.timeout < Duration::from_millis(100) || spec.timeout > Duration::from_secs(60) {
             return Err(input("debug timeout must be between 100 ms and 60 s"));
         }
@@ -153,7 +164,7 @@ impl PythonSession {
             &adapter,
             spec.timeout.min(Duration::from_secs(3)),
         )?;
-        let mut session = Session::new(adapter_boot, spec.timeout);
+        let mut session = Session::new(adapter_boot, spec.timeout, capture_output);
         let caps = session.call(
             "initialize",
             json!({
@@ -207,7 +218,7 @@ impl PythonSession {
         Ok(Self {
             session,
             breakpoints,
-            stopped: false,
+            pause: None,
             terminate_supported,
         })
     }
@@ -217,16 +228,66 @@ impl PythonSession {
     }
 
     pub fn wait_for_stop(&mut self) -> io::Result<Stop> {
-        if self.stopped {
+        if self
+            .pause
+            .is_some_and(|pause| self.session.is_current(pause.generation))
+        {
             return Err(input("continue the current stop before waiting again"));
         }
-        let body = self.session.event("stopped")?;
+        self.pause = None;
+        let (body, generation) = self.session.stop_event()?;
+        let all_threads_stopped = match body.get("allThreadsStopped") {
+            None => None,
+            Some(Value::Bool(value)) => Some(*value),
+            _ => return Err(invalid("invalid all-threads-stopped indicator")),
+        };
         let stop: Stop = decode(body)?;
         if stop.thread_id <= 0 {
             return Err(invalid("invalid stopped thread ID"));
         }
-        self.stopped = true;
+        self.pause = Some(Pause {
+            generation,
+            stopped_thread_id: stop.thread_id,
+            all_threads_stopped,
+        });
         Ok(stop)
+    }
+
+    /// Read bounded numeric IDs from the current observed pause, not thread
+    /// names, source, variable data or anything inferred from a missing flag.
+    /// An error during an initiated inspection closes the owned session.
+    pub fn paused_threads(&mut self) -> io::Result<PausedThreads> {
+        let pause = self.require_stopped()?;
+        let result = (|| {
+            self.session.observe_buffered()?;
+            self.check_pause(pause)?;
+            let body = self.session.call("threads", json!({}))?;
+            self.session.observe_buffered()?;
+            self.check_pause(pause)?;
+            threads::project(&body, pause)
+        })();
+        match result {
+            Ok(inventory) => Ok(inventory),
+            Err(error) => {
+                self.pause = None;
+                if self.session.abort().is_err() {
+                    Err(io::Error::new(
+                        error.kind(),
+                        "debug thread inspection failed; debuggee cleanup was not confirmed",
+                    ))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    fn check_pause(&self, pause: Pause) -> io::Result<()> {
+        if self.session.is_current(pause.generation) {
+            Ok(())
+        } else {
+            Err(invalid("debuggee changed state during thread inspection"))
+        }
     }
 
     pub fn stack_trace(&mut self, thread_id: i64) -> io::Result<Vec<StackFrame>> {
@@ -260,12 +321,15 @@ impl PythonSession {
         self.require_stopped()?;
         self.session
             .call("continue", json!({"threadId":thread_id}))?;
-        self.stopped = false;
+        self.pause = None;
         Ok(())
     }
 
     pub fn wait_for_exit(&mut self) -> io::Result<Option<i32>> {
-        if self.stopped {
+        if self
+            .pause
+            .is_some_and(|pause| self.session.is_current(pause.generation))
+        {
             return Err(input("continue or terminate the paused debuggee"));
         }
         self.session.wait_for_exit()
@@ -293,12 +357,10 @@ impl PythonSession {
         self.session.disconnect()
     }
 
-    fn require_stopped(&self) -> io::Result<()> {
-        if self.stopped && !self.session.terminated {
-            Ok(())
-        } else {
-            Err(input("debuggee is not paused"))
-        }
+    fn require_stopped(&self) -> io::Result<Pause> {
+        self.pause
+            .filter(|pause| self.session.is_current(pause.generation))
+            .ok_or_else(|| input("debuggee is not paused"))
     }
 }
 

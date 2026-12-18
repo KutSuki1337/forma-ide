@@ -29,22 +29,31 @@ struct Pending {
     command: &'static str,
 }
 
+struct Event {
+    name: String,
+    body: Value,
+    execution_generation: u64,
+}
+
 pub(super) struct Session {
     transport: Transport,
     deadline: Duration,
     next_seq: u64,
     outstanding: Vec<Pending>,
     answers: BTreeMap<u64, Value>,
-    events: VecDeque<(String, Value)>,
+    events: VecDeque<Event>,
+    execution_generation: u64,
+    capture_output: bool,
     output: VecDeque<DebugOutput>,
     output_bytes: usize,
     dropped_output: usize,
     pub(super) terminated: bool,
+    exited: bool,
     pub(super) exit_code: Option<i32>,
 }
 
 impl Session {
-    pub(super) fn new(transport: Transport, deadline: Duration) -> Self {
+    pub(super) fn new(transport: Transport, deadline: Duration, capture_output: bool) -> Self {
         Self {
             transport,
             deadline,
@@ -52,10 +61,13 @@ impl Session {
             outstanding: Vec::new(),
             answers: BTreeMap::new(),
             events: VecDeque::new(),
+            execution_generation: 0,
+            capture_output,
             output: VecDeque::new(),
             output_bytes: 0,
             dropped_output: 0,
             terminated: false,
+            exited: false,
             exit_code: None,
         }
     }
@@ -89,7 +101,7 @@ impl Session {
     pub(super) fn response(&mut self, id: u64) -> io::Result<Value> {
         let end = Instant::now() + self.deadline;
         loop {
-            if let Some(value) = self.answers.remove(&id) {
+            if let Some(mut value) = self.answers.remove(&id) {
                 let found = self
                     .outstanding
                     .iter()
@@ -97,7 +109,10 @@ impl Session {
                     .ok_or_else(|| invalid("unmatched debug adapter response"))?;
                 let pending = self.outstanding.swap_remove(found);
                 if value["success"] == true {
-                    return Ok(value.get("body").cloned().unwrap_or(Value::Null));
+                    return Ok(value
+                        .get_mut("body")
+                        .map(Value::take)
+                        .unwrap_or(Value::Null));
                 }
                 // Messages can echo arguments, variables, or environment on
                 // errors. Never print or retain a raw adapter diagnostic.
@@ -116,11 +131,27 @@ impl Session {
     }
 
     pub(super) fn event(&mut self, name: &'static str) -> io::Result<Value> {
+        Ok(self.event_until(name, Instant::now() + self.deadline)?.body)
+    }
+
+    pub(super) fn stop_event(&mut self) -> io::Result<(Value, u64)> {
         let end = Instant::now() + self.deadline;
         loop {
-            if let Some(i) = self.events.iter().position(|(key, _)| key == name) {
-                let (_, body) = self.events.remove(i).expect("position exists");
-                return Ok(body);
+            let stop = self.event_until("stopped", end)?;
+            if self.is_current(stop.execution_generation) {
+                return Ok((stop.body, stop.execution_generation));
+            }
+        }
+    }
+
+    pub(super) fn is_current(&self, generation: u64) -> bool {
+        !self.terminated && !self.exited && self.execution_generation == generation
+    }
+
+    fn event_until(&mut self, name: &'static str, end: Instant) -> io::Result<Event> {
+        loop {
+            if let Some(i) = self.events.iter().position(|event| event.name == name) {
+                return Ok(self.events.remove(i).expect("position exists"));
             }
             if self.terminated {
                 return Err(io::Error::new(
@@ -130,6 +161,36 @@ impl Session {
             }
             self.handle(end)?;
         }
+    }
+
+    /// Process already-received messages as well as messages observed before
+    /// a response. Never block waiting for a later event to prove liveness.
+    pub(super) fn observe_buffered(&mut self) -> io::Result<()> {
+        let end = Instant::now() + self.deadline;
+        for count in 0..=MAX_EVENT_COUNT {
+            let Some(frame) = self.transport.buffered()? else {
+                return Ok(());
+            };
+            if count == MAX_EVENT_COUNT {
+                return Err(invalid("debug adapter buffered message limit exceeded"));
+            }
+            self.handle_frame(frame, end)?;
+        }
+        unreachable!()
+    }
+
+    /// A failed in-flight read leaves no reusable paused state or transcript.
+    /// Closing stdio asks the pinned adapter to terminate its launched child;
+    /// the transport bounds cleanup even if the adapter fails to cooperate.
+    pub(super) fn abort(&mut self) -> io::Result<()> {
+        self.terminated = true;
+        self.outstanding.clear();
+        self.answers.clear();
+        self.events.clear();
+        self.output.clear();
+        self.output_bytes = 0;
+        self.dropped_output = 0;
+        self.transport.shutdown()
     }
 
     pub(super) fn wait_for_exit(&mut self) -> io::Result<Option<i32>> {
@@ -157,6 +218,10 @@ impl Session {
 
     fn handle(&mut self, deadline: Instant) -> io::Result<()> {
         let msg = self.transport.next(deadline)?;
+        self.handle_frame(msg, deadline)
+    }
+
+    fn handle_frame(&mut self, msg: Value, deadline: Instant) -> io::Result<()> {
         if msg["seq"].as_u64().is_none() {
             return Err(invalid("debug adapter message has no sequence"));
         }
@@ -180,6 +245,12 @@ impl Session {
                 let name = msg["event"]
                     .as_str()
                     .ok_or_else(|| invalid("debug adapter event has no name"))?;
+                if matches!(name, "stopped" | "continued" | "exited" | "terminated") {
+                    self.execution_generation = self
+                        .execution_generation
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("debug execution generation exhausted"))?;
+                }
                 match name {
                     "initialized" | "stopped" | "terminated" => {
                         if self.events.len() >= MAX_EVENT_COUNT {
@@ -188,12 +259,14 @@ impl Session {
                         if name == "terminated" {
                             self.terminated = true;
                         }
-                        self.events.push_back((
-                            name.to_owned(),
-                            msg.get("body").cloned().unwrap_or(Value::Null),
-                        ));
+                        self.events.push_back(Event {
+                            name: name.to_owned(),
+                            body: msg.get("body").cloned().unwrap_or(Value::Null),
+                            execution_generation: self.execution_generation,
+                        });
                     }
                     "exited" => {
+                        self.exited = true;
                         self.exit_code = msg["body"]["exitCode"]
                             .as_i64()
                             .and_then(|code| i32::try_from(code).ok());
@@ -225,6 +298,9 @@ impl Session {
     }
 
     fn save_output(&mut self, body: &Value) {
+        if !self.capture_output {
+            return;
+        }
         let channel = match body["category"].as_str() {
             Some("stdout") => OutputChannel::Stdout,
             Some("stderr") => OutputChannel::Stderr,

@@ -15,6 +15,7 @@ pub(super) enum Mode {
     Read = 1,
     Write = 2,
     Catalog = 3,
+    SingleCell = 4,
 }
 
 /// The only prepare-time pragmas the internal catalog reader may use. They
@@ -57,7 +58,13 @@ impl CatalogPragma {
     }
 }
 
+struct CellTarget {
+    table: String,
+    column: String,
+}
+
 pub(super) struct Gate {
+    cell_target: Option<CellTarget>,
     mode: AtomicU8,
     remaining: AtomicU32,
     origin: Instant,
@@ -66,7 +73,30 @@ pub(super) struct Gate {
 
 impl Gate {
     pub(super) fn install(conn: &mut Connection) -> rusqlite::Result<Arc<Self>> {
+        Self::install_inner(conn, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn install_for_scratch_cell(
+        conn: &mut Connection,
+        table: &str,
+        column: &str,
+    ) -> rusqlite::Result<Arc<Self>> {
+        Self::install_inner(
+            conn,
+            Some(CellTarget {
+                table: table.into(),
+                column: column.into(),
+            }),
+        )
+    }
+
+    fn install_inner(
+        conn: &mut Connection,
+        cell_target: Option<CellTarget>,
+    ) -> rusqlite::Result<Arc<Self>> {
         let gate = Arc::new(Self {
+            cell_target,
             mode: AtomicU8::new(HOST),
             remaining: AtomicU32::new(0),
             origin: Instant::now(),
@@ -123,6 +153,24 @@ impl Gate {
         let mode = self.mode.load(Relaxed);
         if mode == HOST {
             return Authorization::Allow;
+        }
+        if mode == Mode::SingleCell as u8 {
+            let Some(target) = &self.cell_target else {
+                return Authorization::Deny;
+            };
+            if ctx.database_name != Some("main") || ctx.accessor.is_some() {
+                return Authorization::Deny;
+            }
+            return match ctx.action {
+                Read { table_name, .. } if table_name == target.table => Authorization::Allow,
+                Update {
+                    table_name,
+                    column_name,
+                } if table_name == target.table && column_name == target.column => {
+                    Authorization::Allow
+                }
+                _ => Authorization::Deny,
+            };
         }
         if mode == Mode::Catalog as u8 {
             return match ctx.action {
