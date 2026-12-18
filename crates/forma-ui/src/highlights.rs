@@ -110,12 +110,18 @@ fn worker_at(executable: &Path) -> Option<PathBuf> {
 fn installed() -> Option<PathBuf> {
     worker_at(&std::env::current_exe().ok()?)
 }
-fn execute(
+#[derive(Clone, Copy)]
+enum Query {
+    Highlight,
+    Symbols,
+}
+fn response(
+    mode: Query,
     doc: &Document,
     language: Language,
     worker: &Path,
     current: impl Fn() -> bool,
-) -> Option<Lexical> {
+) -> Option<(String, Vec<u8>)> {
     if !current() || doc.len_bytes() > MAX_INPUT_BYTES as u64 {
         return None;
     }
@@ -124,7 +130,13 @@ fn execute(
         return None;
     }
     let spec = CommandSpec::new(worker)
-        .args(["highlight-stdin", language.arg()])
+        .args([
+            match mode {
+                Query::Highlight => "highlight-stdin",
+                Query::Symbols => "analyze-stdin",
+            },
+            language.arg(),
+        ])
         .cwd(worker.parent()?)
         .stdin_bytes(text.as_bytes())
         .ok()?
@@ -157,7 +169,24 @@ fn execute(
     {
         return None;
     }
-    Lexical::parse_json(language, &text, &result.stdout).ok()
+    Some((text, result.stdout))
+}
+fn execute(
+    doc: &Document,
+    language: Language,
+    worker: &Path,
+    current: impl Fn() -> bool,
+) -> Option<Lexical> {
+    let (text, bytes) = response(Query::Highlight, doc, language, worker, current)?;
+    Lexical::parse_json(language, &text, &bytes).ok()
+}
+pub(super) fn analyze_symbols(
+    doc: &Document,
+    language: Language,
+    current: impl Fn() -> bool,
+) -> Option<(String, Vec<u8>)> {
+    let worker = installed()?;
+    response(Query::Symbols, doc, language, &worker, current)
 }
 fn drive(shared: Arc<Shared>, notify: Notify) {
     let worker = installed();

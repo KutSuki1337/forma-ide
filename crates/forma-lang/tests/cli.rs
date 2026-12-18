@@ -173,3 +173,77 @@ fn lexical_worker_protocol_from_stdin_and_mixed_eol_file_matches_normalized_byte
     );
     assert_eq!(fs::read(path).unwrap(), raw);
 }
+
+#[test]
+fn file_and_stdin_folds_share_protocol_and_mixed_eol_utf16_coordinates() {
+    use forma_text::Document;
+    for (name, lang, le) in [("folds.rs", "rust", true), ("folds.py", "python", false)] {
+        let doc = Document::from_bytes(&fs::read(sample(name)).unwrap()).unwrap();
+        let normal = doc.text().trim_end_matches('\n').to_owned();
+        let mut disk = String::new();
+        for (i, line) in normal.split_inclusive('\n').enumerate() {
+            if let Some(line) = line.strip_suffix('\n') {
+                disk.push_str(line);
+                disk.push_str(["\r\n", "\r", "\n"][i % 3]);
+            } else {
+                disk.push_str(line);
+            }
+        }
+        let mut raw = if le {
+            vec![0xff, 0xfe]
+        } else {
+            vec![0xfe, 0xff]
+        };
+        for word in disk.encode_utf16() {
+            raw.extend(if le {
+                word.to_le_bytes()
+            } else {
+                word.to_be_bytes()
+            });
+        }
+        let temp = Tmp::new();
+        let path = temp.0.join(name);
+        fs::write(&path, &raw).unwrap();
+        let disk_result = json(out(&["folds".as_ref(), path.as_os_str()]));
+        let mut child = cmd()
+            .args(["folds-stdin", lang])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(normal.as_bytes())
+            .unwrap();
+        let stdin_result = json(child.wait_with_output().unwrap());
+        assert_eq!(disk_result, stdin_result);
+        assert_eq!(stdin_result["schema_version"], 1);
+        assert_eq!(stdin_result["source_bytes"], normal.len());
+        assert_eq!(
+            stdin_result["coordinate_system"],
+            "normalized-utf8-bytes;half-open;one-based-inclusive-lines"
+        );
+        assert_eq!(stdin_result["complete"], true);
+        assert!(stdin_result["ranges"].as_array().unwrap().len() > 6);
+        assert_eq!(fs::read(path).unwrap(), raw);
+    }
+}
+
+#[test]
+fn fold_worker_will_not_run_python_even_when_the_lexical_scan_is_partial() {
+    let dir = Tmp::new();
+    let path = dir.0.join("fold.py");
+    let payload =
+        "def real():\n    open('must_not_exist','w').close()\nnever = None\nraw = \"\"\"unclosed";
+    fs::write(&path, payload).unwrap();
+    let mut p = cmd();
+    p.current_dir(&dir.0).arg("folds").arg(&path);
+    let answer = json(p.output().unwrap());
+    assert_eq!(answer["complete"], false);
+    assert_eq!(answer["diagnostics"][0]["code"], "PY-FOLD-LEXICAL");
+    assert_eq!(answer["ranges"].as_array().unwrap().len(), 1);
+    assert!(!dir.0.join("must_not_exist").exists());
+    assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
+}

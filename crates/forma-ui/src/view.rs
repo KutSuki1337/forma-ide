@@ -1,3 +1,5 @@
+#[path = "view_symbols.rs"]
+mod symbol_view;
 #[path = "view_tasks.rs"]
 mod tool_pane;
 use crate::{
@@ -341,6 +343,7 @@ fn rect_rule(s: &mut Scene, r: Rect, c: Ink) {
 }
 #[derive(Clone, Copy)]
 pub struct Workspace<'a> {
+    pub picker: Option<&'a crate::symbols::Picker>,
     pub paint: crate::highlights::Paint<'a>,
     pub tabs: &'a crate::tabs::Strip,
     pub tasks: &'a crate::tasks::Tasks,
@@ -1393,10 +1396,16 @@ fn overlay_view(
                 });
             }
         }
+        Overlay::Prompt(Prompt::Symbols, field) => {
+            if let Some(picker) = workspace.picker {
+                symbol_view::show(f, t, m, picker, field, i, dt);
+            }
+        }
         Overlay::Prompt(p, field) => {
             let popup = Rect::new(left, top, w, 145.);
             f.scene.border(popup, 10., 1., EDGE, MODAL);
             let c = match p {
+                Prompt::Symbols => Cmd::Symbols,
                 Prompt::Program | Prompt::Arguments | Prompt::WorkingDir => Cmd::RunTask,
                 Prompt::Manifest | Prompt::Cargo => Cmd::TestTask,
                 Prompt::Open => Cmd::Open,

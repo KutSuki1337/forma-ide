@@ -79,11 +79,11 @@ pub struct TableInfo {
     pub has_triggers: bool,
     pub columns: Vec<ColumnInfo>,
 }
-struct TableSpec {
-    info: TableInfo,
-    table: String,
-    columns: String,
-    locator: &'static str,
+pub(crate) struct TableSpec {
+    pub(crate) info: TableInfo,
+    pub(crate) table: String,
+    pub(crate) columns: String,
+    pub(crate) locator: &'static str,
 }
 
 impl SqliteSession {
@@ -167,7 +167,7 @@ fn rollback(tx: Transaction<'_>, cause: Error) -> Error {
 }
 
 impl TableSpec {
-    fn load(db: &Connection, name: &str) -> Result<Self> {
+    pub(crate) fn load(db: &Connection, name: &str) -> Result<Self> {
         if name.is_empty()
             || name.len() > MAX_NAME
             || name.as_bytes().contains(&0)

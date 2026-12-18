@@ -9,6 +9,7 @@ mod model;
 mod render;
 mod scene;
 mod shell;
+mod symbols;
 mod tabs;
 mod tasks;
 mod text;

@@ -9,13 +9,15 @@ use std::process::ExitCode;
 
 #[path = "forma-db/backup_cli.rs"]
 mod backup_cli;
+#[path = "forma-db/browse_cli.rs"]
+mod browse_cli;
 #[path = "forma-db/migration.rs"]
 mod migration;
 #[path = "forma-db/transfer.rs"]
 mod transfer;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "forma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\nforma-db <database> table-info TABLE\nforma-db <database> export-typed TABLE NEW_CSV\nforma-db <database> import-typed TABLE CSV\nforma-db <target> compare-schema|plan-schema|validate-schema|apply-schema <reference-db>\nforma-db <source> backup|restore <new-db> [--max-bytes N] [--timeout-ms N]\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB).\n\nTyped CSV preserves SQLite storage classes in versioned, checksummed CSV (not spreadsheet CSV). Export does not overwrite; import appends to a matching eligible table in one transaction.\n\nSchema: compare or plan without writing; validate runs and rolls back; apply requires interactive approval and never drops, renames or overwrites.\n\nBackup/restore: verified standalone SQLite snapshot with committed WAL data, no overwrite and no source changes. Maximum 128 MiB / 30 seconds; Ctrl+C cancels.";
+const USAGE: &str = "forma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\nforma-db <database> table-info TABLE\nforma-db <database> export-typed TABLE NEW_CSV\nforma-db <database> import-typed TABLE CSV\nforma-db <target> compare-schema|plan-schema|validate-schema|apply-schema <reference-db>\nforma-db <source> backup|restore <new-db> [--max-bytes N] [--timeout-ms N]\nforma-db <database> browse TABLE [--limit N] [--after CURSOR]\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB).\n\nTyped CSV preserves SQLite storage classes in versioned, checksummed CSV (not spreadsheet CSV). Export does not overwrite; import appends to a matching eligible table in one transaction.\n\nSchema: compare or plan without writing; validate runs and rolls back; apply requires interactive approval and never drops, renames or overwrites.\n\nBackup/restore: verified standalone SQLite snapshot with committed WAL data, no overwrite and no source changes. Maximum 128 MiB / 30 seconds; Ctrl+C cancels.\n\nBrowse: one bounded, read-only JSON page of typed values. Pass next_cursor to continue on the same table; oversized cell payloads are explicit omissions.";
 
 fn main() -> ExitCode {
     match run() {
@@ -62,6 +64,33 @@ fn run() -> Result<(), Error> {
             } else {
                 print_page(&mut out, SqliteSession::open_read_only(path)?.schema()?)?;
             }
+        }
+        Some("browse") => {
+            let table = args
+                .next()
+                .ok_or("expected exact table name")?
+                .into_string()
+                .map_err(|_| "table name must be UTF-8")?;
+            let mut options = forma_data::table_viewer::Options::default();
+            let mut after = None;
+            while let Some(flag) = args.next() {
+                let value = args
+                    .next()
+                    .ok_or("expected browse option value")?
+                    .into_string()
+                    .map_err(|_| "invalid browse option value")?;
+                match flag.to_str() {
+                    Some("--limit") => {
+                        options.limit = value.parse().map_err(|_| "expected page row limit")?;
+                    }
+                    Some("--after") => {
+                        after = Some(value);
+                    }
+                    _ => return Err("unknown browse option".into()),
+                }
+            }
+            options.after = after.as_deref();
+            browse_cli::run(&path, &table, options, &mut out)?;
         }
         Some(name @ ("backup" | "restore")) => {
             let dest = PathBuf::from(args.next().ok_or("expected new database filename")?);

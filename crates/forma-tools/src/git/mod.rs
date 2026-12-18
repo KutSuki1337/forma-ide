@@ -5,10 +5,13 @@
 //! interprets the trusted repository's ordinary object/configuration format.
 
 mod cli;
+mod commit;
 mod index;
 mod parse;
+mod secrets;
 
 pub use cli::cli;
+pub use commit::{CommitPreview, CommitReceipt};
 pub use index::IndexChange;
 
 use std::collections::BTreeSet;
@@ -258,13 +261,12 @@ impl GitRepo {
     }
 
     fn base_pathnames(&self) -> CommandSpec {
-        CommandSpec::new(&self.executable)
+        self.base_config(true)
+    }
+
+    fn base_config(&self, isolated_config: bool) -> CommandSpec {
+        let command = CommandSpec::new(&self.executable)
             .cwd(&self.command_dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                if cfg!(windows) { "NUL" } else { "/dev/null" },
-            )
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ALLOW_PROTOCOL", "")
@@ -299,7 +301,15 @@ impl GitRepo {
                 "core.quotepath=false",
             ])
             .timeout(GIT_TIMEOUT)
-            .capture_limit(MAX_CAPTURE_BYTES)
+            .capture_limit(MAX_CAPTURE_BYTES);
+        if isolated_config {
+            command.env("GIT_CONFIG_NOSYSTEM", "1").env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+        } else {
+            command
+        }
     }
 
     fn require_modern_git(&self) -> io::Result<()> {

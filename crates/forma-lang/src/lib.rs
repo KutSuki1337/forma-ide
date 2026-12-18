@@ -1,6 +1,7 @@
 //! Offline per-buffer syntax and source declaration indexing. No project
 //! imports, code execution, macro expansion, LSP or type inference.
 #![forbid(unsafe_code)]
+pub mod folds;
 pub mod highlight;
 mod python;
 mod rust;
@@ -45,6 +46,7 @@ pub const LANGUAGES: &[LanguageInfo] = &[
             "qualified-name-lookup",
             "identifier-ranges",
             "lexical-highlight",
+            "lexical-folding",
         ],
         limitations: &[
             "no-expansion",
@@ -63,6 +65,7 @@ pub const LANGUAGES: &[LanguageInfo] = &[
             "qualified-name-lookup",
             "identifier-ranges",
             "lexical-highlight",
+            "lexical-folding",
         ],
         limitations: &[
             "no-import-resolution",

@@ -49,6 +49,8 @@ impl Lang {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
+    Symbols,
+    SymbolRow(usize),
     New,
     Open,
     Save,
@@ -138,6 +140,12 @@ impl Cmd {
             ByteGoto => l.t("Go to byte offset", "К смещению", "转到字节偏移"),
             BytePrev => l.t("Previous page", "Предыдущая страница", "上一页"),
             ByteNext => l.t("Next page", "Следующая страница", "下一页"),
+            Symbols => l.t(
+                "Go to document symbol…",
+                "К объявлению в файле…",
+                "转到文档符号…",
+            ),
+            SymbolRow(_) => "",
             TaskPanel => l.t(
                 "Run & Tests panel",
                 "Панель запуска и тестов",
@@ -161,6 +169,8 @@ impl Cmd {
         use Cmd::*;
         let mac = cfg!(target_os = "macos");
         match (self, mac) {
+            (Symbols, true) => "⇧ ⌘ O",
+            (Symbols, false) => "Ctrl+Shift+O",
             (TaskPanel, true) => "⇧ ⌘ R",
             (TaskPanel, false) => "Ctrl+Shift+R",
             (RunTask, _) => "Ctrl+F5",
@@ -221,14 +231,14 @@ impl Menu {
         use Cmd::*;
         match self {
             Self::File => &[New, Open, Save, SaveAs, CloseCurrent, Close],
-            Self::Edit => &[Undo, Redo, Find],
+            Self::Edit => &[Undo, Redo, Find, Symbols],
             Self::View => &[
                 Sidebar, TaskPanel, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
             ],
             Self::All => &[
-                Open, New, Save, SaveAs, Find, TaskPanel, RunTask, TestTask, StopTask, CopyTask,
-                ClearTask, TaskUp, TaskDown, ByteGoto, Undo, Redo, Sidebar, ZoomIn, ZoomOut,
-                ZoomReset, Language, Motion,
+                Open, New, Save, SaveAs, Find, Symbols, TaskPanel, RunTask, TestTask, StopTask,
+                CopyTask, ClearTask, TaskUp, TaskDown, ByteGoto, Undo, Redo, Sidebar, ZoomIn,
+                ZoomOut, ZoomReset, Language, Motion,
             ],
         }
     }
@@ -242,6 +252,7 @@ pub enum Next {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Prompt {
+    Symbols,
     Program,
     Arguments,
     WorkingDir,
@@ -555,10 +566,17 @@ impl Model {
         }
         let before = self.selection();
         let r = self.range();
+        // A whole-document replacement creates a new coordinate space. Do
+        // not leave a small new buffer scrolled past all of its leading text.
+        let replaced_entire_buffer = r.start == 0 && r.end != 0 && r.end == self.doc.len_bytes();
         let delta =
             s.len() as u64 - s.as_bytes().windows(2).filter(|v| *v == b"\r\n").count() as u64;
         match self.doc.replace(r.clone(), s) {
             Ok(()) => {
+                if replaced_entire_buffer {
+                    self.first_col = 0;
+                    self.first_row = 0;
+                }
                 self.select_to(r.start + delta, false);
                 let after = self.selection();
                 if self.undo.len() >= 256 {
@@ -718,5 +736,26 @@ impl Model {
             Cmd::Open | Cmd::Save | Cmd::SaveAs | Cmd::New | Cmd::OpenFile(_) => !self.busy,
             _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+    #[test]
+    fn full_replacement_does_not_hide_a_short_new_buffer() {
+        let mut m = Model::new();
+        m.insert(&"1234567890".repeat(60));
+        m.first_col = 548;
+        m.first_row = 8;
+        m.select_to(0, false);
+        m.select_to(m.doc.len_bytes(), true);
+        m.insert("short");
+        assert_eq!((m.first_row, m.first_col), (0, 0));
+        assert_eq!(m.pos(), (0, 5));
+        m.first_col = 3;
+        m.select_to(4, false);
+        m.insert("!");
+        assert_eq!(m.first_col, 3);
     }
 }

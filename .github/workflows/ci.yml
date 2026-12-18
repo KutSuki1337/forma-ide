@@ -99,6 +99,20 @@ jobs:
         id: release
         run: cargo build --locked --workspace --release
 
+      - name: Validate unsigned Windows portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: python scripts/package_portable.py (Join-Path $env:RUNNER_TEMP 'forma-portable.zip') --smoke
+
+      - name: Validate unsigned macOS application ZIP
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: python3 scripts/package_portable.py "$RUNNER_TEMP/forma-portable.zip" --smoke
+
       # Test scratch is removed with the isolated runner. Do not upload
       # screenshots, JSON reports or test logs or echo their contents.
       - name: Linux sparse-file CLI acceptance smoke (10, 100, 101 GiB logical)

@@ -1,5 +1,6 @@
 use crate::bytes::{self, Grid, Page};
 use crate::highlights::{self, Hub};
+use crate::symbols::{self, Picker};
 use crate::tabs::{Strip, TabId, Tabs};
 use crate::tasks::{self, Tasks};
 use crate::{
@@ -43,6 +44,7 @@ struct Saved {
     warning: Option<String>,
 }
 enum Complete {
+    Symbols(symbols::Reply),
     Highlight(highlights::Reply),
     Page(Result<Page, String>),
     Open(Result<Loaded, String>),
@@ -157,6 +159,7 @@ pub fn snapshot(
         view::Workspace {
             tabs: &Strip::single(&m),
             tasks: &Tasks::default(),
+            picker: None,
             paint: highlights::Paint {
                 lexical: lexical.as_ref(),
                 state,
@@ -208,7 +211,11 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let highlighter = Hub::new(move |result| {
         let _ = event_proxy.send_event(Complete::Highlight(result));
     });
-    let mut app = Shell::new(tx, path, highlighter);
+    let symbol_proxy = events.create_proxy();
+    let picker = Picker::new(move |result| {
+        let _ = symbol_proxy.send_event(Complete::Symbols(result));
+    });
+    let mut app = Shell::new(tx, path, highlighter, picker);
     let result = events.run_app(&mut app);
     let error = app.fatal.take();
     drop(app);
@@ -233,6 +240,7 @@ struct Shell {
     tabs: Tabs,
     tasks: Tasks,
     highlighter: Hub,
+    picker: Picker,
     journal_pending: bool,
     page_pending: bool,
     copy_after_page: bool,
@@ -246,7 +254,12 @@ struct Shell {
     pixel_scroll: f32,
 }
 impl Shell {
-    fn new(jobs: mpsc::SyncSender<Job>, path: Option<PathBuf>, highlighter: Hub) -> Self {
+    fn new(
+        jobs: mpsc::SyncSender<Job>,
+        path: Option<PathBuf>,
+        highlighter: Hub,
+        picker: Picker,
+    ) -> Self {
         Self {
             m: Model::new(),
             t: None,
@@ -259,6 +272,7 @@ impl Shell {
             tabs: Tabs::new(),
             tasks: Tasks::default(),
             highlighter,
+            picker,
             journal_pending: false,
             page_pending: false,
             copy_after_page: false,
@@ -322,6 +336,7 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.picker.close();
         self.highlighter
             .observe(self.tabs.active(), &self.m, Instant::now());
         self.interaction.focus = None;
@@ -545,12 +560,42 @@ impl Shell {
             self.m.overlay = Some(Overlay::Prompt(kind, field));
         }
     }
+    fn sync_picker(&mut self) {
+        if let Some(Overlay::Prompt(Prompt::Symbols, field)) = &self.m.overlay {
+            self.picker.validate_current(self.tabs.active(), &self.m);
+            self.picker.filter(&field.value);
+        } else {
+            self.picker.close();
+        }
+    }
+    fn pick(&mut self, idx: usize) {
+        self.sync_picker();
+        if let Some(r) = self.picker.jump(idx, self.tabs.active(), &self.m) {
+            self.m.select_to(r.end, false);
+            self.m.select_to(r.start, true);
+            self.m.preedit.clear();
+            self.m.overlay = None;
+            self.picker.close();
+            self.interaction.focus = None;
+            let lay = self.layout();
+            let (row, _) = self.m.pos();
+            self.m.first_row = row.saturating_sub((lay.rows(self.m.zoom) / 3) as u64);
+            self.m.first_col = 0;
+            self.m.reveal(lay);
+            self.notify();
+        }
+    }
     fn command(&mut self, c: Cmd, el: &ActiveEventLoop) {
         if !self.m.can(c) || !self.tasks.can(c) {
             return;
         }
         use Cmd::*;
         match c {
+            Symbols => {
+                self.prompt(Prompt::Symbols);
+                self.picker.open(self.tabs.active(), &self.m);
+            }
+            SymbolRow(i) => self.pick(i),
             TaskPanel => {
                 self.tasks.open = !self.tasks.open;
                 self.interaction.focus = None;
@@ -673,6 +718,7 @@ impl Shell {
                 }
             }
             Cancel => {
+                self.picker.close();
                 self.tasks.quiet_draft();
                 self.m.overlay = None;
                 self.m.preedit.clear();
@@ -695,6 +741,11 @@ impl Shell {
                 }
             }
             Submit => {
+                if matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Symbols, _))) {
+                    self.sync_picker();
+                    self.pick(self.picker.selected);
+                    return;
+                }
                 match self.m.overlay.take() {
                     Some(Overlay::Prompt(kind, field)) => {
                         self.m.preedit.clear();
@@ -703,6 +754,7 @@ impl Shell {
                             return;
                         }
                         match kind {
+                            Prompt::Symbols => {}
                             Prompt::Program
                             | Prompt::Arguments
                             | Prompt::WorkingDir
@@ -932,6 +984,7 @@ impl Shell {
                     return;
                 }
                 let c = match key.as_str() {
+                    "o" if shift => Some(Cmd::Symbols),
                     "o" => Some(Cmd::Open),
                     "s" if shift => Some(Cmd::SaveAs),
                     "s" => Some(Cmd::Save),
@@ -953,6 +1006,23 @@ impl Shell {
                 if let Some(c) = c {
                     self.command(c, el);
                 }
+                return;
+            }
+        }
+        if matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Symbols, _))) {
+            self.sync_picker();
+            let n = match k {
+                Key::Named(NamedKey::ArrowUp) => Some(-1),
+                Key::Named(NamedKey::ArrowDown) => Some(1),
+                Key::Named(NamedKey::PageUp) => Some(-6),
+                Key::Named(NamedKey::PageDown) => Some(6),
+                Key::Named(NamedKey::Tab) => Some(if shift { -1 } else { 1 }),
+                _ => None,
+            };
+            if let Some(n) = n {
+                self.picker.step(n);
+                self.interaction.focus = None;
+                self.notify();
                 return;
             }
         }
@@ -1145,6 +1215,7 @@ impl Shell {
         self.notify();
     }
     fn redraw(&mut self, el: &ActiveEventLoop) {
+        self.sync_picker();
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -1159,6 +1230,7 @@ impl Shell {
             view::Workspace {
                 tabs: &self.tabs.strip(&self.m),
                 tasks: &self.tasks,
+                picker: Some(&self.picker),
                 paint: self.highlighter.view(self.tabs.active(), &self.m),
             },
             &mut self.interaction,
@@ -1307,6 +1379,11 @@ impl ApplicationHandler<Complete> for Shell {
                 }
                 self.copy_after_page = false;
             }
+            Complete::Symbols(reply) => {
+                self.sync_picker();
+                self.picker.accept(reply, self.tabs.active(), &self.m);
+                self.sync_picker();
+            }
             Complete::Highlight(r) => {
                 if !self
                     .highlighter
@@ -1388,6 +1465,20 @@ impl ApplicationHandler<Complete> for Shell {
                 button: MouseButton::Left,
                 ..
             } => self.pointer(state, el),
+            WindowEvent::MouseWheel { delta, .. }
+                if matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Symbols, _))) =>
+            {
+                let rows = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 3.,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / (28. * self.scale()),
+                };
+                self.pixel_scroll -= rows;
+                let step = self.pixel_scroll.trunc() as i64;
+                self.pixel_scroll -= step as f32;
+                self.sync_picker();
+                self.picker.step(step);
+                self.notify();
+            }
             WindowEvent::MouseWheel { delta, .. } if self.m.overlay.is_none() => {
                 let (dx, rows) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * 3., y * 3.),
@@ -1438,6 +1529,7 @@ impl ApplicationHandler<Complete> for Shell {
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
+        self.sync_picker();
         if self.highlighter.tick(self.tabs.active(), &self.m, now) {
             self.notify();
         }

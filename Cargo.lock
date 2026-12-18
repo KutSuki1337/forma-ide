@@ -879,6 +879,7 @@ dependencies = [
  "serde_json",
  "softbuffer",
  "tempfile",
+ "unicode-ident",
  "wgpu",
  "winit",
  "x11rb",
