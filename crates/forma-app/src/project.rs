@@ -1,6 +1,7 @@
 pub mod jetbrains_run;
 pub mod vs_solution;
 
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -65,6 +66,10 @@ fn jsonc(raw: &[u8]) -> io::Result<Value> {
         } else if c == b'"' {
             quoted = true;
         } else if c == b','
+            && !matches!(
+                uncomments[..i].iter().rfind(|b| !b.is_ascii_whitespace()),
+                None | Some(b'[' | b'{' | b',' | b':')
+            )
             && matches!(
                 uncomments[i + 1..]
                     .iter()
@@ -164,17 +169,29 @@ pub struct ImportPreview {
     files_changed: usize,
 }
 
-pub fn preview_vscode(path: &Path) -> io::Result<ImportPreview> {
-    if !path.metadata()?.is_file() {
-        return Err(invalid("expected a regular workspace file"));
+fn read_preview_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        // A selected path might have become a FIFO before the file was opened.
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = cap_std::fs::File::open_ambient_with(path, &options, cap_std::ambient_authority())?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("expected a regular project metadata file"));
     }
     let mut data = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_IMPORT + 1)
-        .read_to_end(&mut data)?;
+    file.take(MAX_IMPORT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > MAX_IMPORT {
-        return Err(invalid("workspace preview exceeds 512 KiB"));
+        return Err(invalid("project preview exceeds 512 KiB"));
     }
+    Ok(data)
+}
+
+pub fn preview_vscode(path: &Path) -> io::Result<ImportPreview> {
+    let data = read_preview_file(path)?;
     let root = jsonc(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data))?;
     if !root.is_object() {
         return Err(invalid("expected a workspace or launch object"));
@@ -290,6 +307,9 @@ mod tests {
         );
         assert_eq!(preview["other"], "escaped \" // literal");
         assert!(jsonc(b"{/*").is_err());
+        for invalid in [b"[, ]".as_slice(), b"{,}", b"[1,,]", b"{\"key\":,}"] {
+            assert!(jsonc(invalid).is_err());
+        }
     }
     #[test]
     fn outside_paths_and_variable_values_are_not_returned() {

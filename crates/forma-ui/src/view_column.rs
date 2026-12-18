@@ -246,6 +246,7 @@ mod tests {
         let x = l.code_x();
         let y = l.editor.y + 9.;
         let f = Frame {
+            find_field: None,
             review_max: 0,
             cell_step: 9.,
             byte_cells: Vec::new(),

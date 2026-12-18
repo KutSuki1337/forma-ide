@@ -56,6 +56,10 @@ impl Lang {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
+    FindLiteral,
+    FindRegex,
+    RegexPrevious,
+    RegexNext,
     ColumnGrid,
     ColumnPad,
     AddCaretAbove,
@@ -126,6 +130,10 @@ impl Cmd {
             SaveAs => l.t("Save as", "Сохранить как", "另存为"),
             Undo => l.t("Undo", "Отменить", "撤销"),
             Redo => l.t("Redo", "Повторить", "重做"),
+            FindLiteral => l.t("Literal", "Текст", "字面量"),
+            FindRegex => l.t(".* Regex", ".* Regex", ".* 正则"),
+            RegexPrevious => l.t("Previous", "Назад", "上一个"),
+            RegexNext => l.t("Next", "Вперёд", "下一个"),
             ColumnGrid => l.t(
                 "Column selection grid",
                 "Прямоугольное выделение",
@@ -1003,6 +1011,10 @@ impl Model {
             return self.page.is_some() && !self.busy;
         }
         match c {
+            Cmd::FindLiteral | Cmd::FindRegex | Cmd::RegexPrevious | Cmd::RegexNext => {
+                self.page.is_none()
+                    && matches!(self.overlay, Some(Overlay::Prompt(Prompt::Find, _)))
+            }
             Cmd::ColumnGrid => self.page.is_none() && !self.busy,
             Cmd::ColumnPad => self.block.is_some(),
             Cmd::Fold | Cmd::Unfold | Cmd::FoldRow(_) if self.block.is_some() => false,

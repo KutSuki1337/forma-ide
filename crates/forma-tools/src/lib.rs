@@ -11,6 +11,7 @@
 pub mod cargo_tests;
 pub mod dap;
 pub mod git;
+pub mod python_tests;
 pub mod terminal;
 pub mod toolchains;
 

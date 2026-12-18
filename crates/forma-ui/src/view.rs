@@ -1,5 +1,7 @@
 #[path = "view_column.rs"]
 mod column_view;
+#[path = "view_find.rs"]
+mod find_view;
 #[path = "view_replace.rs"]
 mod replacement_view;
 #[path = "view_symbols.rs"]
@@ -31,6 +33,7 @@ pub struct Row {
     pub run: Rc<Run>,
 }
 pub struct Frame {
+    pub find_field: Option<(Rect, f32, Rc<Run>)>,
     pub cell_step: f32,
     pub review_max: usize,
     pub byte_cells: Vec<(Rect, u64)>,
@@ -348,6 +351,7 @@ fn rect_rule(s: &mut Scene, r: Rect, c: Ink) {
 }
 #[derive(Clone, Copy)]
 pub struct Workspace<'a> {
+    pub regex: Option<&'a crate::regex_find::Finder>,
     pub replace: Option<&'a crate::replace::Panel>,
     pub picker: Option<&'a crate::symbols::Picker>,
     pub paint: crate::highlights::Paint<'a>,
@@ -379,6 +383,7 @@ pub fn build(
         / scale)
         .max(1.);
     let mut f = Frame {
+        find_field: None,
         cell_step,
         review_max: 0,
         scene: Scene::new(w, h, scale),
@@ -1512,6 +1517,9 @@ fn overlay_view(
                     enabled: allow,
                 });
             }
+        }
+        Overlay::Prompt(Prompt::Find, field) => {
+            find_view::show(f, t, m, workspace.regex, field, i, dt, left, top, w)
         }
         Overlay::Prompt(Prompt::Symbols, field) => {
             if let Some(picker) = workspace.picker {

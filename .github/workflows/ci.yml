@@ -95,6 +95,15 @@ jobs:
       - name: Workspace tests
         run: cargo test --locked --workspace --no-fail-fast
 
+      - name: Linux Python unittest discovery, run, and failed-only retry
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          export FORMA_TEST_CPYTHON="$(readlink -f "$(command -v python3)")"
+          cargo test --locked -p forma-tools --test python_unittest -- --ignored >"$dir/python-unittest.log" 2>&1
+
       - name: Release build
         id: release
         run: cargo build --locked --workspace --release
@@ -187,6 +196,14 @@ jobs:
           mkdir -p "$dir"
           python3 crates/forma-data/tests/check_er_graph.py target/release/forma-db >"$dir/sqlite-er-graph.log" 2>&1
 
+      - name: Linux SQLite catalog completion against independent SQLite
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 crates/forma-data/tests/check_sql_completion.py target/release/forma-db >"$dir/sqlite-completion.log" 2>&1
+
       - name: Install Linux desktop QA dependencies
         id: x11_tools
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
@@ -210,6 +227,10 @@ jobs:
       - name: Linux X11 Unicode column selection and undo
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
         run: python3 qa/ci_x11.py column
+
+      - name: Linux X11 literal and regex Find with zero-width navigation
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        run: python3 qa/ci_x11.py regex-find
 
       - name: Real Linux X11 window (CPU at 300% app scale)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}

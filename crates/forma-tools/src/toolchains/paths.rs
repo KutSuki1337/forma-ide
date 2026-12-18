@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{input, native_name, Tool};
 
-pub(super) fn local_absolute(path: &Path) -> bool {
+pub(crate) fn local_absolute(path: &Path) -> bool {
     if path.as_os_str().as_encoded_bytes().len() > 8192
         || !path.is_absolute()
         || path
@@ -45,20 +45,20 @@ pub(super) fn local_absolute(path: &Path) -> bool {
     !path.as_os_str().as_encoded_bytes().contains(&0)
 }
 
-pub(super) struct LocalPaths {
+pub(crate) struct LocalPaths {
     #[cfg(unix)]
     mounts: unix_mounts::Mounts,
 }
 
 impl LocalPaths {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         Ok(Self {
             #[cfg(unix)]
             mounts: unix_mounts::Mounts::system()?,
         })
     }
 
-    pub(super) fn canonical_local(&self, path: &Path) -> io::Result<PathBuf> {
+    pub(crate) fn canonical_local(&self, path: &Path) -> io::Result<PathBuf> {
         if !local_absolute(path) {
             return Err(input("select an absolute local disk path"));
         }
@@ -91,7 +91,7 @@ impl LocalPaths {
         Ok(file)
     }
 
-    pub(super) fn native_binary(&self, tool: Tool, path: &Path) -> io::Result<PathBuf> {
+    pub(crate) fn native_binary(&self, tool: Tool, path: &Path) -> io::Result<PathBuf> {
         let file = self.plain_file(path)?;
         if managed_launcher(tool, path, &file) {
             return Err(input("select the installed tool binary, not a rustup, app-store, or developer-tools launcher"));
@@ -105,7 +105,7 @@ impl LocalPaths {
     }
 
     #[cfg(windows)]
-    pub(super) fn command_path(&self, canonical: &Path) -> io::Result<PathBuf> {
+    pub(crate) fn command_path(&self, canonical: &Path) -> io::Result<PathBuf> {
         let drive = drive_letter(canonical)
             .ok_or_else(|| input("select a local Windows executable path"))?;
         let mut ordinary = PathBuf::from(format!("{}:\\", char::from(drive)));
@@ -121,7 +121,7 @@ impl LocalPaths {
     }
 
     #[cfg(not(windows))]
-    pub(super) fn command_path(&self, canonical: &Path) -> io::Result<PathBuf> {
+    pub(crate) fn command_path(&self, canonical: &Path) -> io::Result<PathBuf> {
         Ok(canonical.to_path_buf())
     }
 }

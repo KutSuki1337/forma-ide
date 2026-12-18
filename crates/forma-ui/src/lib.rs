@@ -8,6 +8,7 @@ mod highlights;
 mod layout;
 mod lexical;
 mod model;
+mod regex_find;
 mod render;
 mod replace;
 mod scene;

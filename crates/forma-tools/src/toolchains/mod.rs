@@ -4,7 +4,7 @@
 //! an isolated environment, not an operating-system sandbox for hostile code.
 
 mod cli;
-mod paths;
+pub(crate) mod paths;
 #[cfg(test)]
 mod tests;
 mod versions;
@@ -312,7 +312,7 @@ fn npm_profile(command: CommandSpec, private: &Path) -> io::Result<CommandSpec> 
         .env("NPM_CONFIG_LOGS_MAX", "0"))
 }
 
-fn version_profile(
+pub(crate) fn version_profile(
     local: &paths::LocalPaths,
     executable: &Path,
     private: &Path,

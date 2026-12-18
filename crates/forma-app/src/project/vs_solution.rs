@@ -1,11 +1,10 @@
 mod slnx;
 
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use serde::Serialize;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
-use super::{invalid, MAX_IMPORT};
+use super::{invalid, read_preview_file};
 
 const MAGIC: &str = "Microsoft Visual Studio Solution File, Format Version ";
 const FOLDER: &str = "2150E333-8FDC-42A3-9474-1A3956D46DE8";
@@ -224,22 +223,7 @@ fn parse(data: &[u8]) -> io::Result<Preview> {
 }
 
 pub fn preview(path: &Path) -> io::Result<Preview> {
-    let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::OpenOptionsExt as _;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-    }
-    let file = cap_std::fs::File::open_ambient_with(path, &options, cap_std::ambient_authority())?;
-    if !file.metadata()?.is_file() {
-        return Err(invalid("expected a regular solution file"));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_IMPORT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_IMPORT {
-        return Err(invalid("solution preview exceeds 512 KiB"));
-    }
+    let bytes = read_preview_file(path)?;
     if path
         .extension()
         .and_then(|ext| ext.to_str())

@@ -2,6 +2,7 @@ use crate::bytes::{self, Grid, Page};
 use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
 use crate::folding::{SourcePosition, Status as FoldStatus};
 use crate::highlights::{self, Hub};
+use crate::regex_find::{Direction as RxDirection, Finder as RxFinder};
 use crate::symbols::{self, Picker};
 use crate::tabs::{Strip, TabId, Tabs};
 use crate::tasks::{self, Tasks};
@@ -46,6 +47,7 @@ struct Saved {
     warning: Option<String>,
 }
 enum Complete {
+    Regex(crate::regex_find::Reply),
     Replace(crate::replace::Reply),
     Folds(fold_jobs::Reply),
     Symbols(symbols::Reply),
@@ -164,6 +166,7 @@ pub fn snapshot(
             tabs: &Strip::single(&m),
             tasks: &Tasks::default(),
             picker: None,
+            regex: None,
             replace: None,
             paint: highlights::Paint {
                 lexical: lexical.as_ref(),
@@ -228,7 +231,11 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let replace = crate::replace::Panel::new(move |result| {
         let _ = replace_proxy.send_event(Complete::Replace(result));
     });
-    let mut app = Shell::new(tx, path, highlighter, picker, fold_jobs, replace);
+    let rx_proxy = events.create_proxy();
+    let rx = RxFinder::new(move |result| {
+        let _ = rx_proxy.send_event(Complete::Regex(result));
+    });
+    let mut app = Shell::new(tx, path, highlighter, picker, fold_jobs, replace, rx);
     let result = events.run_app(&mut app);
     let error = app.fatal.take();
     drop(app);
@@ -256,6 +263,8 @@ struct Shell {
     picker: Picker,
     fold_jobs: fold_jobs::Jobs,
     replace: crate::replace::Panel,
+    rx: RxFinder,
+    find_drag: bool,
     journal_pending: bool,
     page_pending: bool,
     copy_after_page: bool,
@@ -278,6 +287,7 @@ impl Shell {
         picker: Picker,
         fold_jobs: fold_jobs::Jobs,
         replace: crate::replace::Panel,
+        rx: RxFinder,
     ) -> Self {
         Self {
             m: Model::new(),
@@ -294,6 +304,8 @@ impl Shell {
             picker,
             fold_jobs,
             replace,
+            rx,
+            find_drag: false,
             journal_pending: false,
             page_pending: false,
             copy_after_page: false,
@@ -359,6 +371,8 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.rx.close();
+        self.find_drag = false;
         self.replace.close();
         self.picker.close();
         self.fold_jobs.cancel();
@@ -376,6 +390,7 @@ impl Shell {
         self.scroll_drag = false;
         self.extra_drag = None;
         self.block_drag = false;
+        self.find_drag = false;
         self.frame = None;
         self.title();
         self.notify();
@@ -593,7 +608,63 @@ impl Shell {
             self.m.overlay = Some(Overlay::Prompt(kind, field));
         }
     }
+    fn sync_rx(&mut self) {
+        if !self.rx.on() {
+            return;
+        }
+        let tab = self.tabs.active();
+        if !self.rx.same(tab, &self.m) {
+            self.rx.close();
+            return;
+        }
+        if let Some(Overlay::Prompt(Prompt::Find, ref field)) = self.m.overlay {
+            self.rx.update(tab, &self.m, &field.value, false);
+        } else if matches!(self.m.overlay, Some(Overlay::Menu(_, _))) {
+            // Menus are a transient focus scope, not an explicit switch
+            // from regex to literal semantics.
+        } else if self.m.overlay.is_some() || !self.rx.retained() {
+            self.rx.close();
+        }
+    }
+    fn rx_go(&mut self, dir: RxDirection) {
+        self.sync_rx();
+        let tab = self.tabs.active();
+        if let Some((r, note)) = self.rx.go(tab, &self.m, dir) {
+            self.apply_rx(r, note);
+        }
+        self.notify();
+    }
+    fn apply_rx(&mut self, r: std::ops::Range<u64>, note: String) {
+        self.m.overlay = None;
+        self.m.preedit.clear();
+        self.interaction.focus = None;
+        self.select_match(r);
+        self.m.notice = Some((note, false));
+    }
+    fn find_hit(&mut self, x: f32, y: f32, extend: bool) -> bool {
+        let Some((rect, left, run)) = self.frame.as_ref().and_then(|f| f.find_field.as_ref())
+        else {
+            return false;
+        };
+        let scale = self.scale();
+        if !extend && !rect.contains(x, y) {
+            return false;
+        }
+        if let Some(Overlay::Prompt(Prompt::Find, field)) = &mut self.m.overlay {
+            let scalar = run.hit((x - *left) * scale) as usize;
+            let at = field
+                .value
+                .char_indices()
+                .nth(scalar)
+                .map_or(field.value.len(), |(i, _)| i);
+            field.go(at, extend);
+            self.interaction.focus = None;
+            return true;
+        }
+        false
+    }
     fn sync_replace(&mut self) {
+        self.sync_rx();
         if matches!(self.m.overlay, Some(Overlay::Replace)) {
             self.replace.ensure(self.tabs.active(), &self.m);
         } else if !self.replace.keep_quick(self.tabs.active(), &self.m) {
@@ -919,6 +990,17 @@ impl Shell {
         self.notify();
     }
     fn command(&mut self, c: Cmd, el: &ActiveEventLoop) {
+        if c == Cmd::Find && self.m.page.is_some() {
+            self.m.err(self.m.lang.t("Find is unavailable in the paged hex viewer. Use Go to byte.","Поиск текста недоступен в постраничном hex-просмотре. Используйте переход к байту.","分页十六进制视图不支持文本搜索。请跳转到字节。"));
+            return;
+        }
+        if c == Cmd::ReplacePanel && self.rx.on() {
+            let query = self.rx.query().to_owned();
+            self.seeded_prompt(Prompt::Find, query);
+            self.rx.find_only();
+            self.notify();
+            return;
+        }
         if !self.m.can(c) || !self.tasks.can(c) {
             return;
         }
@@ -927,6 +1009,19 @@ impl Shell {
             return;
         }
         match c {
+            FindLiteral => {
+                self.rx.close();
+                self.interaction.focus = None;
+            }
+            FindRegex => {
+                if let Some(Overlay::Prompt(Prompt::Find, field)) = &self.m.overlay {
+                    self.replace.close();
+                    self.rx.open(self.tabs.active(), &self.m, &field.value);
+                    self.interaction.focus = None;
+                }
+            }
+            RegexNext => self.rx_go(RxDirection::Next),
+            RegexPrevious => self.rx_go(RxDirection::Previous),
             ColumnGrid => {
                 self.m.toggle_block();
                 self.m.reveal(self.layout());
@@ -942,8 +1037,19 @@ impl Shell {
             ReplaceNeedle | ReplaceText | ReplacePrev | ReplaceNext | ReplaceOne | ReplaceAll
             | ReplaceBack | ReplaceConfirm => {}
             ReplacePanel => {
+                let from_literal =
+                    if let Some(Overlay::Prompt(Prompt::Find, field)) = &self.m.overlay {
+                        Some(field.value.clone())
+                    } else {
+                        None
+                    };
                 self.m.clear_extra();
                 self.replace.open(self.tabs.active(), &self.m);
+                if let Some(term) = from_literal {
+                    self.replace.needle = Field::default();
+                    self.replace.needle.insert(&term);
+                    self.replace.needle.anchor = 0;
+                }
                 self.m.preedit.clear();
                 self.m.overlay = Some(Overlay::Replace);
                 self.interaction.focus = None;
@@ -1037,6 +1143,8 @@ impl Shell {
             Undo => self.m.history(true),
             Redo => self.m.history(false),
             Find => {
+                self.rx.close();
+                self.replace.close();
                 self.m.clear_extra();
                 self.prompt(Prompt::Find);
             }
@@ -1049,6 +1157,10 @@ impl Shell {
             }
             Sidebar => self.m.sidebar = !self.m.sidebar,
             Palette | FileMenu | EditMenu | ViewMenu => {
+                if self.rx.on() && !self.rx.retained() {
+                    // No delayed search may move the caret behind a menu.
+                    self.rx.find_only();
+                }
                 let k = match c {
                     FileMenu => Menu::File,
                     EditMenu => Menu::Edit,
@@ -1089,6 +1201,21 @@ impl Shell {
                 }
             }
             Cancel => {
+                if self.rx.on() {
+                    self.rx.close();
+                    self.m.notice = Some((
+                        self.m
+                            .lang
+                            .t(
+                                "Regex search cancelled",
+                                "Поиск Regex отменён",
+                                "已取消正则搜索",
+                            )
+                            .into(),
+                        false,
+                    ));
+                }
+                self.find_drag = false;
                 self.replace.close();
                 if self.m.folds.cancel_pending(self.m.fold_revision()) {
                     self.fold_jobs.cancel();
@@ -1117,6 +1244,11 @@ impl Shell {
                 }
             }
             Submit => {
+                if self.rx.on() && matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Find, _)))
+                {
+                    self.rx_go(RxDirection::Next);
+                    return;
+                }
                 if matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Symbols, _))) {
                     self.sync_picker();
                     self.pick(self.picker.selected);
@@ -1269,6 +1401,20 @@ impl Shell {
     }
     fn input(&mut self, s: &str) {
         self.interaction.focus = None;
+        if self.rx.on() {
+            if let Some(Overlay::Prompt(Prompt::Find, field)) = &self.m.overlay {
+                let huge = field
+                    .value
+                    .len()
+                    .saturating_sub(field.range().len())
+                    .saturating_add(s.len())
+                    > 16_384;
+                if huge || s.contains(['\n', '\r', '\0']) {
+                    self.rx.reject_input(huge);
+                    return;
+                }
+            }
+        }
         match &mut self.m.overlay {
             Some(Overlay::Replace) => self.replace.insert_input(s),
             Some(Overlay::Prompt(_, f)) => f.insert(s),
@@ -1308,6 +1454,108 @@ impl Shell {
             self.mods.control_key() && !self.mods.alt_key()
         };
         let k = e.logical_key.as_ref();
+        let find = matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Find, _)));
+        let find_replace_shortcut = find
+            && cmd
+            && !shift
+            && (if cfg!(target_os = "macos") {
+                self.mods.alt_key()
+                    && matches!(
+                        e.physical_key,
+                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyF)
+                    )
+            } else {
+                matches!(k,Key::Character(v) if v.eq_ignore_ascii_case("h"))
+            });
+        if find_replace_shortcut {
+            self.command(Cmd::ReplacePanel, el);
+            return;
+        }
+        if find
+            && self.rx.on()
+            && self.mods.alt_key()
+            && !self.mods.control_key()
+            && !self.mods.super_key()
+            && matches!(
+                e.physical_key,
+                winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyE)
+            )
+        {
+            if let (Some(r), Some(Overlay::Prompt(_, field))) =
+                (self.rx.error_span(), &mut self.m.overlay)
+            {
+                if field.value.get(r.clone()).is_some() {
+                    field.go(r.start, false);
+                    field.go(r.end, true);
+                    self.interaction.focus = None;
+                }
+            }
+            self.notify();
+            return;
+        }
+        if find
+            && self.mods.alt_key()
+            && !self.mods.control_key()
+            && !self.mods.super_key()
+            && matches!(
+                e.physical_key,
+                winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyR)
+            )
+        {
+            self.command(
+                if self.rx.on() {
+                    Cmd::FindLiteral
+                } else {
+                    Cmd::FindRegex
+                },
+                el,
+            );
+            return;
+        }
+        if find && self.mods.control_key() && k == Key::Named(NamedKey::Tab) {
+            self.rx.close();
+            self.m.overlay = None;
+            self.command(
+                if shift {
+                    Cmd::PreviousTab
+                } else {
+                    Cmd::NextTab
+                },
+                el,
+            );
+            return;
+        }
+        if self.rx.on() && (find || self.m.overlay.is_none()) {
+            let mac_replace = cfg!(target_os = "macos")
+                && cmd
+                && self.mods.alt_key()
+                && matches!(
+                    e.physical_key,
+                    winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyF)
+                );
+            if (cmd && k == Key::Named(NamedKey::Enter)) || mac_replace {
+                self.command(Cmd::ReplacePanel, el);
+                return;
+            }
+            if k == Key::Named(NamedKey::F3) || (find && shift && k == Key::Named(NamedKey::Enter))
+            {
+                self.rx_go(if shift {
+                    RxDirection::Previous
+                } else {
+                    RxDirection::Next
+                });
+                return;
+            }
+            if find && cmd && matches!(k,Key::Character(v) if v.eq_ignore_ascii_case("h")) {
+                self.command(Cmd::ReplacePanel, el);
+                return;
+            }
+        }
+        if find && !cmd && !self.mods.alt_key() && k == Key::Named(NamedKey::Tab) {
+            self.cycle_focus(shift);
+            self.notify();
+            return;
+        }
         if self.m.overlay.is_none()
             && !shift
             && self.mods.alt_key()
@@ -1652,7 +1900,9 @@ impl Shell {
     }
     fn pointer_move(&mut self, x: f32, y: f32) {
         self.interaction.pointer = (x, y);
-        if self.block_drag {
+        if self.find_drag {
+            self.find_hit(x, y, true);
+        } else if self.block_drag {
             if let Some(p) = self
                 .frame
                 .as_ref()
@@ -1704,6 +1954,20 @@ impl Shell {
         if state == ElementState::Pressed {
             self.interaction.focus = None;
             self.interaction.pressed = hit.filter(|h| h.enabled).map(|h| h.cmd);
+            if hit.is_none()
+                && matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Find, _)))
+                && self
+                    .frame
+                    .as_ref()
+                    .and_then(|f| f.find_field.as_ref())
+                    .is_some_and(|(r, _, _)| r.contains(p.0, p.1))
+            {
+                if self.find_hit(p.0, p.1, self.mods.shift_key()) {
+                    self.find_drag = true;
+                    self.notify();
+                }
+                return;
+            }
             if hit.is_none()
                 && self.m.overlay.is_none()
                 && self.m.page.is_none()
@@ -1780,6 +2044,7 @@ impl Shell {
             self.scroll_drag = false;
             self.extra_drag = None;
             self.block_drag = false;
+            self.find_drag = false;
             let pressed = self.interaction.pressed.take();
             if let Some(cmd) = pressed {
                 if hit.is_some_and(|h| h.cmd == cmd && h.enabled) {
@@ -1807,6 +2072,7 @@ impl Shell {
             view::Workspace {
                 tabs: &self.tabs.strip(&self.m),
                 tasks: &self.tasks,
+                regex: Some(&self.rx),
                 picker: Some(&self.picker),
                 replace: Some(&self.replace),
                 paint: self.highlighter.view(self.tabs.active(), &self.m),
@@ -1957,6 +2223,13 @@ impl ApplicationHandler<Complete> for Shell {
                 }
                 self.copy_after_page = false;
             }
+            Complete::Regex(reply) => {
+                self.sync_rx();
+                if let Some((r, note)) = self.rx.accept(reply, self.tabs.active(), &self.m) {
+                    self.apply_rx(r, note);
+                }
+                self.notify();
+            }
             Complete::Replace(reply) => {
                 self.sync_replace();
                 match self.replace.accept(reply, self.tabs.active(), &self.m) {
@@ -2051,6 +2324,7 @@ impl ApplicationHandler<Complete> for Shell {
                 self.scroll_drag = false;
                 self.extra_drag = None;
                 self.block_drag = false;
+                self.find_drag = false;
                 self.interaction.pressed = None;
                 self.notify();
             }

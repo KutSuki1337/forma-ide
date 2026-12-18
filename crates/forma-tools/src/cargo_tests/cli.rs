@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use super::{CargoSuite, FailureKind, Result, RetryState, TestError, TestReport, Verdict};
 
-const USAGE: &str = "Usage: forma-ide tests list PROJECT\n       forma-ide tests run PROJECT [--filter TEXT] [--state FILE]\n       forma-ide tests retry PROJECT --state FILE\nList compiles and executes the selected trusted project's test harnesses. Cargo runs offline and locked. State is optional and must be outside the project. Codes: 0 pass, 1 failed tests, 2 invalid input, 3 build failed, 4 tool/harness error.";
+const USAGE: &str = "Usage: forma-ide tests list PROJECT\n       forma-ide tests run PROJECT [--filter TEXT] [--state FILE]\n       forma-ide tests retry PROJECT --state FILE\n       forma-ide tests python --help\nList compiles and executes the selected trusted project's test harnesses. Cargo runs offline and locked. State is optional and must be outside the project. Codes: 0 pass, 1 failed tests, 2 invalid input, 3 build failed, 4 tool/harness error.";
 
 /// Rust's libtest terminal protocol is text; keep descriptions readable without
 /// interpreting control characters from the trusted-but-fallible child process.
@@ -122,6 +122,11 @@ fn invoke(args: &[OsString], out: &mut impl Write) -> Result<u8> {
 /// Exit codes distinguish failing tests (1), invalid input/state (2), a
 /// failed Cargo build (3), and a supervisor/protocol failure (4).
 pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
+    if let [language, tail @ ..] = args {
+        if language == "python" {
+            return crate::python_tests::cli(tail);
+        }
+    }
     if matches!(args, [flag] if flag == "-h" || flag == "--help") {
         writeln!(io::stdout().lock(), "{USAGE}")?;
         return Ok(ExitCode::SUCCESS);

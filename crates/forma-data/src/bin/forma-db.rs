@@ -21,7 +21,7 @@ mod migration;
 mod transfer;
 
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "forma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\nforma-db <database> preview-select -\nforma-db <database> explain <SQL|-> [--param VALUE] [--limit N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> table-info TABLE\nforma-db <database> inspect-table TABLE [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> er-graph [--max-nodes N] [--max-edges N] [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> export-typed TABLE NEW_CSV\nforma-db <database> import-typed TABLE CSV\nforma-db <database> export-json TABLE NEW_JSON\nforma-db <database> import-json TABLE JSON\nforma-db <target> compare-schema|plan-schema|validate-schema|apply-schema <reference-db>\nforma-db <before-db> compare-schema-json <after-db> [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <source> backup|restore <new-db> [--max-bytes N] [--timeout-ms N]\nforma-db <database> browse TABLE [--limit N] [--after CURSOR]\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB; 64 KiB for explain).\n\nInspect-table: show bounded JSON for one ordinary main table’s indexes and outgoing foreign keys, without reading user rows.\n\nPreview-select: read a structured SELECT draft from stdin (up to 32 KiB). Show a read-only SQL template and binding types, without executing the query or showing binding values.\nExample draft: [\"FORMA-SQLITE-SELECT\",1,\"table\",[\"column\"],[],[],10].\n\nExplain: show one read-only SQLite plan as bounded JSON without executing the query. Repeat --param by SQLite slot: null, i:INTEGER, r:REAL, t:TEXT or b:HEX. Do not pass credentials as CLI arguments.\n\nTyped CSV preserves SQLite storage classes in versioned, checksummed CSV (not spreadsheet CSV). Export does not overwrite; import appends to a matching eligible table in one transaction.\n\nTyped JSON uses exact SQLite types in a versioned, checksummed JSON document, not arbitrary JSON. Export never overwrites; import only appends in one transaction. Up to 32 MiB and 50,000 rows.\n\nSchema JSON: compare supported catalog metadata on two existing read-only SQLite databases. Does not compare raw definitions, test equivalence, or execute migrations.\n\nSchema: compare or plan without writing; validate runs and rolls back; apply requires interactive approval and never drops, renames or overwrites.\n\nBackup/restore: verified standalone SQLite snapshot with committed WAL data, no overwrite and no source changes. Maximum 128 MiB / 30 seconds; Ctrl+C cancels.\n\nBrowse: one bounded, read-only JSON page of typed values. Pass next_cursor to continue on the same table; oversized cell payloads are explicit omissions.";
+const USAGE: &str = "forma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\nforma-db <database> preview-select -\nforma-db <database> complete table PREFIX [--limit N]\nforma-db <database> complete column TABLE PREFIX [--limit N]\nforma-db <database> explain <SQL|-> [--param VALUE] [--limit N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> table-info TABLE\nforma-db <database> inspect-table TABLE [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> er-graph [--max-nodes N] [--max-edges N] [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <database> export-typed TABLE NEW_CSV\nforma-db <database> import-typed TABLE CSV\nforma-db <database> export-json TABLE NEW_JSON\nforma-db <database> import-json TABLE JSON\nforma-db <target> compare-schema|plan-schema|validate-schema|apply-schema <reference-db>\nforma-db <before-db> compare-schema-json <after-db> [--max-rows N] [--max-bytes N] [--timeout-ms N]\nforma-db <source> backup|restore <new-db> [--max-bytes N] [--timeout-ms N]\nforma-db <database> browse TABLE [--limit N] [--after CURSOR]\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB; 64 KiB for explain).\n\nInspect-table: show bounded JSON for one ordinary main table’s indexes and outgoing foreign keys, without reading user rows.\n\nPreview-select: read a structured SELECT draft from stdin (up to 32 KiB). Show a read-only SQL template and binding types, without executing the query or showing binding values.\nExample draft: [\"FORMA-SQLITE-SELECT\",1,\"table\",[\"column\"],[],[],10].\n\nComplete: quote real catalog names for one identifier fragment, not a SQL statement or editor buffer. Use an empty prefix to list a bounded initial set.\n\nExplain: show one read-only SQLite plan as bounded JSON without executing the query. Repeat --param by SQLite slot: null, i:INTEGER, r:REAL, t:TEXT or b:HEX. Do not pass credentials as CLI arguments.\n\nTyped CSV preserves SQLite storage classes in versioned, checksummed CSV (not spreadsheet CSV). Export does not overwrite; import appends to a matching eligible table in one transaction.\n\nTyped JSON uses exact SQLite types in a versioned, checksummed JSON document, not arbitrary JSON. Export never overwrites; import only appends in one transaction. Up to 32 MiB and 50,000 rows.\n\nSchema JSON: compare supported catalog metadata on two existing read-only SQLite databases. Does not compare raw definitions, test equivalence, or execute migrations.\n\nSchema: compare or plan without writing; validate runs and rolls back; apply requires interactive approval and never drops, renames or overwrites.\n\nBackup/restore: verified standalone SQLite snapshot with committed WAL data, no overwrite and no source changes. Maximum 128 MiB / 30 seconds; Ctrl+C cancels.\n\nBrowse: one bounded, read-only JSON page of typed values. Pass next_cursor to continue on the same table; oversized cell payloads are explicit omissions.";
 
 fn main() -> ExitCode {
     match run() {
@@ -228,6 +228,50 @@ fn run() -> Result<(), Error> {
             } else {
                 json_transfer::import(&path, &table, &json, &mut out)?;
             }
+        }
+        Some("complete") => {
+            use forma_data::sql_completion::{Completer, Context, Prefix, DEFAULT_SUGGESTIONS};
+            let mode = args
+                .next()
+                .ok_or("expected SQLite completion context: table or column")?;
+            let table = match mode.to_str() {
+                Some("table") => None,
+                Some("column") => Some(
+                    args.next()
+                        .ok_or("column completion requires an exact table name")?
+                        .into_string()
+                        .map_err(|_| "completion table name must be UTF-8")?,
+                ),
+                _ => return Err("expected SQLite completion context: table or column".into()),
+            };
+            let fragment = args
+                .next()
+                .ok_or("expected SQLite completion identifier fragment")?
+                .into_string()
+                .map_err(|_| "completion prefix must be UTF-8")?;
+            let prefix = Prefix::parse(&fragment)?;
+            let limit = if let Some(flag) = args.next() {
+                if flag != "--limit" {
+                    return Err("unknown SQLite completion option".into());
+                }
+                let value = args
+                    .next()
+                    .and_then(|s| s.to_str().and_then(|s| s.parse::<usize>().ok()))
+                    .ok_or("expected numeric SQLite completion limit")?;
+                if args.next().is_some() {
+                    return Err("unexpected SQLite completion options".into());
+                }
+                value
+            } else {
+                DEFAULT_SUGGESTIONS
+            };
+            let context = table
+                .as_deref()
+                .map_or(Context::Table, |table| Context::Column { table });
+            Completer::open(path)?
+                .complete(context, &prefix, limit)?
+                .write_json(&mut out)?;
+            writeln!(out)?;
         }
         Some("preview-select") => {
             if args.next().as_deref().and_then(|s| s.to_str()) != Some("-") || args.next().is_some()

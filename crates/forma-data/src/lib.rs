@@ -12,6 +12,7 @@ pub mod reviewed_edit;
 pub mod schema_compare;
 pub mod schema_migration;
 pub mod select_builder;
+pub mod sql_completion;
 pub mod table_inspector;
 pub mod table_viewer;
 pub mod typed_csv;

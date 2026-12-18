@@ -16,6 +16,7 @@ pub use rectangle::{
     CellPoint, RectangleBounds, RectanglePadding, RectangleRow, RectangleSelection, RectangleText,
     MAX_RECT_COLUMN, MAX_RECT_LINE_BYTES, MAX_RECT_SCAN_BYTES, MAX_RECT_TAB_WIDTH,
 };
+mod regex;
 mod rope;
 mod search;
 pub use batch::{
@@ -24,6 +25,10 @@ pub use batch::{
 };
 
 pub use encoding::Encoding;
+pub use regex::{
+    RegexError, RegexMatches, RegexOptions, RegexPattern, RegexSyntaxIssue, MAX_REGEX_MATCHES,
+    MAX_REGEX_PATTERN_BYTES, MAX_REGEX_SNAPSHOT_BYTES,
+};
 use rope::Rope;
 pub use search::{
     MatchSummary, ReplaceAll, ReplaceAllPlan, SearchDirection, MAX_LITERAL_BYTES,

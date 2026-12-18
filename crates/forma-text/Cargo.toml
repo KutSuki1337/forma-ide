@@ -10,8 +10,18 @@ rust-version.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+# Ordered Thompson programs, Unicode assertions, and structured diagnostics.
+# Intentionally omit regex-automata's `std` and performance defaults; these
+# features can add optional packages to the lock graph even on unused paths.
+regex-automata = { version = "=0.4.14", default-features = false, features = ["syntax", "nfa-thompson", "unicode"] }
+regex-syntax = { version = "=0.8.11", default-features = false, features = ["std", "unicode"] }
 unicode-segmentation = "=1.14.0"
 unicode-width = { version = "=0.2.3", default-features = false }
+
+[dev-dependencies]
+# Differential tests use the upstream PikeVM; production traversal has intra-
+# match cancellation and a shared work budget, rather than a second parser.
+regex-automata = { version = "=0.4.14", default-features = false, features = ["nfa-pikevm"] }
 
 # Safe SEEK_DATA / SEEK_HOLE on supported kernels; portable fallback uses
 # bounded positional reads. No additional application-level unsafe code.
