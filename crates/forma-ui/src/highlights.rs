@@ -417,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn ecma_model_only_enables_highlight_and_language_changes_retire_stale_reply() {
+    fn lexical_only_models_and_language_changes_retire_stale_replies() {
         let dir = tempfile::tempdir().unwrap();
         let mut m = Model::new();
         let now = Instant::now();
@@ -426,6 +426,8 @@ mod tests {
         for (name, language) in [
             ("demo.js", Language::JavaScript),
             ("demo.ts", Language::TypeScript),
+            ("demo.c", Language::C),
+            ("demo.cpp", Language::Cpp),
         ] {
             let file = dir.path().join(name);
             std::fs::write(&file, b"const x = 1;\n").unwrap();
@@ -451,11 +453,13 @@ mod tests {
             }
             assert_eq!(hub.view(1, &m).state, State::Pending);
         }
-        let plain_file = dir.path().join("view.tsx");
-        std::fs::write(&plain_file, b"const x = <View />;").unwrap();
-        m.doc = Document::open(&plain_file).unwrap();
-        hub.observe(1, &m, now);
-        assert_eq!(hub.view(1, &m).state, State::None);
-        assert!(hub.view(1, &m).lexical.is_none());
+        for name in ["view.tsx", "lower.h", "upper.H", "ambiguous.C"] {
+            let plain_file = dir.path().join(name);
+            std::fs::write(&plain_file, b"const x = 1;\n").unwrap();
+            m.doc = Document::open(&plain_file).unwrap();
+            hub.observe(1, &m, now);
+            assert_eq!(hub.view(1, &m).state, State::None, "{name}");
+            assert!(hub.view(1, &m).lexical.is_none(), "{name}");
+        }
     }
 }

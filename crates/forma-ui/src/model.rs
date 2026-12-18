@@ -87,6 +87,8 @@ pub enum Cmd {
     Redo,
     Find,
     Sidebar,
+    ToggleMinimap,
+    MinimapFocus,
     Palette,
     FileMenu,
     EditMenu,
@@ -185,6 +187,12 @@ impl Cmd {
                 "Показать / скрыть проводник",
                 "切换资源管理器",
             ),
+            ToggleMinimap => l.t(
+                "Toggle minimap",
+                "Показать / скрыть миникарту",
+                "切换缩略图",
+            ),
+            MinimapFocus => l.t("Minimap", "Миникарта", "缩略图"),
             Palette => l.t("Commands", "Команды", "命令"),
             FileMenu => l.t("File", "Файл", "文件"),
             EditMenu => l.t("Edit", "Правка", "编辑"),
@@ -339,6 +347,8 @@ impl Cmd {
             (Find, false) => "Ctrl+F",
             (Sidebar, true) => "⌘ B",
             (Sidebar, false) => "Ctrl+B",
+            (ToggleMinimap, true) => "⇧ ⌘ M",
+            (ToggleMinimap, false) => "Ctrl+Shift+M",
             (Palette, _) => "F1",
             (ZoomIn, true) => "⌘ +",
             (ZoomIn, false) => "Ctrl++",
@@ -380,6 +390,7 @@ impl Menu {
             ],
             Self::View => &[
                 Sidebar,
+                ToggleMinimap,
                 TaskPanel,
                 TerminalPanel,
                 DatabaseOpen,
@@ -422,6 +433,7 @@ impl Menu {
                 Undo,
                 Redo,
                 Sidebar,
+                ToggleMinimap,
                 ZoomIn,
                 ZoomOut,
                 ZoomReset,
@@ -629,6 +641,7 @@ pub struct Model {
     pub first_row: u64,
     pub first_col: u64,
     pub sidebar: bool,
+    pub minimap: bool,
     pub zoom: f32,
     pub lang: Lang,
     pub reduced: bool,
@@ -660,6 +673,7 @@ impl Model {
             first_row: 0,
             first_col: 0,
             sidebar: true,
+            minimap: false,
             zoom: 1.,
             lang: Lang::from_env(),
             reduced: std::env::var_os("FORMA_REDUCED_MOTION").is_some(),
@@ -713,7 +727,14 @@ impl Model {
         self.lang = other.lang;
         self.reduced = other.reduced;
         self.sidebar = other.sidebar;
+        self.minimap = other.minimap;
         self.zoom = other.zoom;
+    }
+    pub fn minimap_eligible(&self) -> bool {
+        self.page.is_none() && crate::minimap::eligible(self.doc.len_bytes(), self.doc.line_count())
+    }
+    pub fn show_minimap(&self) -> bool {
+        self.minimap && self.minimap_eligible()
     }
     pub fn journal_to_clear(&self) -> Option<PathBuf> {
         if self.owns_recovery && self.journal_ok {
@@ -1082,6 +1103,8 @@ impl Model {
                 self.page.is_none()
                     && matches!(self.overlay, Some(Overlay::Prompt(Prompt::Find, _)))
             }
+            Cmd::ToggleMinimap => self.minimap || self.minimap_eligible(),
+            Cmd::MinimapFocus => self.show_minimap() && !self.busy,
             Cmd::ColumnGrid => self.page.is_none() && !self.busy,
             Cmd::ColumnPad => self.block.is_some(),
             Cmd::Fold | Cmd::Unfold | Cmd::FoldRow(_) if self.block.is_some() => false,

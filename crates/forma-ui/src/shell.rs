@@ -1,5 +1,7 @@
 #[path = "shell_db_schema.rs"]
 mod database_io;
+#[path = "shell_minimap.rs"]
+mod minimap_io;
 #[path = "shell_project_find.rs"]
 mod project_io;
 #[path = "shell_terminal.rs"]
@@ -9,6 +11,7 @@ use crate::db_schema;
 use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
 use crate::folding::{SourcePosition, Status as FoldStatus};
 use crate::highlights::{self, Hub};
+use crate::minimap;
 use crate::project_find;
 use crate::regex_find::{Direction as RxDirection, Finder as RxFinder};
 use crate::symbols::{self, Picker};
@@ -64,6 +67,7 @@ enum Complete {
     Folds(fold_jobs::Reply),
     Symbols(symbols::Reply),
     Highlight(highlights::Reply),
+    Minimap(minimap::Reply),
     Page(Result<Page, String>),
     Open(Result<Loaded, String>),
     Save(Result<Saved, String>),
@@ -180,6 +184,7 @@ pub fn snapshot(
             terminal: &terminal_panel::Panel::default(),
             database: None,
             project: None,
+            minimap: minimap::Paint::Pending,
             picker: None,
             regex: None,
             replace: None,
@@ -258,6 +263,10 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let project = project_find::Panel::new(move |result| {
         let _ = search_proxy.send_event(Complete::Project(result));
     });
+    let minimap_proxy = events.create_proxy();
+    let minimap = minimap::Hub::new(move |result| {
+        let _ = minimap_proxy.send_event(Complete::Minimap(result));
+    });
     let mut app = Shell::new(
         tx,
         path,
@@ -268,6 +277,7 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
         rx,
         db_viewer,
         project,
+        minimap,
     );
     let result = events.run_app(&mut app);
     let error = app.fatal.take();
@@ -301,6 +311,8 @@ struct Shell {
     term_ime: Composition,
     resume_terminal_after_close_cancel: bool,
     highlighter: Hub,
+    minimap: minimap::Hub,
+    minimap_ime_pending: bool,
     picker: Picker,
     fold_jobs: fold_jobs::Jobs,
     replace: crate::replace::Panel,
@@ -332,6 +344,7 @@ impl Shell {
         rx: RxFinder,
         db_viewer: db_schema::Viewer,
         project: project_find::Panel,
+        minimap: minimap::Hub,
     ) -> Self {
         Self {
             m: Model::new(),
@@ -350,6 +363,8 @@ impl Shell {
             term_ime: Composition::default(),
             resume_terminal_after_close_cancel: false,
             highlighter,
+            minimap,
+            minimap_ime_pending: false,
             picker,
             fold_jobs,
             replace,
@@ -393,6 +408,7 @@ impl Shell {
                 || self.terminal.open
                 || matches!(self.m.overlay, Some(Overlay::Replace)),
         )
+        .with_minimap(self.m.show_minimap())
     }
     fn notify(&self) {
         if let Some(w) = &self.window {
@@ -424,6 +440,7 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.minimap.observe(Instant::now(), None);
         self.project_close();
         self.db_close();
         self.terminal_focus(false);
@@ -1082,6 +1099,10 @@ impl Shell {
             self.notify();
             return;
         }
+        if c == Cmd::ToggleMinimap && self.m.overlay.is_none() {
+            self.toggle_minimap();
+            return;
+        }
         if !self.m.can(c) || !self.tasks.can(c) || !self.terminal.can(c) {
             return;
         }
@@ -1288,6 +1309,8 @@ impl Shell {
                 }
             }
             Sidebar => self.m.sidebar = !self.m.sidebar,
+            ToggleMinimap => {}
+            MinimapFocus => self.focus_minimap(),
             Palette | FileMenu | EditMenu | ViewMenu => {
                 if self.rx.on() && !self.rx.retained() {
                     // No delayed search may move the caret behind a menu.
@@ -1628,6 +1651,7 @@ impl Shell {
     }
     fn key(&mut self, e: KeyEvent, el: &ActiveEventLoop) {
         if e.state != ElementState::Pressed
+            || self.minimap_key(&e)
             || self.terminal_key(&e, el)
             || self.db_key(&e, el)
             || self.project_key(&e, el)
@@ -2177,11 +2201,10 @@ impl Shell {
     }
     fn scroll_to(&mut self, y: f32) {
         let l = self.layout();
-        let max = self.m.visible_rows().saturating_sub(
-            (l.editor.h / (crate::theme::LINE * self.m.zoom))
-                .floor()
-                .max(1.) as u64,
-        );
+        let max = self
+            .m
+            .visible_rows()
+            .saturating_sub(l.fully_visible_rows(self.m.zoom));
         self.m.first_row = (f64::from(((y - l.editor.y) / l.editor.h.max(1.)).clamp(0., 1.))
             * max as f64)
             .round() as u64;
@@ -2202,6 +2225,9 @@ impl Shell {
                     self.notify();
                     return;
                 }
+            }
+            if self.minimap_click(p) {
+                return;
             }
             self.interaction.focus = None;
             self.interaction.pressed = hit.filter(|h| h.enabled).map(|h| h.cmd);
@@ -2328,6 +2354,7 @@ impl Shell {
             return;
         }
         let scale = self.scale();
+        let live_minimap = self.minimap_demand();
         let Some(text) = &mut self.t else { return };
         let f = view::build(
             &self.m,
@@ -2337,6 +2364,7 @@ impl Shell {
                 terminal: &self.terminal,
                 database: Some(&self.db_viewer),
                 project: Some(&self.project),
+                minimap: self.minimap.paint(live_minimap),
                 regex: Some(&self.rx),
                 picker: Some(&self.picker),
                 replace: Some(&self.replace),
@@ -2417,6 +2445,13 @@ impl ApplicationHandler<Complete> for Shell {
     }
     fn user_event(&mut self, _: &ActiveEventLoop, msg: Complete) {
         match msg {
+            Complete::Minimap(reply) => {
+                let live = self.minimap_demand();
+                if self.minimap.accept(live, reply) {
+                    self.notify();
+                }
+                return;
+            }
             Complete::Project(reply) => {
                 if !matches!(self.m.overlay, Some(Overlay::ProjectPreview))
                     || !self.project.accept(self.tabs.active(), reply)
@@ -2597,9 +2632,18 @@ impl ApplicationHandler<Complete> for Shell {
             }
             WindowEvent::Destroyed => el.exit(),
             WindowEvent::RedrawRequested => self.redraw(el),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.notify(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                if self.m.minimap {
+                    self.frame = None;
+                    self.sync_minimap(Instant::now());
+                }
+                self.notify();
+            }
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
             WindowEvent::Focused(false) => {
+                if self.interaction.focus == Some(Cmd::MinimapFocus) {
+                    self.interaction.focus = None;
+                }
                 self.mods = ModifiersState::empty();
                 self.term_ime.invalidate();
                 self.clear_preedit();
@@ -2630,15 +2674,28 @@ impl ApplicationHandler<Complete> for Shell {
                 self.notify();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
+                if std::mem::take(&mut self.minimap_ime_pending) || self.minimap_focused() {
+                    self.clear_preedit();
+                    self.term_ime = Composition::default();
+                    return;
+                }
                 self.commit_ime(&s);
                 self.title();
                 self.notify();
             }
             WindowEvent::Ime(Ime::Preedit(s, _)) => {
+                if self.minimap_focused() {
+                    self.minimap_ime_pending |= !s.is_empty();
+                    return;
+                }
+                if !s.is_empty() {
+                    self.minimap_ime_pending = false;
+                }
                 self.preedit(s);
                 self.notify();
             }
             WindowEvent::Ime(Ime::Disabled) => {
+                self.minimap_ime_pending = false;
                 self.term_ime = Composition::default();
                 self.clear_preedit();
                 self.notify();
@@ -2722,12 +2779,17 @@ impl ApplicationHandler<Complete> for Shell {
                     return;
                 }
                 let l = self.layout();
-                let max = self.m.visible_rows().saturating_sub(
-                    (l.editor.h / (crate::theme::LINE * self.m.zoom))
-                        .floor()
-                        .max(1.) as u64,
-                );
+                let max = self
+                    .m
+                    .visible_rows()
+                    .saturating_sub(l.fully_visible_rows(self.m.zoom));
                 self.m.first_row = self.m.first_row.saturating_add_signed(step).min(max);
+                if l.minimap
+                    .contains(self.interaction.pointer.0, self.interaction.pointer.1)
+                {
+                    self.notify();
+                    return;
+                }
                 if let Some(b) = self.m.block.as_mut() {
                     b.mark.first_cell = b
                         .mark
@@ -2756,6 +2818,7 @@ impl ApplicationHandler<Complete> for Shell {
         self.sync_picker();
         self.sync_folding();
         self.sync_replace();
+        self.sync_minimap(now);
         if self.highlighter.tick(self.tabs.active(), &self.m, now) {
             self.notify();
         }
@@ -2816,6 +2879,7 @@ impl ApplicationHandler<Complete> for Shell {
             .chain(task_check)
             .chain(self.terminal.deadline())
             .chain(self.highlighter.deadline())
+            .chain(self.minimap.deadline())
             .min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }

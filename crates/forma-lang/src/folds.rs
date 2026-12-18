@@ -241,7 +241,9 @@ pub fn folds(language: Language, source: &str, cancel: &AtomicBool) -> Result<Fo
     match language {
         Language::Rust => rust::scan(&mut out)?,
         Language::Python => python::scan(&mut out)?,
-        Language::JavaScript | Language::TypeScript => return Err(Error::UnsupportedStructure),
+        Language::JavaScript | Language::TypeScript | Language::C | Language::Cpp => {
+            return Err(Error::UnsupportedStructure);
+        }
     }
     out.finish(language)
 }

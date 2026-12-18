@@ -617,12 +617,14 @@ mod tests {
     }
 
     #[test]
-    fn ecma_lexical_languages_never_open_a_symbol_job_or_accept_a_frame() {
+    fn lexical_only_languages_never_open_a_symbol_job_or_accept_a_frame() {
         let dir = tempfile::tempdir().unwrap();
         let text = "function name() {}";
         for (language, name) in [
             (Language::JavaScript, "one.js"),
             (Language::TypeScript, "one.ts"),
+            (Language::C, "one.c"),
+            (Language::Cpp, "one.cpp"),
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, text).unwrap();

@@ -106,6 +106,8 @@ pub struct FoldState {
     current: Option<Revision>,
     pending: Option<Ticket>,
     sequence: u64,
+    // Distinguishes two equally sized projections with different hidden rows.
+    projection_epoch: u64,
     installed: Option<Installed>,
     unavailable: bool,
 }
@@ -117,6 +119,7 @@ impl FoldState {
             return false;
         }
         self.current = Some(current);
+        self.projection_epoch = self.projection_epoch.wrapping_add(1);
         self.pending = None;
         self.installed = None;
         self.unavailable = false;
@@ -177,8 +180,13 @@ impl FoldState {
             collapsed,
             hidden,
         });
+        self.projection_epoch = self.projection_epoch.wrapping_add(1);
         self.unavailable = false;
         true
+    }
+
+    pub fn projection_epoch(&self) -> u64 {
+        self.projection_epoch
     }
 
     /// Paint an unmodified identity projection even if the event handler has
@@ -215,6 +223,7 @@ impl FoldState {
         i.collapsed[id] = !i.collapsed[id];
         let value = i.collapsed[id];
         i.rebuild();
+        self.projection_epoch = self.projection_epoch.wrapping_add(1);
         Some(value)
     }
 
@@ -241,6 +250,7 @@ impl FoldState {
         }
         if opened != 0 {
             i.rebuild();
+            self.projection_epoch = self.projection_epoch.wrapping_add(1);
         }
         opened
     }

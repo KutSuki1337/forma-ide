@@ -211,6 +211,33 @@ impl Revision {
     }
 }
 
+/// Immutable logical line lengths for a single revision. Creating this
+/// handle retains just the shared rope root, not the document's path, saved
+/// baseline or undo/redo history. Only numeric UTF-8 byte lengths are exposed.
+#[derive(Clone)]
+pub struct LineLengths {
+    rope: Rope,
+}
+
+impl LineLengths {
+    /// Total normalized UTF-8 bytes, including normalized LF separators.
+    pub fn len_bytes(&self) -> u64 {
+        self.rope.len()
+    }
+
+    pub fn line_count(&self) -> u64 {
+        self.rope.rows()
+    }
+
+    /// Length of one zero-based row, excluding its line terminator. This
+    /// uses rope offsets rather than allocating or copying text.
+    pub fn row_bytes(&self, row: u64) -> Option<u64> {
+        self.rope
+            .row_range(row)
+            .map(|range| range.end - range.start)
+    }
+}
+
 /// Cheap immutable revisions are shared with clones and the undo/redo history.
 /// Persistence preserves the exact saved revision, even after history eviction.
 #[derive(Clone, Debug)]
@@ -302,6 +329,13 @@ impl Document {
     pub fn line_count(&self) -> u64 {
         self.current.rope.rows()
     }
+    /// Pin just the current rope for a background line layout calculation.
+    pub fn line_lengths(&self) -> LineLengths {
+        LineLengths {
+            rope: self.current.rope.clone(),
+        }
+    }
+
     /// Materialize logical text; for UI rendering prefer `line_slice`.
     pub fn text(&self) -> String {
         self.current.rope.range_text(0..self.len_bytes())

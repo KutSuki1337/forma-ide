@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
 use forma_data::local_http::{get_local, HttpError, Limits, Media};
+use forma_data::{openapi_fixture, sse_fixture};
 use std::{
     env,
     io::{self, Write},
     process::ExitCode,
 };
 
-const USAGE: &str="forma-http get http://127.0.0.1:PORT/path [--timeout-ms 1..30000] [--max-bytes 1..2097152] [--json]\n\nOne HTTP/1.1 GET to a numeric loopback address. No redirects, retries, credentials, proxy, history or automatic header display. Ctrl+C cancels the request. Default: 5 s, 256 KiB.\n--json  Show a local JSON preview with common credential fields redacted. Free-form text may still be sensitive.";
+const USAGE: &str="forma-http get http://127.0.0.1:PORT/path [--timeout-ms 1..30000] [--max-bytes 1..2097152] [--json]\nforma-http inspect-sse FIXTURE.sse\nforma-http inspect-openapi DOCUMENT.json\n\nOne HTTP/1.1 GET to a numeric loopback address. No redirects, retries, credentials, proxy, history or automatic header display. Ctrl+C cancels the request. Default: 5 s, 256 KiB.\n--json  Show a local JSON preview with common credential fields redacted. Free-form text may still be sensitive.\ninspect-sse  Offline, bounded metadata-only preview of an explicitly selected UTF-8 SSE fixture; no URLs, sockets or payload output.\ninspect-openapi  Offline metadata-only inventory of one local JSON OpenAPI 3.0/3.1 document. No reference resolution, validation or collection import.";
 
 fn main() -> ExitCode {
     match run() {
@@ -40,8 +41,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         stdout.flush()?;
         return Ok(());
     }
+    if op == "inspect-sse" {
+        let fixture = args.next().ok_or("expected one SSE fixture file")?;
+        if args.next().is_some() {
+            return Err("expected one SSE fixture file without options".into());
+        }
+        let inspected = sse_fixture::inspect_file(fixture)?;
+        stdout.write_all(&inspected.to_json()?)?;
+        writeln!(stdout)?;
+        stdout.flush()?;
+        return Ok(());
+    }
+    if op == "inspect-openapi" {
+        let fixture = args
+            .next()
+            .ok_or("expected one OpenAPI JSON fixture file")?;
+        if args.next().is_some() {
+            return Err("expected one OpenAPI JSON fixture file without options".into());
+        }
+        let inspected = openapi_fixture::inspect_file(fixture)?;
+        stdout.write_all(&inspected.to_json()?)?;
+        writeln!(stdout)?;
+        stdout.flush()?;
+        return Ok(());
+    }
     if op != "get" {
-        return Err("only get is supported (see --help)".into());
+        return Err("expected get, inspect-sse or inspect-openapi (see --help)".into());
     }
     let raw = args
         .next()

@@ -58,6 +58,7 @@ pub struct Layout {
     pub tab: Rect,
     pub crumbs: Rect,
     pub editor: Rect,
+    pub minimap: Rect,
     pub tasks: Rect,
     pub status: Rect,
     pub gutter: f32,
@@ -91,6 +92,7 @@ impl Layout {
             tab: Rect::new(ex, top, ew, tab),
             crumbs: Rect::new(ex, top + tab, ew, ey - top - tab),
             tasks: Rect::default(),
+            minimap: Rect::default(),
             editor: Rect::new(ex, ey, ew, bottom - ey),
             status: Rect::new(0., bottom, w, status_h),
             gutter,
@@ -105,6 +107,23 @@ impl Layout {
             self.tasks = Rect::new(self.editor.x, self.editor.bottom(), self.editor.w, h);
         }
         self
+    }
+    /// Shrink only the text viewport: tabs, crumbs and any lower pane retain
+    /// their width. All coordinates, including the minimums, are logical.
+    pub fn with_minimap(mut self, enabled: bool) -> Self {
+        const WIDTH: f32 = 88.;
+        const MIN_CODE_AREA: f32 = 420.;
+        if enabled
+            && self.editor.h >= 160.
+            && self.editor.right() - self.code_x() - WIDTH >= MIN_CODE_AREA
+        {
+            self.editor.w -= WIDTH;
+            self.minimap = Rect::new(self.editor.right(), self.editor.y, WIDTH, self.editor.h);
+        }
+        self
+    }
+    pub fn fully_visible_rows(self, font_zoom: f32) -> u64 {
+        (self.editor.h / (LINE * font_zoom)).floor().max(1.) as u64
     }
     pub fn rows(self, font_zoom: f32) -> usize {
         (self.editor.h / (LINE * font_zoom)).ceil().max(1.) as usize

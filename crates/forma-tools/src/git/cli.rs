@@ -4,12 +4,13 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use super::{
-    display_patch, preview_blame, preview_branch_create, preview_switch, BlamePreview, BlameRange,
-    BranchCreateReview, BranchHead, DiffSide, GitRepo, HunkSide, SwitchIndex, SwitchStatus,
-    SwitchTarget, Tracking, DEFAULT_BRANCH_LIMIT,
+    display_patch, preview_blame, preview_branch_create, preview_graph, preview_switch,
+    BlamePreview, BlameRange, BranchCreateReview, BranchHead, DiffSide, GitRepo, GraphParent,
+    GraphPreview, HunkSide, SwitchIndex, SwitchStatus, SwitchTarget, Tracking,
+    DEFAULT_BRANCH_LIMIT, DEFAULT_GRAPH_LIMIT,
 };
 
-const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git branches REPO [--limit N]\n       forma-ide git switch-preview REPO --to LOCAL_BRANCH\n       forma-ide git branch-create-preview REPO --name NEW --commit FULL_OID\n       forma-ide git log REPO [COUNT]\n       forma-ide git blame REPO --commit FULL_OID --lines FIRST LAST -- RELATIVE_FILE\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git hunk-preview REPO --stage|--unstage -- RELATIVE_FILE\n       forma-ide git hunk-apply REPO --stage|--unstage NUMBER --confirm TOKEN -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
+const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git branches REPO [--limit N]\n       forma-ide git switch-preview REPO --to LOCAL_BRANCH\n       forma-ide git branch-create-preview REPO --name NEW --commit FULL_OID\n       forma-ide git log REPO [COUNT]\n       forma-ide git graph-preview REPO --commit FULL_OID [--limit N]\n       forma-ide git blame REPO --commit FULL_OID --lines FIRST LAST -- RELATIVE_FILE\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git hunk-preview REPO --stage|--unstage -- RELATIVE_FILE\n       forma-ide git hunk-apply REPO --stage|--unstage NUMBER --confirm TOKEN -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
 
 pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
     if matches!(args,[flag] if flag=="-h" || flag=="--help") {
@@ -169,6 +170,50 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
             writeln!(out, "Read-only observation; no switch attempted.")?;
             if snapshot.status != SwitchStatus::ObservedClean {
                 return Ok(ExitCode::FAILURE);
+            }
+        }
+        (Some("graph-preview"), [commit, oid, args @ ..]) if commit == "--commit" => {
+            let Some(oid) = oid.to_str() else {
+                return usage();
+            };
+            let limit = match args {
+                [] => DEFAULT_GRAPH_LIMIT,
+                [flag, value] if flag == "--limit" => {
+                    let Some(limit) = value.to_str().and_then(|n| n.parse().ok()) else {
+                        return usage();
+                    };
+                    limit
+                }
+                _ => return usage(),
+            };
+            let preview = preview_graph(Path::new(dir), oid, limit)?;
+            let mut out = io::stdout().lock();
+            match preview {
+                GraphPreview::Snapshot(graph) => {
+                    let scope = if graph.is_truncated() {
+                        "truncated"
+                    } else {
+                        "complete"
+                    };
+                    writeln!(out, "graph preview: {scope}")?;
+                    writeln!(out, "nodes: {}", graph.node_count)?;
+                    writeln!(out, "edges: {}", graph.edges.len())?;
+                    writeln!(out, "frontier: {}", graph.frontier_count)?;
+                    for root in graph.root_slots {
+                        writeln!(out, "root: {root}")?;
+                    }
+                    for edge in graph.edges {
+                        let (kind, parent) = match edge.parent {
+                            GraphParent::Node(parent) => ("node", parent),
+                            GraphParent::Frontier(parent) => ("frontier", parent),
+                        };
+                        writeln!(out, "edge: {} {} {kind} {parent}", edge.child, edge.order)?;
+                    }
+                }
+                GraphPreview::Unavailable(reason) => {
+                    writeln!(out, "graph preview unavailable: {}", reason.code())?;
+                    return Ok(ExitCode::FAILURE);
+                }
             }
         }
         (Some("log"), [] | [_]) => {

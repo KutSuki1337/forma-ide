@@ -9,6 +9,7 @@ mod branch_create;
 mod branches;
 mod cli;
 mod commit;
+mod graph;
 mod hooks;
 mod hunk;
 mod index;
@@ -30,6 +31,10 @@ pub use branches::{
 };
 pub use cli::cli;
 pub use commit::{CommitPreview, CommitReceipt};
+pub use graph::{
+    preview_graph, GitGraph, GraphEdge, GraphParent, GraphPreview, GraphSlot, GraphUnavailable,
+    DEFAULT_GRAPH_LIMIT, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_GRAPH_PARENTS,
+};
 pub use hunk::{GitHunk, HunkChange, HunkPreview, HunkRange, HunkSide};
 pub use index::IndexChange;
 pub use switch_preview::{

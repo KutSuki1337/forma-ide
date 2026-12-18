@@ -222,6 +222,6 @@ fn known_issue(lang: Language, s: &str) -> bool {
                 | "PY-FOLD-UNCLOSED-DELIMITER"
                 | "PY-FOLD-UNCLOSED-SUITE"
         ),
-        Language::JavaScript | Language::TypeScript => false,
+        Language::JavaScript | Language::TypeScript | Language::C | Language::Cpp => false,
     }
 }

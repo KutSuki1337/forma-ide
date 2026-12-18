@@ -2,6 +2,8 @@
 mod column_view;
 #[path = "view_find.rs"]
 mod find_view;
+#[path = "view_minimap.rs"]
+mod minimap_view;
 #[path = "view_project_find.rs"]
 pub(crate) mod project_view;
 #[path = "view_replace.rs"]
@@ -324,6 +326,8 @@ fn syntax_name(m: &Model, state: crate::highlights::State) -> String {
         Language::Python => "Python",
         Language::JavaScript => "JavaScript",
         Language::TypeScript => "TypeScript",
+        Language::C => "C23",
+        Language::Cpp => "C++23",
     };
     let suffix = match state {
         State::Pending => "…",
@@ -365,6 +369,7 @@ pub struct Workspace<'a> {
     pub replace: Option<&'a crate::replace::Panel>,
     pub picker: Option<&'a crate::symbols::Picker>,
     pub paint: crate::highlights::Paint<'a>,
+    pub minimap: crate::minimap::Paint<'a>,
     pub tabs: &'a crate::tabs::Strip,
     pub tasks: &'a crate::tasks::Tasks,
     pub terminal: &'a crate::terminal_panel::Panel,
@@ -391,7 +396,8 @@ pub fn build(
     )
     .with_tasks(
         tasks.open || workspace.terminal.open || matches!(m.overlay, Some(Overlay::Replace)),
-    );
+    )
+    .with_minimap(m.show_minimap());
     let cell_step = (t
         .shape("0", Face::Code, CODE_SIZE * m.zoom, LINE * m.zoom, scale)
         .width
@@ -399,7 +405,8 @@ pub fn build(
         .max(1.);
     let mut f = Frame {
         terminal_size: None,
-        editor_capture: !workspace.terminal.capture,
+        editor_capture: !(workspace.terminal.capture
+            || l.minimap.w > 0. && i.focus == Some(Cmd::MinimapFocus)),
         find_field: None,
         cell_step,
         review_max: 0,
@@ -745,6 +752,9 @@ pub fn build(
         column_view::draw(&mut f, t, m, workspace.paint);
     } else {
         editor(&mut f, t, m, workspace.paint, i);
+    }
+    if l.minimap.w > 0. {
+        minimap_view::draw(&mut f, m, t, i, workspace.minimap);
     }
     rect_rule(
         &mut f.scene,

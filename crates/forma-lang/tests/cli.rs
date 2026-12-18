@@ -49,8 +49,8 @@ impl Drop for Tmp {
 fn user_commands_report_real_registry_symbols_and_lookup_results() {
     let langs = json(out(&["languages".as_ref()]));
     let entries = langs["languages"].as_array().unwrap();
-    assert_eq!(entries.len(), 4);
-    for language in ["javascript", "typescript"] {
+    assert_eq!(entries.len(), 6);
+    for language in ["javascript", "typescript", "c", "cpp"] {
         let entry = entries.iter().find(|e| e["id"] == language).unwrap();
         assert_eq!(entry["features"], serde_json::json!(["lexical-highlight"]));
         assert!(entry["parser"].as_str().unwrap().starts_with("none"));
@@ -398,4 +398,74 @@ fn ecma_legacy_codepages_need_explicit_decode_and_plain_fallback_has_no_spans() 
         let unsupported = cmd().args(["highlight-stdin", unknown]).output().unwrap();
         assert!(!unsupported.status.success() && unsupported.stdout.is_empty());
     }
+}
+
+#[test]
+fn c_family_worker_is_lexical_only_and_uses_normalized_utf16_file_bytes() {
+    let t = Tmp::new();
+    for (name, language, is_le) in [("看.c", "c", true), ("看.HPP", "cpp", false)] {
+        let file = t.0.join(name);
+        let physical = "// 末\r\n#include \"this_header_is_deliberately_absent.h\"\rco\\\r\nns\\\rt int café = 31;\n";
+        let logical = physical.replace("\r\n", "\n").replace('\r', "\n");
+        let mut raw = if is_le {
+            vec![255, 254]
+        } else {
+            vec![254, 255]
+        };
+        for w in physical.encode_utf16() {
+            raw.extend(if is_le {
+                w.to_le_bytes()
+            } else {
+                w.to_be_bytes()
+            });
+        }
+        fs::write(&file, &raw).unwrap();
+        let file_reply = json(out(&["highlight".as_ref(), file.as_os_str()]));
+        assert_eq!(file_reply["schema_version"], 1);
+        assert_eq!(file_reply["language"], language);
+        assert_eq!(file_reply["source_bytes"], logical.len());
+        assert_eq!(
+            file_reply["coordinate_system"],
+            "normalized-utf8-bytes;half-open"
+        );
+        assert_eq!(file_reply["complete"], true);
+        let mut child = cmd()
+            .args(["highlight-stdin", language])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(logical.as_bytes())
+            .unwrap();
+        assert_eq!(file_reply, json(child.wait_with_output().unwrap()));
+        let split = logical.find("co\\\nns\\\nt").unwrap();
+        assert!(file_reply["spans"].as_array().unwrap().iter().any(|span| {
+            span["kind"] == "keyword" && span["start"] == split && span["end"] == split + 9
+        }));
+        let p = logical.find("café").unwrap();
+        assert!(file_reply["spans"].as_array().unwrap().iter().any(|span| {
+            span["kind"] == "identifier" && span["start"] == p && span["end"] == p + "café".len()
+        }));
+        for word in ["symbols", "diagnostics", "folds"] {
+            let denied = out(&[word.as_ref(), file.as_os_str()]);
+            assert!(!denied.status.success());
+            assert!(denied.stdout.is_empty());
+        }
+        for command in ["analyze-stdin", "folds-stdin"] {
+            let denied = cmd().args([command, language]).output().unwrap();
+            assert!(!denied.status.success() && denied.stdout.is_empty());
+        }
+        assert_eq!(fs::read(file).unwrap(), raw);
+    }
+    for name in ["maybe.h", "legacy.C"] {
+        let file = t.0.join(name);
+        fs::write(&file, "int x = 1;").unwrap();
+        let plain = out(&["highlight".as_ref(), file.as_os_str()]);
+        assert!(!plain.status.success() && plain.stdout.is_empty());
+    }
+    assert!(!t.0.join("this_header_is_deliberately_absent.h").exists());
 }

@@ -5,8 +5,10 @@
 pub mod cell_edit;
 pub mod database_backup;
 pub mod er_graph;
+mod fixture_input;
 pub mod local_http;
 pub mod ollama_ask;
+pub mod openapi_fixture;
 mod policy;
 pub mod query_plan;
 pub mod reviewed_edit;
@@ -14,6 +16,7 @@ pub mod schema_compare;
 pub mod schema_migration;
 pub mod select_builder;
 pub mod sql_completion;
+pub mod sse_fixture;
 pub mod strict_catalog;
 pub mod strict_read_only;
 pub mod table_inspector;

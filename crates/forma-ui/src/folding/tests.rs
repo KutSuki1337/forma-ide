@@ -448,8 +448,13 @@ fn projected_rows_match_a_row_by_row_oracle_under_random_toggle_and_reveal() {
 }
 
 #[test]
-fn ecma_lexical_languages_cannot_start_or_install_a_fold_map() {
-    for language in [Language::JavaScript, Language::TypeScript] {
+fn lexical_only_languages_cannot_start_or_install_a_fold_map() {
+    for language in [
+        Language::JavaScript,
+        Language::TypeScript,
+        Language::C,
+        Language::Cpp,
+    ] {
         let source = "function x() {\n  return 1;\n}\n";
         let revision = rev(language, source);
         let mut state = FoldState::default();

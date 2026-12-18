@@ -17,7 +17,7 @@ use std::{
 };
 
 const COORDS: &str = "normalized-utf8-bytes;half-open;one-based-lines-and-scalar-columns";
-const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python|javascript|typescript | folds-stdin rust|python";
+const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python|javascript|typescript|c|cpp | folds-stdin rust|python";
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     serde_json::to_writer(&mut out, value)?;
@@ -84,6 +84,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("invalid symbol query length".into());
     }
     let path = Path::new(file);
+    if cmd != "highlight" && matches!(detect(path, ""), Some(Language::C | Language::Cpp)) {
+        return Err(forma_lang::Error::UnsupportedStructure.into());
+    }
     // Page first instead of eagerly opening arbitrary file sizes. A 1 MiB
     // normalized buffer may be twice as large on disk (UTF-16 or CRLF).
     let paged = PagedDocument::open(path)?;

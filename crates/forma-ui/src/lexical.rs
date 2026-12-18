@@ -16,6 +16,8 @@ pub enum Language {
     Python,
     JavaScript,
     TypeScript,
+    C,
+    Cpp,
 }
 impl Language {
     pub fn arg(self) -> &'static str {
@@ -24,6 +26,8 @@ impl Language {
             Self::Python => "python",
             Self::JavaScript => "javascript",
             Self::TypeScript => "typescript",
+            Self::C => "c",
+            Self::Cpp => "cpp",
         }
     }
 
@@ -36,6 +40,7 @@ impl Language {
     }
 
     /// Detect only language modes that the lexical worker implements.
+    /// Match its C-family policy: `.C`, `.h`, and `.H` are ambiguous.
     pub fn for_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("rs") {
@@ -55,6 +60,13 @@ impl Language {
             .any(|supported| ext.eq_ignore_ascii_case(supported))
         {
             Some(Self::TypeScript)
+        } else if ext == "c" {
+            Some(Self::C)
+        } else if ["cc", "cpp", "cxx", "hh", "hpp", "hxx"]
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            Some(Self::Cpp)
         } else {
             None
         }
@@ -199,6 +211,8 @@ impl Lexical {
             Language::Python => "PY-LEX",
             Language::JavaScript => "JS-LEX",
             Language::TypeScript => "TS-LEX",
+            Language::C => "C-LEX",
+            Language::Cpp => "CPP-LEX",
         };
         for issue in &reply.diagnostics {
             if issue.start > issue.end
@@ -542,6 +556,130 @@ mod tests {
             Language::for_structure_path(Path::new("a.rs")),
             Some(Language::Rust)
         );
+    }
+
+    #[test]
+    fn c_family_suffixes_match_the_worker_and_never_elect_structure() {
+        for (name, language) in [
+            ("colored.c", Language::C),
+            ("source.cC", Language::Cpp),
+            ("source.cpp", Language::Cpp),
+            ("source.CXX", Language::Cpp),
+            ("header.hh", Language::Cpp),
+            ("header.Hpp", Language::Cpp),
+            ("header.HXX", Language::Cpp),
+        ] {
+            let path = Path::new(name);
+            assert_eq!(Language::for_path(path), Some(language), "{name}");
+            assert_eq!(Language::for_structure_path(path), None, "{name}");
+        }
+        for name in [
+            "ambiguous.C",
+            "header.h",
+            "header.H",
+            "body.inl",
+            "module.cppm",
+            "source.cc.in",
+            "extensionless",
+        ] {
+            assert_eq!(Language::for_path(Path::new(name)), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn c_family_partial_utf16_ranges_project_splices_and_reject_wrong_frames() {
+        for (language, code, le, disk, keyword, string) in [
+            (
+                Language::C,
+                "C-LEX",
+                true,
+                "// 文\r\nco\\\rnst char *s = u8\"α\\\n猫e\u{301}尾\";\r\n/* unfinished\rint never = 9;",
+                "co\\\nnst",
+                "u8\"α\\\n猫e\u{301}尾\"",
+            ),
+            (
+                Language::Cpp,
+                "CPP-LEX",
+                false,
+                "// 文\r\nconst auto s = R\"T(α )\\\rT\" still raw\n猫e\u{301}尾)T\";\r/* unfinished\r\nint never = 9;",
+                "const",
+                "R\"T(α )\\\nT\" still raw\n猫e\u{301}尾)T\"",
+            ),
+        ] {
+            let raw = utf16(disk, le);
+            let doc = Document::from_bytes(&raw).unwrap();
+            let source = disk.replace("\r\n", "\n").replace('\r', "\n");
+            assert_eq!(doc.text(), source);
+            let prefix_end = source.find("/* unfinished").unwrap();
+            let spans = [
+                occurrence(&source, "// 文", "comment"),
+                occurrence(&source, keyword, "keyword"),
+                occurrence(&source, string, "string"),
+            ];
+            let prefix = &source[..prefix_end];
+            assert!(Lexical::parse_json(language, prefix, &encode(&payload(language, prefix, &spans)))
+                .unwrap()
+                .complete());
+
+            let mut wire = payload(language, &source, &spans);
+            wire["complete"] = json!(false);
+            wire["complete_until"] = json!(prefix_end);
+            wire["diagnostics"] = json!([{
+                "start": prefix_end,
+                "end": source.len(),
+                "code": code,
+                "message": "unterminated block comment"
+            }]);
+            let lex = Lexical::parse_json(language, &source, &encode(&wire)).unwrap();
+            assert!(!lex.complete());
+            assert_eq!(
+                view(&lex, &doc, 3, 1, 3),
+                [("e\u{301}尾".to_owned(), Kind::String)]
+            );
+            assert!(view(&lex, &doc, 4, 0, 40).is_empty());
+            assert!(view(&lex, &doc, 5, 0, 40).is_empty());
+            if language == Language::C {
+                assert_eq!(
+                    view(&lex, &doc, 1, 0, 40),
+                    [("co\\".to_owned(), Kind::Keyword)]
+                );
+                assert_eq!(
+                    view(&lex, &doc, 2, 0, 3),
+                    [("nst".to_owned(), Kind::Keyword)]
+                );
+            } else {
+                assert_eq!(
+                    view(&lex, &doc, 2, 0, 40),
+                    [("T\" still raw".to_owned(), Kind::String)]
+                );
+            }
+
+            let other = if language == Language::C {
+                Language::Cpp
+            } else {
+                Language::C
+            };
+            assert_eq!(
+                Lexical::parse_json(other, &source, &encode(&wire)).unwrap_err(),
+                ProtocolError::Language
+            );
+            let old = std::mem::replace(&mut wire["diagnostics"][0]["code"], json!("JS-LEX"));
+            assert_eq!(
+                Lexical::parse_json(language, &source, &encode(&wire)).unwrap_err(),
+                ProtocolError::Diagnostic
+            );
+            wire["diagnostics"][0]["code"] = old;
+            wire["spans"].as_array_mut().unwrap().push(occurrence(
+                &source,
+                "never",
+                "identifier",
+            ));
+            assert_eq!(
+                Lexical::parse_json(language, &source, &encode(&wire)).unwrap_err(),
+                ProtocolError::Range
+            );
+            assert_eq!(doc.to_bytes().unwrap(), raw);
+        }
     }
 
     #[test]

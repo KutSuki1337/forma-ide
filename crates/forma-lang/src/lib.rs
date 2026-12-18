@@ -27,9 +27,11 @@ pub enum Language {
     Python,
     JavaScript,
     TypeScript,
+    C,
+    Cpp,
 }
 impl Language {
-    /// JavaScript/TypeScript are lexical-highlight-only, not parser backends.
+    /// Only languages with an actual structure backend may request it.
     pub const fn supports_structure(self) -> bool {
         matches!(self, Self::Rust | Self::Python)
     }
@@ -39,6 +41,8 @@ impl Language {
             "python" => Self::Python,
             "javascript" => Self::JavaScript,
             "typescript" => Self::TypeScript,
+            "c" => Self::C,
+            "cpp" => Self::Cpp,
             _ => return None,
         })
     }
@@ -118,12 +122,48 @@ pub const LANGUAGES: &[LanguageInfo] = &[
             "single-buffer-only",
         ],
     },
+    LanguageInfo {
+        id: Language::C,
+        extensions: &["c"],
+        parser: "none (Forma C23 lexical scanner)",
+        features: &["lexical-highlight"],
+        limitations: &[
+            "no-syntax-analysis",
+            "no-declarations-or-folds",
+            "no-preprocessing-or-include-resolution",
+            "no-trigraphs-or-gnu-whitespace-splices",
+            "no-ambiguous-headers",
+            "single-buffer-only",
+        ],
+    },
+    LanguageInfo {
+        id: Language::Cpp,
+        extensions: &["cc", "cpp", "cxx", "hh", "hpp", "hxx"],
+        parser: "none (Forma C++23 lexical scanner)",
+        features: &["lexical-highlight"],
+        limitations: &[
+            "no-syntax-analysis",
+            "no-declarations-or-folds",
+            "no-preprocessing-or-include-resolution",
+            "no-trigraphs-or-header-unit-analysis",
+            "no-ambiguous-headers",
+            "single-buffer-only",
+        ],
+    },
 ];
 pub fn detect(path: &Path, first_line: &str) -> Option<Language> {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         return LANGUAGES
             .iter()
-            .find(|r| r.extensions.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+            .find(|r| {
+                // Uppercase .C is used for C++ by some tools and aliases .c
+                // on some systems. Neither it nor .h selects a language.
+                if r.id == Language::C {
+                    ext == "c"
+                } else {
+                    r.extensions.iter().any(|e| ext.eq_ignore_ascii_case(e))
+                }
+            })
             .map(|r| r.id);
     }
     let shebang = first_line.split('\n').next()?.strip_prefix("#!")?;
@@ -420,7 +460,7 @@ pub fn analyze(language: Language, source: &str, cancel: &AtomicBool) -> Result<
                 match language {
                     Language::Rust => rust::analyze(&mut output)?,
                     Language::Python => python::analyze(&mut output)?,
-                    Language::JavaScript | Language::TypeScript => {
+                    Language::JavaScript | Language::TypeScript | Language::C | Language::Cpp => {
                         return Err(Error::UnsupportedStructure);
                     }
                 }

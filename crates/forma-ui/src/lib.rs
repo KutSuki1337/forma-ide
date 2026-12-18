@@ -9,6 +9,7 @@ mod folding;
 mod highlights;
 mod layout;
 mod lexical;
+mod minimap;
 mod model;
 mod project_find;
 mod regex_find;
