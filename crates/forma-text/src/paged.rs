@@ -7,9 +7,13 @@
 //! UTF-8 windows are strict. Byte search is exact (binary, not a regex), uses
 //! bounded KMP state, and spans both read buffers and edit boundaries. Known
 //! filesystem holes represent real zero bytes: searches cannot skip a seam.
+mod index;
 use crate::{file_io, Encoding, Error};
+pub use index::SparseLineIndex;
 use std::collections::VecDeque;
-use std::fs::{self, File, Metadata};
+#[cfg(not(windows))]
+use std::fs::Metadata;
+use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -39,31 +43,26 @@ pub struct TextWindow {
 struct Stamp {
     len: u64,
     modified: SystemTime,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     dev: u64,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     ino: u64,
     #[cfg(unix)]
     ctime: (i64, i64),
-    #[cfg(windows)]
-    created: u64,
 }
 impl Stamp {
     fn same_data_identity(&self, other: &Self) -> bool {
         // Rename/link operations can alter ctime but must not change the
         // inode, size or last data write time used to bind this revision.
         let same = self.len == other.len && self.modified == other.modified;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let same = same && self.dev == other.dev && self.ino == other.ino;
-        #[cfg(windows)]
-        let same = same && self.created == other.created;
         same
     }
+    #[cfg(not(windows))]
     fn new(m: &Metadata) -> Result<Self, Error> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        #[cfg(windows)]
-        use std::os::windows::fs::MetadataExt;
         Ok(Self {
             len: m.len(),
             modified: m.modified()?,
@@ -73,9 +72,53 @@ impl Stamp {
             ino: m.ino(),
             #[cfg(unix)]
             ctime: (m.ctime(), m.ctime_nsec()),
-            #[cfg(windows)]
-            created: m.creation_time(),
         })
+    }
+
+    fn from_handle(file: &File) -> Result<Self, Error> {
+        #[cfg(windows)]
+        {
+            let info = winx::winapi_util::file::information(file)?;
+            let ino = info.file_index();
+            if ino == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "filesystem does not expose a usable file identifier",
+                )
+                .into());
+            }
+            Ok(Self {
+                len: info.file_size(),
+                modified: file.metadata()?.modified()?,
+                dev: info.volume_serial_number(),
+                ino,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Self::new(&file.metadata()?)
+        }
+    }
+
+    fn from_path(path: &Path) -> Result<Self, Error> {
+        let named = fs::symlink_metadata(path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Error::ExternallyChanged(path.to_owned())
+            } else {
+                e.into()
+            }
+        })?;
+        if !named.is_file() {
+            return Err(Error::ExternallyChanged(path.to_owned()));
+        }
+        #[cfg(windows)]
+        {
+            Self::from_handle(&file_io::read_handle(path)?)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::new(&named)
+        }
     }
 }
 
@@ -213,7 +256,7 @@ impl PagedDocument {
         if !meta.is_file() {
             return Err(Error::NotRegular(path));
         }
-        let stamp = Stamp::new(&meta)?;
+        let stamp = Stamp::from_handle(&base)?;
         let current = Arc::new(Snapshot::new(vec![Piece {
             backing: Backing::Original,
             start: 0,
@@ -243,17 +286,9 @@ impl PagedDocument {
     }
 
     fn verify(&self) -> Result<(), Error> {
-        if Stamp::new(&self.base.metadata()?)? != self.base_stamp {
-            return Err(Error::ExternallyChanged(self.path.clone()));
-        }
-        let named = fs::symlink_metadata(&self.path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                Error::ExternallyChanged(self.path.clone())
-            } else {
-                e.into()
-            }
-        })?;
-        if !named.is_file() || Stamp::new(&named)? != self.disk_stamp {
+        if Stamp::from_handle(&self.base)? != self.base_stamp
+            || Stamp::from_path(&self.path)? != self.disk_stamp
+        {
             return Err(Error::ExternallyChanged(self.path.clone()));
         }
         Ok(())
@@ -670,16 +705,16 @@ impl PagedDocument {
         }
         let published = self.write_to(&self.path, true, cancel, progress)?;
         self.saved = self.current.clone();
-        let refresh = || -> io::Result<(Stamp, Stamp)> {
-            let stamp = |m: Metadata| Stamp::new(&m).map_err(io::Error::other);
-            Ok((
-                stamp(self.base.metadata()?)?,
-                stamp(fs::symlink_metadata(&self.path)?)?,
-            ))
-        };
-        let (base, disk) = refresh().map_err(Error::CommittedButNotSynced)?;
-        let written = Stamp::new(&published.temp_meta)
-            .map_err(|e| Error::CommittedButNotSynced(io::Error::other(e)))?;
+        let after_commit = |e| Error::CommittedButNotSynced(io::Error::other(e));
+        let base = Stamp::from_handle(&self.base).map_err(after_commit)?;
+        let disk = Stamp::from_path(&self.path).map_err(after_commit)?;
+        #[cfg(not(windows))]
+        let written = Stamp::new(&published.temp_meta).map_err(after_commit)?;
+        // Windows only finalizes write timestamps after writer close, and
+        // directory-entry creation time can be tunneled. Compare the reopened
+        // path to the live, write-denying post-close publication handle instead.
+        #[cfg(windows)]
+        let written = Stamp::from_handle(&published.witness).map_err(after_commit)?;
         let base_unchanged = if self.base_stamp.same_data_identity(&self.disk_stamp) {
             // The first save unlinked this old inode: its ctime may change.
             self.base_stamp.same_data_identity(&base)

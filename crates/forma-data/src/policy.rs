@@ -2,8 +2,9 @@
 //! SQLite parser supplies authorizer actions; no SQL prefix or keyword matching.
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::Connection;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
+use std::time::Instant;
 
 const HOST: u8 = 0;
 const STEPS_PER_CHECK: i32 = 1_000;
@@ -18,6 +19,8 @@ pub(super) enum Mode {
 pub(super) struct Gate {
     mode: AtomicU8,
     remaining: AtomicU32,
+    origin: Instant,
+    deadline_ns: AtomicU64,
 }
 
 impl Gate {
@@ -25,6 +28,8 @@ impl Gate {
         let gate = Arc::new(Self {
             mode: AtomicU8::new(HOST),
             remaining: AtomicU32::new(0),
+            origin: Instant::now(),
+            deadline_ns: AtomicU64::new(u64::MAX),
         });
         let authorizer = Arc::clone(&gate);
         conn.authorizer(Some(move |ctx: AuthContext<'_>| authorizer.authorize(ctx)))?;
@@ -33,16 +38,30 @@ impl Gate {
             STEPS_PER_CHECK,
             Some(move || {
                 progress.mode.load(Relaxed) != HOST
-                    && progress
-                        .remaining
-                        .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
-                        .is_err()
+                    && (progress.origin.elapsed().as_nanos()
+                        >= u128::from(progress.deadline_ns.load(Relaxed))
+                        || progress
+                            .remaining
+                            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                            .is_err())
             }),
         )?;
         Ok(gate)
     }
 
     pub(super) fn enter(&self, mode: Mode) -> Scope<'_> {
+        self.enter_until(mode, None)
+    }
+
+    pub(super) fn enter_until(&self, mode: Mode, deadline: Option<Instant>) -> Scope<'_> {
+        self.deadline_ns.store(
+            deadline.map_or(u64::MAX, |t| {
+                t.saturating_duration_since(self.origin)
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64
+            }),
+            Relaxed,
+        );
         self.remaining.store(CHECKS_PER_OPERATION, Relaxed);
         self.mode.store(mode as u8, Relaxed);
         Scope(self)

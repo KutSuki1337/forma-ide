@@ -89,53 +89,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb xauth xdotool xclip imagemagick libvulkan1 \
-            mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk
+            mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk xfonts-base \
+            x11-utils x11-xkb-utils xkb-data libx11-xcb1 libxcb-xkb1 libxkbcommon-x11-0
           mkdir -p "$RUNNER_TEMP/forma-qa"
 
       - name: Real Linux X11 window (pixel CPU, default scale)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
-        shell: bash
-        run: |
-          dir="$RUNNER_TEMP/forma-qa"
-          xvfb-run -a -e "$dir/xvfb-cpu.log" \
-            -s "-screen 0 1920x1080x24 -dpi 96 -nolisten tcp" \
-            python3 qa/native_x11.py --renderer cpu --out "$dir/x11-cpu" >"$dir/x11-cpu.log" 2>&1
+        run: python3 qa/ci_x11.py cpu
 
       - name: Real Linux X11 window (CPU at 300% app scale)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
-        shell: bash
-        run: |
-          dir="$RUNNER_TEMP/forma-qa"
-          xvfb-run -a -e "$dir/xvfb-cpu-300.log" \
-            -s "-screen 0 3840x2160x24 -dpi 96 -nolisten tcp" \
-            python3 qa/native_x11.py --renderer cpu --scale 3 --out "$dir/x11-cpu-300" >"$dir/x11-cpu-300.log" 2>&1
+        run: python3 qa/ci_x11.py cpu-300
 
       - name: Real Linux X11 window (wgpu Vulkan, software adapter)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
-        shell: bash
-        run: |
-          dir="$RUNNER_TEMP/forma-qa"
-          driver="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)"
-          test -n "$driver"
-          export VK_DRIVER_FILES="$driver"
-          xvfb-run -a -e "$dir/xvfb-vulkan.log" \
-            -s "-screen 0 1920x1080x24 -dpi 96 -nolisten tcp" \
-            python3 qa/native_x11.py --renderer vulkan --out "$dir/x11-vulkan" >"$dir/x11-vulkan.log" 2>&1
+        run: python3 qa/ci_x11.py vulkan
 
       - name: Real Linux X11 window (fallback after Vulkan startup failure)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
-        shell: bash
-        run: |
-          dir="$RUNNER_TEMP/forma-qa"
-          xvfb-run -a -e "$dir/xvfb-fallback.log" \
-            -s "-screen 0 1920x1080x24 -dpi 96 -nolisten tcp" \
-            python3 qa/native_x11.py --renderer fallback --out "$dir/x11-fallback" >"$dir/x11-fallback.log" 2>&1
+        run: python3 qa/ci_x11.py fallback
 
       - name: Linux X11 hex viewer (sparse files and 64-bit offsets)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
-        shell: bash
-        run: |
-          dir="$RUNNER_TEMP/forma-qa"
-          xvfb-run -a -e "$dir/xvfb-hex.log" \
-            -s "-screen 0 1920x1080x24 -dpi 96 -nolisten tcp" \
-            python3 qa/native_hex_x11.py --fixture-parent "$RUNNER_TEMP" --out "$dir/x11-hex" >"$dir/x11-hex.log" 2>&1
+        run: python3 qa/ci_x11.py hex
+
+      - name: Real Linux X11 window (3840×2160 CPU, no MIT-SHM)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        run: python3 qa/ci_x11.py cpu-4k

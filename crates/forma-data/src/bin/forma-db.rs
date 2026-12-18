@@ -7,8 +7,11 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[path = "forma-db/transfer.rs"]
+mod transfer;
+
 type Error = Box<dyn std::error::Error>;
-const USAGE: &str = "forma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB).";
+const USAGE: &str = "forma-db <database> create|schema\nforma-db <database> query|preview|commit <SQL|->\nforma-db <database> table-info TABLE\nforma-db <database> export-typed TABLE NEW_CSV\nforma-db <database> import-typed TABLE CSV\n\ncreate   Create a new empty SQLite database; refuse to overwrite.\nschema   List schema objects without changing the database.\nquery    Read one result set. Output is a bounded, typed preview.\npreview  Execute a DDL/DML script inside a transaction, then roll back.\ncommit   Execute the entire script and persist it only on success.\n-        Read UTF-8 SQL from stdin (up to 1 MiB).\n\nTyped CSV preserves SQLite storage classes in versioned, checksummed CSV (not spreadsheet CSV). Export does not overwrite; import appends to a matching eligible table in one transaction.";
 
 fn main() -> ExitCode {
     match run() {
@@ -50,6 +53,29 @@ fn run() -> Result<(), Error> {
                 writeln!(out, "created")?;
             } else {
                 print_page(&mut out, SqliteSession::open_read_only(path)?.schema()?)?;
+            }
+        }
+        Some(name @ ("table-info" | "export-typed" | "import-typed")) => {
+            let table = args
+                .next()
+                .ok_or("expected exact table name")?
+                .into_string()
+                .map_err(|_| "table name must be UTF-8")?;
+            if name == "table-info" {
+                if args.next().is_some() {
+                    return Err("unexpected arguments (see --help)".into());
+                }
+                transfer::table_info(&path, &table, &mut out)?;
+            } else {
+                let csv = PathBuf::from(args.next().ok_or("expected CSV file path")?);
+                if args.next().is_some() {
+                    return Err("unexpected arguments (see --help)".into());
+                }
+                if name == "export-typed" {
+                    transfer::export(&path, &table, &csv, &mut out)?;
+                } else {
+                    transfer::import(&path, &table, &csv, &mut out)?;
+                }
             }
         }
         Some(name @ ("query" | "preview" | "commit")) => {

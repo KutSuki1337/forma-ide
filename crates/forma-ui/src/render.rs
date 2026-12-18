@@ -13,6 +13,8 @@ use winit::window::Window;
 type ErrBox = Box<dyn std::error::Error>;
 
 pub enum Presenter {
+    #[cfg(target_os = "linux")]
+    X11Tiles(Box<crate::x11_tiles::Tiles>),
     Gpu(Box<Gpu>),
     Cpu(softbuffer::Surface<Arc<Window>, Arc<Window>>),
 }
@@ -38,16 +40,33 @@ impl Presenter {
         }
         match self {
             Self::Gpu(g) => g.draw(scene, text, window),
+            #[cfg(target_os = "linux")]
+            Self::X11Tiles(v) => v.draw(scene, text, window),
             Self::Cpu(surface) => {
-                surface.resize(
-                    NonZeroU32::new(scene.w).expect("positive width"),
-                    NonZeroU32::new(scene.h).expect("positive height"),
-                )?;
-                let mut buf = surface.buffer_mut()?;
-                raster(scene, &text.atlas, &mut buf);
-                window.pre_present_notify();
-                buf.present()?;
-                Ok(())
+                let sent = (|| -> Result<(), ErrBox> {
+                    surface.resize(
+                        NonZeroU32::new(scene.w).expect("positive width"),
+                        NonZeroU32::new(scene.h).expect("positive height"),
+                    )?;
+                    let mut buf = surface.buffer_mut()?;
+                    raster(scene, &text.atlas, &mut buf);
+                    window.pre_present_notify();
+                    buf.present()?;
+                    Ok(())
+                })();
+                #[cfg(target_os = "linux")]
+                if sent.is_err() {
+                    // Without MIT-SHM, softbuffer 0.4 uses one PutImage, even
+                    // for present_with_damage. Retry the *whole* scene via
+                    // sized row strips, only on the failed native X11 path.
+                    if let Ok(mut tiled) = crate::x11_tiles::Tiles::new(window) {
+                        tiled.draw(scene, text, window)?;
+                        *self = Self::X11Tiles(Box::new(tiled));
+                        eprintln!("forma: renderer=cpu transport=x11-tiled");
+                        return Ok(());
+                    }
+                }
+                sent
             }
         }
     }

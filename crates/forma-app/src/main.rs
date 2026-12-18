@@ -49,7 +49,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     match args.as_slice() {
         [] => forma_ui::run(None)?,
         [arg] if arg == "--help" || arg == "-h" => {
-            println!("Forma IDE\n  forma-ide [--] [FILE]\n  forma-ide inspect FILE OFFSET LENGTH\n  forma-ide find-bytes FILE START HEX\n  forma-ide patch-copy FILE DEST OFFSET DELETE_LEN HEX\n  forma-ide snapshot INPUT OUTPUT WIDTH HEIGHT SCALE\n  forma-ide run PROGRAM [ARG ...]\n  forma-ide tests list|run|retry PROJECT [OPTIONS]\n  forma-ide uuid\n  forma-ide base64 encode|decode\n  forma-ide color '#RRGGBB'");
+            println!("Forma IDE\n  forma-ide [--] [FILE]\n  forma-ide inspect FILE OFFSET LENGTH\n  forma-ide line-offset FILE LINE_1_BASED\n  forma-ide find-bytes FILE START HEX\n  forma-ide patch-copy FILE DEST OFFSET DELETE_LEN HEX\n  forma-ide snapshot INPUT OUTPUT WIDTH HEIGHT SCALE\n  forma-ide run PROGRAM [ARG ...]\n  forma-ide tests list|run|retry PROJECT [OPTIONS]\n  forma-ide debug python PYTHON DEBUGPY_HOME SCRIPT LINE [--show-locals] [--stop]\n  forma-ide uuid\n  forma-ide base64 encode|decode\n  forma-ide color '#RRGGBB'");
         }
         [arg] if arg == "--version" || arg == "-V" => {
             println!("Forma IDE {}", env!("CARGO_PKG_VERSION"))
@@ -61,6 +61,22 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         ),
         [mode, action] if mode == "base64" && (action == "encode" || action == "decode") => {
             local_tools::base64(action == "encode", io::stdin().lock(), io::stdout().lock())?;
+        }
+        [mode, file, line] if mode == "line-offset" => {
+            let line = number(line)?;
+            if line == 0 {
+                return Err("line numbers start at 1".into());
+            }
+            let doc = forma_text::PagedDocument::open(file)?;
+            let mut rows = doc.new_line_index();
+            let cancel = AtomicBool::new(false);
+            while rows.known_line_count() < line && !rows.is_complete() {
+                doc.index_next(&mut rows, 8 * 1024 * 1024, &cancel)?;
+            }
+            match doc.indexed_line_start(&rows, line - 1, &cancel)? {
+                Some(offset) => println!("{offset}"),
+                None => return Ok(ExitCode::FAILURE),
+            }
         }
         [mode, file, start, pattern] if mode == "find-bytes" => {
             let doc = forma_text::PagedDocument::open(file)?;
@@ -96,6 +112,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 number(length)?,
                 io::stdout().lock(),
             )?;
+        }
+        [mode, tail @ ..] if mode == "debug" => {
+            return Ok(forma_tools::dap::cli(tail)?);
         }
         [mode, tail @ ..] if mode == "tests" => {
             return Ok(forma_tools::cargo_tests::cli(tail)?);

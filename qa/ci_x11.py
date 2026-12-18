@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""CI runner for native gates. Public output is restricted to fixed status categories."""
+
+import argparse
+import ctypes
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+MODES = {
+    "cpu": ("1920x1080x24", "native_x11.py", "--renderer", "cpu"),
+    "cpu-300": ("3840x2160x24", "native_x11.py", "--renderer", "cpu", "--scale", "3"),
+    "vulkan": ("1920x1080x24", "native_x11.py", "--renderer", "vulkan"),
+    "fallback": ("1920x1080x24", "native_x11.py", "--renderer", "fallback"),
+    "hex": ("1920x1080x24", "native_hex_x11.py", "--renderer", "cpu"),
+    "cpu-4k": ("3840x2160x24", "native_x11.py", "--renderer", "cpu",
+               "--window-size", "3840x2160", "--require-x11-tiled"),
+}
+
+
+def stage(directory, value):
+    (directory / "phase").write_text(value, encoding="ascii")
+
+
+def child(mode, directory):
+    stage(directory, "X11_CONNECTION")
+    if subprocess.run(["xdpyinfo"], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL, timeout=10).returncode:
+        return 1
+    stage(directory, "XKB_RUNTIME")
+    try:
+        for lib in ("libX11-xcb.so.1", "libxcb-xkb.so.1", "libxkbcommon-x11.so.0"):
+            ctypes.CDLL(lib)
+    except OSError:
+        return 1
+    stage(directory, "NATIVE_TEST")
+    _, script, *args = MODES[mode]
+    command = [sys.executable, str(Path(__file__).with_name(script)), *args,
+               "--out", str(directory / "native")]
+    if mode == "hex":
+        command += ["--fixture-parent", str(directory)]
+    return subprocess.run(command, timeout=240, check=False).returncode
+
+
+def failure(directory):
+    status = (directory / "phase").read_text(encoding="ascii") if (
+        directory / "phase"
+    ).is_file() else "DISPLAY_START"
+    if status in {"DISPLAY_START", "X11_CONNECTION", "XKB_RUNTIME"}:
+        if status == "DISPLAY_START":
+            log = (directory / "display.log")
+            text = log.read_text(encoding="utf-8", errors="replace").lower() if log.is_file() else ""
+            if "font" in text and "fixed" in text:
+                return "X11_CORE_FONTS"
+            if "xkeyboard" in text or "keymap" in text or "xkbcomp" in text:
+                return "X11_KEYMAP_SETUP"
+            if "xauth" in text:
+                return "X11_AUTH_SETUP"
+        return status
+    run_log = directory / "check.log"
+    text = run_log.read_text(encoding="utf-8", errors="replace").lower() if run_log.is_file() else ""
+    if "xkbcommon" in text or "xkb extension" in text:
+        return "APP_XKB_INIT"
+    if "mapped x11 window" in text or "exited unexpectedly" in text:
+        return "APP_WINDOW_OR_PROCESS"
+    if "renderer declaration" in text or "x11-tiled" in text:
+        return "RENDERER_SELECTION"
+    if "drawn frame" in text or "imagemagick" in text:
+        return "FRAME_CAPTURE"
+    if "clipboard" in text:
+        return "CLIPBOARD_OR_INPUT"
+    if "snapshot" in text or "journal" in text:
+        return "CRASH_RECOVERY"
+    if "title" in text:
+        return "EDITOR_INPUT"
+    return "NATIVE_TEST_ASSERTION"
+
+
+def run(mode):
+    tools = ("xvfb-run", "Xvfb", "xauth", "xkbcomp", "xdpyinfo", "xdotool", "xclip")
+    if not all(map(shutil.which, tools)):
+        return "QA_TOOLS"
+    if sys.version_info < (3, 11):
+        return "PYTHON_RUNTIME"
+    env = dict(os.environ, LC_ALL="C.UTF-8", PYTHONDONTWRITEBYTECODE="1")
+    if mode == "vulkan":
+        drivers = sorted(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
+        if not drivers:
+            return "VULKAN_ICD"
+        env["VK_DRIVER_FILES"] = str(drivers[0])
+    with tempfile.TemporaryDirectory(prefix="forma-ci-x11-") as work:
+        directory = Path(work)
+        stage(directory, "DISPLAY_START")
+        screen = MODES[mode][0]
+        server = f"-screen 0 {screen} -dpi 96 -nolisten tcp"
+        if mode == "cpu-4k":
+            server += " -extension MIT-SHM"
+        cmd = ["xvfb-run", "-a", "-e", str(directory / "display.log"), "-s", server,
+               sys.executable, str(Path(__file__).resolve()), mode, "--child", str(directory)]
+        try:
+            with (directory / "check.log").open("xb") as log:
+                code = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
+                                      timeout=280, check=False).returncode
+        except subprocess.TimeoutExpired:
+            return "QA_TIMEOUT"
+        except OSError:
+            return "QA_STARTUP"
+        return None if code == 0 else failure(directory)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scenario", choices=MODES)
+    parser.add_argument("--child", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.child:
+        # This process is invoked only by its wrapper, which redirects both
+        # streams and does not publish test output.
+        raise SystemExit(child(args.scenario, args.child))
+    try:
+        problem = run(args.scenario)
+    except Exception:
+        problem = "QA_INFRASTRUCTURE"
+    print(f"FORMA_QA {args.scenario}: {'FAIL ' + problem if problem else 'PASS'}", flush=True)
+    raise SystemExit(1 if problem else 0)

@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod metadata;
 use crate::{Error, Revision, MAX_DOCUMENT_BYTES};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -179,7 +181,22 @@ pub(crate) fn publish(
 
 pub(crate) struct Published {
     pub sync_error: Option<io::Error>,
+    #[cfg(not(windows))]
     pub temp_meta: fs::Metadata,
+    #[cfg(windows)]
+    pub witness: File,
+}
+
+#[cfg(windows)]
+fn publication_witness(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use winx::file::ShareMode;
+    // Open only after the final write handle closes. Pin the actual object,
+    // permit rename/delete, and deny new writers until post-commit validation.
+    OpenOptions::new()
+        .read(true)
+        .share_mode((ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_DELETE).bits())
+        .open(path)
 }
 
 /// Shared bounded/no-clobber publication for resident and paged documents.
@@ -211,6 +228,8 @@ pub(crate) fn atomic_file(
         )
         .into());
     }
+    #[cfg(windows)]
+    let witness: File;
     if replace {
         // Preserve the usual filesystem permissions. Do not silently detach a
         // hard link or replace a special/privileged file with an ordinary one.
@@ -235,9 +254,17 @@ pub(crate) fn atomic_file(
             }
         }
         file.set_permissions(meta.permissions())?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let metadata_guard = metadata::carry(path, &file, &meta)?;
         file.sync_all()?;
-        drop(file); // Windows may require both handles closed to perform rename.
+        drop(file);
+        #[cfg(windows)]
+        {
+            witness = publication_witness(&temp.0)?;
+        }
         verify()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        metadata_guard.recheck(path)?;
         // Atomic where the local filesystem supports rename-and-replace.
         // No "remove old file and try again" fallback. POSIX does not offer a
         // compare-and-swap by content; an uncooperative concurrent writer may
@@ -247,6 +274,10 @@ pub(crate) fn atomic_file(
     } else {
         file.sync_all()?;
         drop(file);
+        #[cfg(windows)]
+        {
+            witness = publication_witness(&temp.0)?;
+        }
         verify()?;
         // Link publication is atomic and refuses an existing destination.
         // On filesystems that cannot link, fail and leave the destination alone.
@@ -265,6 +296,62 @@ pub(crate) fn atomic_file(
     let sync_error = None;
     Ok(Published {
         sync_error,
+        #[cfg(not(windows))]
         temp_meta,
+        #[cfg(windows)]
+        witness,
     })
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    #[test]
+    fn injected_storage_full_and_last_moment_cancel_preserve_original() {
+        let root = loop {
+            let candidate = std::env::temp_dir().join(format!(
+                "forma-io-fault-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("temporary test folder: {e}"),
+            }
+        };
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Cleanup(root);
+        let target = root.0.join("only-source");
+        fs::write(&target, "old").unwrap();
+        let failed = atomic_file(
+            &target,
+            true,
+            3,
+            |f| {
+                f.write_all(b"n")?;
+                Err(io::Error::from(io::ErrorKind::StorageFull).into())
+            },
+            || Ok(()),
+        );
+        assert!(matches!(failed,Err(Error::Io(e)) if e.kind()==io::ErrorKind::StorageFull));
+        let cancelled = atomic_file(
+            &target,
+            true,
+            3,
+            |f| {
+                f.write_all(b"new")?;
+                Ok(())
+            },
+            || Err(Error::Cancelled),
+        );
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        assert_eq!(fs::read(target).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
 }

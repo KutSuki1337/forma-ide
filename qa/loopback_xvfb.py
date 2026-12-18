@@ -31,6 +31,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screen", default="1920x1080x24")
     parser.add_argument("--dpi", type=int, default=96)
+    parser.add_argument("--disable-mit-shm", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -55,11 +56,12 @@ def main():
         env = dict(os.environ, DISPLAY=f"127.0.0.1:{number}", XAUTHORITY=str(authority))
         subprocess.run(["xauth", "add", env["DISPLAY"], "MIT-MAGIC-COOKIE-1",
                         secrets.token_hex(16)], check=True, timeout=5, env=env)
+        extensions = ["-extension", "MIT-SHM"] if args.disable_mit_shm else []
         with tempfile.TemporaryFile() as logs:
             server = subprocess.Popen(
                 ["Xvfb", f":{number}", "-screen", "0", args.screen, "-dpi", str(args.dpi),
                  "-nolisten", "local", "-nolisten", "unix", "-nolisten", "inet6",
-                 "-listen", "inet", "-auth", str(authority), "-noreset"],
+                 "-listen", "inet", "-auth", str(authority), "-noreset", *extensions],
                 stdout=logs, stderr=subprocess.STDOUT, env=env,
             )
             try:

@@ -9,7 +9,7 @@
 mod encoding;
 mod file_io;
 mod paged;
-pub use paged::{PagedDocument, TextWindow, MAX_WINDOW_BYTES};
+pub use paged::{PagedDocument, SparseLineIndex, TextWindow, MAX_WINDOW_BYTES};
 mod rope;
 pub use encoding::Encoding;
 use rope::Rope;
@@ -57,6 +57,7 @@ impl fmt::Display for LineEnding {
 pub enum Error {
     Io(io::Error),
     Cancelled,
+    StaleIndex,
     Limit(&'static str),
     InvalidByteRange { start: u64, end: u64 },
     InvalidRange { start: u64, end: u64 },
@@ -72,6 +73,7 @@ pub enum Error {
     NotRegular(PathBuf),
     ReadOnly(PathBuf),
     SpecialFile(PathBuf),
+    ProtectedMetadata(PathBuf),
     CommittedButNotSynced(io::Error),
     CommittedButChanged(PathBuf),
 }
@@ -79,6 +81,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => e.fmt(f),
+            Self::StaleIndex => f.write_str("индекс строк относится к предыдущей редакции; перестройте индекс"),
             Self::Cancelled => f.write_str("операция отменена"),
             Self::Limit(reason) => f.write_str(reason),
             Self::InvalidByteRange { start, end } => write!(f, "недопустимый диапазон байтов: {start}..{end}"),
@@ -94,6 +97,7 @@ impl fmt::Display for Error {
             Self::WouldOverwrite(p) => write!(f,"файл уже существует; для сохранения копии выберите новое имя: {}",p.display()),
             Self::NotRegular(p) => write!(f,"это не обычный файл: {}",p.display()),
             Self::ReadOnly(p) => write!(f,"файл только для чтения: {}",p.display()),
+            Self::ProtectedMetadata(p) => write!(f,"нельзя гарантировать сохранность владельца, прав или атрибутов файла; сохраните копию: {}",p.display()),
             Self::SpecialFile(p) => write!(f,"у файла особые права или несколько жёстких ссылок; сохраните копию: {}",p.display()),
             Self::CommittedButChanged(p) => write!(f,"файл был сохранён, но источник или целевой путь снова изменился; откройте его заново: {}",p.display()),
             Self::CommittedButNotSynced(e) => write!(f,"файл заменён, но подтвердить сброс каталога на диск не удалось: {e}"),

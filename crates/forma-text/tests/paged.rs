@@ -412,3 +412,36 @@ fn cancel_search_after_first_dense_block() {
     assert!(matches!(err, Error::Cancelled));
     assert!(last > 0 && last < 499_900);
 }
+
+#[test]
+fn own_replacement_is_accepted_but_a_different_same_time_file_is_not() {
+    let tmp = Fixture::new();
+    let path = tmp.join("data");
+    let other = tmp.join("other");
+    fs::write(&path, b"abcde").unwrap();
+    let mut doc = PagedDocument::open(&path).unwrap();
+    let cancel = AtomicBool::new(false);
+    for expected in [b"12345", b"bcdef"] {
+        doc.replace(0..5, expected).unwrap();
+        doc.save(&cancel).unwrap();
+        assert_eq!(doc.read_window(0, 5).unwrap(), expected);
+        assert!(doc.undo());
+        assert!(doc.redo());
+        assert!(!doc.is_dirty());
+    }
+    doc.replace(0..1, b"!").unwrap();
+    let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&other, b"other").unwrap();
+    // Set time using a *separate* handle after the writing handle closes.
+    // The test must actually equalize the timestamps, not only request it.
+    let clock = OpenOptions::new().write(true).open(&other).unwrap();
+    clock.set_modified(stamp).unwrap();
+    drop(clock);
+    fs::rename(&other, &path).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+    assert!(matches!(
+        doc.save(&cancel),
+        Err(Error::ExternallyChanged(_))
+    ));
+    assert_eq!(fs::read(path).unwrap(), b"other");
+}

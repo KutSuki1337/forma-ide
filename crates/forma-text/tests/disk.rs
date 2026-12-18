@@ -191,3 +191,67 @@ fn reconcile_background_save_preserves_subsequent_input() {
     assert!(!unrelated.adopt_saved_baseline(&snapshot));
     assert!(unrelated.path().is_none());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preserving_opaque_user_attrs_including_empty_and_nul_values() {
+    use rustix::fs::{fgetxattr, fsetxattr, XattrFlags};
+    use std::fs::File;
+    let tmp = Dir::new();
+    let path = tmp.join("tagged");
+    fs::write(&path, b"data").unwrap();
+    let f = File::open(&path).unwrap();
+    fsetxattr(&f, "user.forma.test", b"\x00tag\xff", XattrFlags::empty()).unwrap();
+    fsetxattr(&f, "user.forma.empty", b"", XattrFlags::empty()).unwrap();
+    drop(f);
+    let mut d = Document::open(&path).unwrap();
+    d.insert(0, "!").unwrap();
+    d.save().unwrap();
+    let f = File::open(&path).unwrap();
+    let mut buf = [0u8; 32];
+    let n = fgetxattr(&f, "user.forma.test", &mut buf[..]).unwrap();
+    assert_eq!(&buf[..n], b"\x00tag\xff");
+    assert_eq!(fgetxattr(&f, "user.forma.empty", &mut buf[..]).unwrap(), 0);
+    assert_eq!(fs::read(&path).unwrap(), b"!data");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires POSIX ACL-enabled TMPDIR; some tmpfs mounts do not implement ACLs"]
+fn preexisting_posix_acl_survives_atomic_replace() {
+    use rustix::fs::{fgetxattr, fsetxattr, XattrFlags};
+    use std::fs::File;
+    let tmp = Dir::new();
+    let path = tmp.join("acl");
+    fs::write(&path, b"data").unwrap();
+    let f = File::open(&path).unwrap();
+    // Linux UAPI POSIX ACL xattr v2. Named UID grants read only for this
+    // throwaway fixture; no real user, directory or external ACL is altered.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, access, id) in [
+        (1u16, 6u16, u32::MAX),
+        (
+            2,
+            4,
+            std::os::unix::fs::MetadataExt::uid(&f.metadata().unwrap()),
+        ),
+        (4, 0, u32::MAX),
+        (16, 4, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(access.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    fsetxattr(&f, "system.posix_acl_access", &acl, XattrFlags::empty()).unwrap();
+    let mut buf = [0u8; 256];
+    let n = fgetxattr(&f, "system.posix_acl_access", &mut buf[..]).unwrap();
+    let original = buf[..n].to_vec();
+    drop(f);
+    let mut d = Document::open(&path).unwrap();
+    d.insert(0, "!").unwrap();
+    d.save().unwrap();
+    let f = File::open(&path).unwrap();
+    let n = fgetxattr(&f, "system.posix_acl_access", &mut buf[..]).unwrap();
+    assert_eq!(&buf[..n], original);
+}

@@ -11,3 +11,6 @@ mod text;
 mod theme;
 mod view;
 pub use shell::{run, snapshot};
+
+#[cfg(target_os = "linux")]
+mod x11_tiles;

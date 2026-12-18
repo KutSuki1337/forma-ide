@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -117,11 +118,14 @@ def matches_snapshot(profile, saved_bytes, dirty_bytes):
 
 
 class Desktop:
-    def __init__(self, binary, out, fixture, renderer, scale, report):
+    def __init__(self, binary, out, fixture, renderer, scale, report,
+                 window_size=None, require_x11_tiled=False):
         self.binary = binary
         self.out = out
         self.fixture = fixture
         self.renderer = renderer
+        self.window_size = window_size
+        self.require_x11_tiled = require_x11_tiled
         self.profile = fixture / "profile"
         self.report = report
         self.clip = None
@@ -187,6 +191,10 @@ class Desktop:
                                       lambda: self.renderer_message(self.log))
         self.report["renderers"].append({"phase": phase, "log": actual_renderer})
         invoke("xdotool", "windowfocus", window, check=True)
+        if self.window_size is not None:
+            width, height = self.window_size
+            invoke("xdotool", "windowsize", "--sync", window, str(width), str(height),
+                   check=True, timeout=10)
         return window
 
     def assert_alive(self):
@@ -268,8 +276,14 @@ class Desktop:
             if details.returncode != 0:
                 return None
             width, height, colors = map(int, details.stdout.split())
+            if self.window_size is not None and (width, height) != self.window_size:
+                return None
             return (width, height, colors) if width >= 320 and height >= 240 and colors >= 8 else None
         width, height, colors = wait_until(f"drawn frame {name}", fresh_present)
+        if self.require_x11_tiled:
+            wait_until("bounded X11 tiled transport after GPU/SHM are unavailable",
+                       lambda: self.assert_alive() and "transport=x11-tiled" in
+                       self.log.read_text(encoding="utf-8", errors="replace"))
         self.report["screenshots"].append({
             "file": out.name, "width": width, "height": height, "colors": colors,
             "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
@@ -374,7 +388,18 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new directory for native PNGs and logs")
     parser.add_argument("--renderer", choices=("cpu", "vulkan", "fallback"), required=True)
     parser.add_argument("--scale", type=float, default=1.0, choices=(1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0))
+    parser.add_argument("--window-size", metavar="WIDTHxHEIGHT",
+                        help="force the real X11 window to these physical pixel dimensions")
+    parser.add_argument("--require-x11-tiled", action="store_true",
+                        help="require the bounded CPU transport on an X11 server without SHM")
     args = parser.parse_args()
+    size = None
+    if args.window_size is not None:
+        if not re.fullmatch(r"[1-9]\d{2,3}x[1-9]\d{2,3}", args.window_size):
+            parser.error("--window-size must be WIDTHxHEIGHT in pixels")
+        size = tuple(map(int, args.window_size.split("x")))
+    if args.require_x11_tiled and (size is None or args.renderer == "vulkan"):
+        parser.error("--require-x11-tiled expects a CPU scenario and explicit --window-size")
     require(sys.platform == "linux", "The X11 native driver currently runs on Linux")
     require(os.environ.get("DISPLAY"), "Run on a dedicated X11 display (e.g. xvfb-run)")
     require(shutil.which("xdotool") and shutil.which("xclip"), "Install xdotool and xclip")
@@ -396,6 +421,8 @@ def main():
         "git_worktree_clean": not git_status.stdout if git_status.returncode == 0 else None,
         "requested_renderer": args.renderer,
         "scale_override": args.scale,
+        "requested_window_size": size,
+        "required_x11_tiled_transport": args.require_x11_tiled,
         "scope": "Native X11 desktop E2E; Xvfb does not constitute a physical DPI/IME/latency test.",
         "renderers": [],
         "passed": [],
@@ -403,7 +430,8 @@ def main():
     }
     try:
         with tempfile.TemporaryDirectory(prefix="forma-qa-native-") as directory:
-            desktop = Desktop(binary, out, Path(directory), args.renderer, args.scale, report)
+            desktop = Desktop(binary, out, Path(directory), args.renderer, args.scale, report,
+                              window_size=size, require_x11_tiled=args.require_x11_tiled)
             try:
                 exercise(desktop)
             finally:

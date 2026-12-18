@@ -191,6 +191,10 @@ impl Group {
         Ok(self.child.try_wait()?.is_some())
     }
 
+    pub fn finish_after_observed_exit(&mut self) -> io::Result<ExitStatus> {
+        self.finish()
+    }
+
     pub fn finish(&mut self) -> io::Result<ExitStatus> {
         // SAFETY: kill by owned job HANDLE, never by a recycled numeric PID.
         check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })?;

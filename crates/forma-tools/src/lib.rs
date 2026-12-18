@@ -8,11 +8,12 @@
 //! control sequences as commands in a privileged terminal.
 
 pub mod cargo_tests;
+pub mod dap;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
@@ -322,33 +323,7 @@ impl Capture {
     }
 }
 
-fn execute(
-    spec: &CommandSpec,
-    cancellation: &AtomicBool,
-    events: Option<&SyncSender<OutputChunk>>,
-) -> io::Result<RunResult> {
-    let started = Instant::now();
-    if spec.program.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "executable is empty",
-        ));
-    }
-    let mut cmd = platform::command(&spec.program)?;
-    let cancelled = cancellation.load(Ordering::Acquire);
-    if cancelled || spec.timeout.is_zero() {
-        return Ok(RunResult {
-            cancelled,
-            timed_out: !cancelled,
-            elapsed: started.elapsed(),
-            ..Default::default()
-        });
-    }
-
-    let (out_read, out_write) = io::pipe()?;
-    let (err_read, err_write) = io::pipe()?;
-    let mut out = Capture::new(out_read, Stream::Stdout)?;
-    let mut err = Capture::new(err_read, Stream::Stderr)?;
+fn set_tool_environment(cmd: &mut Command) {
     cmd.env_clear();
     // Read only explicitly allowed names; never enumerate, log, or persist
     // the host environment. Keep dynamic loaders, wrappers, proxies, tokens,
@@ -383,6 +358,36 @@ fn execute(
             cmd.env(name, value);
         }
     }
+}
+
+fn execute(
+    spec: &CommandSpec,
+    cancellation: &AtomicBool,
+    events: Option<&SyncSender<OutputChunk>>,
+) -> io::Result<RunResult> {
+    let started = Instant::now();
+    if spec.program.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "executable is empty",
+        ));
+    }
+    let mut cmd = platform::command(&spec.program)?;
+    let cancelled = cancellation.load(Ordering::Acquire);
+    if cancelled || spec.timeout.is_zero() {
+        return Ok(RunResult {
+            cancelled,
+            timed_out: !cancelled,
+            elapsed: started.elapsed(),
+            ..Default::default()
+        });
+    }
+
+    let (out_read, out_write) = io::pipe()?;
+    let (err_read, err_write) = io::pipe()?;
+    let mut out = Capture::new(out_read, Stream::Stdout)?;
+    let mut err = Capture::new(err_read, Stream::Stderr)?;
+    set_tool_environment(&mut cmd);
     cmd.args(&spec.args)
         .envs(spec.environment.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
@@ -413,7 +418,11 @@ fn execute(
         }
     };
 
-    let status = group.finish()?;
+    let status = if cancelled || timed_out {
+        group.finish()?
+    } else {
+        group.finish_after_observed_exit()?
+    };
     // Draining after wait preserves trailing bytes from short-lived tools.
     // Even an intentionally detached Unix child that holds a writer cannot
     // retain a supervisor thread or its slot indefinitely.
