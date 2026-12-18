@@ -1,5 +1,6 @@
 use crate::bytes::{self, Grid, Page};
 use crate::tabs::{Strip, TabId, Tabs};
+use crate::tasks::{self, Tasks};
 use crate::{
     layout::Layout,
     model::{self, Cmd, Field, Loaded, Menu, Model, Next, Overlay, Prompt},
@@ -150,7 +151,10 @@ pub fn snapshot(
     let mut interaction = Interact::default();
     let f = view::build(
         &m,
-        &Strip::single(&m),
+        view::Workspace {
+            tabs: &Strip::single(&m),
+            tasks: &Tasks::default(),
+        },
         &mut interaction,
         &mut t,
         width,
@@ -216,6 +220,7 @@ struct Shell {
     initial: Option<PathBuf>,
     jobs: mpsc::SyncSender<Job>,
     tabs: Tabs,
+    tasks: Tasks,
     journal_pending: bool,
     page_pending: bool,
     copy_after_page: bool,
@@ -240,6 +245,7 @@ impl Shell {
             initial: path,
             jobs,
             tabs: Tabs::new(),
+            tasks: Tasks::default(),
             journal_pending: false,
             page_pending: false,
             copy_after_page: false,
@@ -271,6 +277,7 @@ impl Shell {
             self.m.sidebar,
             self.m.doc.line_count(),
         )
+        .with_tasks(self.tasks.open)
     }
     fn notify(&self) {
         if let Some(w) = &self.window {
@@ -368,7 +375,7 @@ impl Shell {
                 self.switched();
             }
             Next::Exit => {
-                if self.tabs.has_dirty(&self.m) && !discard {
+                if (self.tabs.has_dirty(&self.m) || self.tasks.busy()) && !discard {
                     self.m.overlay = Some(Overlay::Confirm(Next::Exit));
                     self.interaction.focus = Some(Cmd::Cancel);
                     return;
@@ -449,12 +456,141 @@ impl Shell {
         self.interaction.focus = None;
         self.m.overlay = Some(Overlay::Prompt(p, Field::default()));
     }
+    fn seeded_prompt(&mut self, p: Prompt, value: String) {
+        self.prompt(p);
+        if let Some(Overlay::Prompt(_, f)) = &mut self.m.overlay {
+            f.insert(&value);
+            f.anchor = 0;
+        }
+    }
+    fn task_field(&mut self, kind: Prompt, field: Field) {
+        let input = &field.value;
+        let lang = self.m.lang;
+        let ok = match kind {
+            Prompt::Program => tasks::path(input).map(|p| {
+                self.tasks.draft.program = Some(p);
+                self.seeded_prompt(Prompt::Arguments, "[]".into());
+            }),
+            Prompt::Arguments => tasks::arguments(input).map(|args| {
+                self.tasks.draft.args = args;
+                let cwd = self
+                    .m
+                    .path()
+                    .and_then(Path::parent)
+                    .and_then(Path::to_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.seeded_prompt(Prompt::WorkingDir, cwd);
+            }),
+            Prompt::WorkingDir => tasks::path(input)
+                .and_then(|cwd| {
+                    Some(tasks::Plan {
+                        kind: tasks::Kind::Program,
+                        program: self.tasks.draft.program.clone()?,
+                        args: self.tasks.draft.args.clone(),
+                        cwd,
+                        manifest: None,
+                    })
+                })
+                .map(|p| {
+                    self.tasks.plan = Some(p);
+                    self.m.overlay = Some(Overlay::TaskReview);
+                }),
+            Prompt::Manifest => tasks::path(input)
+                .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")))
+                .map(|p| {
+                    self.tasks.draft.manifest = Some(p);
+                    self.prompt(Prompt::Cargo);
+                }),
+            Prompt::Cargo => tasks::path(input)
+                .and_then(|p| tasks::cargo_plan(p, self.tasks.draft.manifest.clone()?))
+                .map(|p| {
+                    self.tasks.plan = Some(p);
+                    self.m.overlay = Some(Overlay::TaskReview);
+                }),
+            _ => return,
+        };
+        if ok.is_some() {
+            self.m.notice = None;
+            self.tasks.review = 0;
+        } else {
+            self.m.err(if kind == Prompt::Arguments {
+                lang.t(
+                    "Use a JSON array of literal arguments (up to 48)",
+                    "Введите JSON-массив аргументов (до 48)",
+                    "请输入 JSON 字符串数组（最多 48 项）",
+                )
+            } else {
+                lang.t(
+                    "Enter a valid absolute path for this field",
+                    "Введите подходящий абсолютный путь",
+                    "请输入有效的绝对路径",
+                )
+            });
+            self.m.overlay = Some(Overlay::Prompt(kind, field));
+        }
+    }
     fn command(&mut self, c: Cmd, el: &ActiveEventLoop) {
-        if !self.m.can(c) {
+        if !self.m.can(c) || !self.tasks.can(c) {
             return;
         }
         use Cmd::*;
         match c {
+            TaskPanel => {
+                self.tasks.open = !self.tasks.open;
+                self.interaction.focus = None;
+                self.frame = None;
+            }
+            RunTask => {
+                self.tasks.open = true;
+                self.tasks.quiet_draft();
+                self.prompt(Prompt::Program);
+            }
+            TestTask => {
+                self.tasks.open = true;
+                self.tasks.quiet_draft();
+                let path = self
+                    .m
+                    .path()
+                    .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")))
+                    .and_then(Path::to_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.seeded_prompt(Prompt::Manifest, path);
+            }
+            StopTask => self.tasks.stop(),
+            ClearTask => self.tasks.clear(),
+            CopyTask => {
+                let text = self.tasks.copy(self.m.lang);
+                if self
+                    .clipboard()
+                    .and_then(|c| c.set_text(text).map_err(|e| e.to_string()))
+                    .is_err()
+                {
+                    self.m.err("Clipboard unavailable");
+                }
+            }
+            ApproveTask => {
+                if matches!(self.m.overlay, Some(Overlay::TaskReview)) {
+                    self.m.overlay = None;
+                    self.interaction.focus = None;
+                    self.tasks.start();
+                }
+            }
+            TaskUp | TaskDown => {
+                if matches!(self.m.overlay, Some(Overlay::TaskReview)) {
+                    self.tasks.review = if c == TaskUp {
+                        self.tasks.review.saturating_sub(1)
+                    } else {
+                        self.tasks
+                            .review
+                            .saturating_add(1)
+                            .min(self.frame.as_ref().map_or(0, |f| f.review_max))
+                    };
+                } else {
+                    self.tasks.move_scroll(c == TaskUp, 4);
+                }
+            }
             SelectTab(id) => {
                 self.tabs.select(&mut self.m, id);
                 self.switched();
@@ -522,6 +658,7 @@ impl Shell {
                 }
             }
             Cancel => {
+                self.tasks.quiet_draft();
                 self.m.overlay = None;
                 self.m.preedit.clear();
                 self.interaction.focus = None;
@@ -534,7 +671,7 @@ impl Shell {
             MenuRow(n) => {
                 if let Some(Overlay::Menu(menu, _)) = self.m.overlay.as_ref() {
                     if let Some(cmd) = menu.commands().get(n).copied() {
-                        if self.m.can(cmd) {
+                        if self.m.can(cmd) && self.tasks.can(cmd) {
                             self.m.overlay = None;
                             self.interaction.focus = None;
                             self.command(cmd, el);
@@ -546,11 +683,16 @@ impl Shell {
                 match self.m.overlay.take() {
                     Some(Overlay::Prompt(kind, field)) => {
                         self.m.preedit.clear();
-                        if field.value.is_empty() {
+                        if field.value.is_empty() && kind != Prompt::Arguments {
                             self.prompt(kind);
                             return;
                         }
                         match kind {
+                            Prompt::Program
+                            | Prompt::Arguments
+                            | Prompt::WorkingDir
+                            | Prompt::Manifest
+                            | Prompt::Cargo => self.task_field(kind, field),
                             Prompt::Open => {
                                 self.start_next(Next::Open(PathBuf::from(field.value)), el, false)
                             }
@@ -573,7 +715,7 @@ impl Shell {
                             }
                         }
                     }
-                    Some(Overlay::Confirm(_)) => {}
+                    Some(Overlay::Confirm(_) | Overlay::TaskReview) => {}
                     Some(Overlay::Menu(k, n)) => {
                         if let Some(cmd) = k.commands().get(n) {
                             self.command(*cmd, el);
@@ -581,7 +723,8 @@ impl Shell {
                     }
                     None => {}
                 }
-                self.interaction.focus = None;
+                self.interaction.focus =
+                    matches!(self.m.overlay, Some(Overlay::TaskReview)).then_some(Cmd::Cancel);
             }
         }
         if matches!(c, Undo | Redo | ZoomIn | ZoomOut | ZoomReset | Submit) {
@@ -709,6 +852,51 @@ impl Shell {
         }
         if !self.m.preedit.is_empty() {
             return;
+        }
+        if matches!(self.m.overlay, Some(Overlay::TaskReview)) {
+            match k {
+                Key::Named(NamedKey::Tab | NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                    self.interaction.focus =
+                        Some(if self.interaction.focus == Some(Cmd::ApproveTask) {
+                            Cmd::Cancel
+                        } else {
+                            Cmd::ApproveTask
+                        })
+                }
+                Key::Named(NamedKey::ArrowUp | NamedKey::PageUp) => self.command(Cmd::TaskUp, el),
+                Key::Named(NamedKey::ArrowDown | NamedKey::PageDown) => {
+                    self.command(Cmd::TaskDown, el)
+                }
+                Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                    self.command(self.interaction.focus.unwrap_or(Cmd::Cancel), el)
+                }
+                _ => {}
+            }
+            self.notify();
+            return;
+        }
+        if self.m.overlay.is_none() {
+            if k == Key::Named(NamedKey::F5) && (shift || self.mods.control_key()) {
+                self.command(if shift { Cmd::StopTask } else { Cmd::RunTask }, el);
+                return;
+            }
+            if cmd && shift {
+                let c = match k {
+                    Key::Character(ch) => match ch.to_lowercase().as_str() {
+                        "r" => Some(Cmd::TaskPanel),
+                        "t" => Some(Cmd::TestTask),
+                        "c" if self.tasks.open => Some(Cmd::CopyTask),
+                        _ => None,
+                    },
+                    Key::Named(NamedKey::ArrowUp) if self.tasks.open => Some(Cmd::TaskUp),
+                    Key::Named(NamedKey::ArrowDown) if self.tasks.open => Some(Cmd::TaskDown),
+                    _ => None,
+                };
+                if let Some(c) = c {
+                    self.command(c, el);
+                    return;
+                }
+            }
         }
         if k == Key::Named(NamedKey::F6) {
             self.cycle_focus(shift);
@@ -953,7 +1141,10 @@ impl Shell {
         let Some(text) = &mut self.t else { return };
         let f = view::build(
             &self.m,
-            &self.tabs.strip(&self.m),
+            view::Workspace {
+                tabs: &self.tabs.strip(&self.m),
+                tasks: &self.tasks,
+            },
             &mut self.interaction,
             text,
             size.width,
@@ -1181,6 +1372,16 @@ impl ApplicationHandler<Complete> for Shell {
                         p.y as f32 / (crate::theme::LINE * self.m.zoom * self.scale()),
                     ),
                 };
+                if self
+                    .layout()
+                    .tasks
+                    .contains(self.interaction.pointer.0, self.interaction.pointer.1)
+                {
+                    self.tasks
+                        .move_scroll(rows > 0., rows.abs().ceil() as usize);
+                    self.notify();
+                    return;
+                }
                 self.pixel_scroll -= rows;
                 let step = self.pixel_scroll.trunc() as i64;
                 self.pixel_scroll -= step as f32;
@@ -1213,6 +1414,9 @@ impl ApplicationHandler<Complete> for Shell {
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
+        if self.tasks.poll() && self.tasks.open {
+            self.notify();
+        }
         if !self.journal_pending && !self.m.busy {
             if let Some((deadline, id)) = self.tabs.next_journal(&self.m) {
                 if now >= deadline {
@@ -1240,7 +1444,12 @@ impl ApplicationHandler<Complete> for Shell {
         } else {
             self.tabs.next_journal(&self.m).map(|p| p.0)
         };
-        let next = journal.into_iter().chain(self.anim_at).min();
+        let task_check = self.tasks.busy().then_some(now + Duration::from_millis(32));
+        let next = journal
+            .into_iter()
+            .chain(self.anim_at)
+            .chain(task_check)
+            .min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

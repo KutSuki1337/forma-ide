@@ -1,6 +1,7 @@
 //! Offline per-buffer syntax and source declaration indexing. No project
 //! imports, code execution, macro expansion, LSP or type inference.
 #![forbid(unsafe_code)]
+pub mod highlight;
 mod python;
 mod rust;
 use serde::Serialize;
@@ -43,6 +44,7 @@ pub const LANGUAGES: &[LanguageInfo] = &[
             "declarations",
             "qualified-name-lookup",
             "identifier-ranges",
+            "lexical-highlight",
         ],
         limitations: &[
             "no-expansion",
@@ -60,6 +62,7 @@ pub const LANGUAGES: &[LanguageInfo] = &[
             "declarations",
             "qualified-name-lookup",
             "identifier-ranges",
+            "lexical-highlight",
         ],
         limitations: &[
             "no-import-resolution",

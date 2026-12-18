@@ -9,6 +9,7 @@
 
 pub mod cargo_tests;
 pub mod dap;
+pub mod git;
 pub mod terminal;
 
 use std::ffi::{OsStr, OsString};

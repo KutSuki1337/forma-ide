@@ -816,6 +816,8 @@ dependencies = [
  "forma-tools",
  "forma-ui",
  "getrandom 0.4.4",
+ "serde",
+ "serde_json",
  "time",
 ]
 
@@ -825,6 +827,7 @@ version = "0.1.0"
 dependencies = [
  "forma-text",
  "proc-macro2",
+ "ra-ap-rustc_lexer",
  "rustpython-parser",
  "serde",
  "serde_json",
@@ -869,9 +872,12 @@ dependencies = [
  "cosmic-text",
  "forma-recovery",
  "forma-text",
+ "forma-tools",
  "png",
  "pollster",
+ "serde_json",
  "softbuffer",
+ "tempfile",
  "wgpu",
  "winit",
  "x11rb",
@@ -2169,6 +2175,17 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "ra-ap-rustc_lexer"
+version = "0.138.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b991347666d7f8334c9d9204914d853720baaa9de0015e08f87c9ba29593338"
+dependencies = [
+ "memchr",
+ "unicode-properties",
+ "unicode-xid",
+]
 
 [[package]]
 name = "rand"

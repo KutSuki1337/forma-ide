@@ -14,6 +14,7 @@ mod native;
 mod native;
 
 pub use cli::cli;
+pub use render::OutputText;
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -23,8 +24,6 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
-use render::Transcript;
 
 pub const MAX_SESSIONS: usize = 6;
 pub const MAX_INPUT_BYTES: usize = 4096;
@@ -420,7 +419,7 @@ fn read_output(
     out: SyncSender<TerminalOutput>,
 ) -> io::Result<OutputStatus> {
     let mut buffer = [0; READ_BYTES];
-    let mut transcript = Transcript::default();
+    let mut transcript = OutputText::default();
     let mut stats = OutputStatus::default();
     let mut final_drain = None;
     loop {
@@ -436,7 +435,7 @@ fn read_output(
                 return Ok(stats);
             }
             Ok(n) => {
-                let text = transcript.feed(&buffer[..n]);
+                let text = transcript.feed(&buffer[..n])?;
                 let len = text.len();
                 if len != 0 && out.try_send(TerminalOutput { text }).is_err() {
                     stats.dropped = stats.dropped.saturating_add(len as u64);

@@ -8,6 +8,7 @@ mod render;
 mod scene;
 mod shell;
 mod tabs;
+mod tasks;
 mod text;
 mod theme;
 mod view;

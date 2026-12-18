@@ -6,11 +6,7 @@ use syn::{spanned::Spanned, visit::Visit, Fields, Ident, ImplItem, Item, TraitIt
 pub(super) fn analyze(out: &mut Indexer<'_>) -> Result<(), Error> {
     // Match syn's shebang convention without shifting any later byte positions.
     let mut masked;
-    let input = if out.source.strip_prefix("#!").is_some_and(|tail| {
-        let t = tail.trim_start();
-        !(t.starts_with('[') || t.starts_with("//") || t.starts_with("/*"))
-    }) {
-        let n = out.source.find('\n').unwrap_or(out.source.len());
+    let input = if let Some(n) = ra_ap_rustc_lexer::strip_shebang(out.source) {
         masked = " ".repeat(n);
         masked.push_str(&out.source[n..]);
         &masked

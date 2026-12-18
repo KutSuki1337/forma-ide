@@ -2,8 +2,11 @@ use forma_lang::{analyze, detect, Error, Kind, Language, Lookup, MAX_SOURCE_BYTE
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-const RUST: &str = include_str!("fixtures/outline.rs");
-const PY: &str = include_str!("fixtures/outline.py");
+mod support;
+use support::normalized;
+
+const RUST: &[u8] = include_bytes!("fixtures/outline.rs");
+const PY: &[u8] = include_bytes!("fixtures/outline.py");
 static RUN: AtomicBool = AtomicBool::new(false);
 fn symbol<'a>(a: &'a forma_lang::Analysis, q: &str) -> &'a forma_lang::Symbol {
     match a.lookup(q) {
@@ -48,8 +51,9 @@ fn assert_spans(src: &str, analysis: &forma_lang::Analysis) {
 }
 #[test]
 fn rust_ast_ignores_literals_comments_macro_expansions_and_maps_declarations() {
-    let a = analyze(Language::Rust, RUST, &RUN).unwrap();
-    assert_spans(RUST, &a);
+    let source = normalized(RUST);
+    let a = analyze(Language::Rust, &source, &RUN).unwrap();
+    assert_spans(&source, &a);
     for (name, kind) in [
         ("дом", Kind::Module),
         ("дом::Окно", Kind::Struct),
@@ -76,8 +80,9 @@ fn rust_ast_ignores_literals_comments_macro_expansions_and_maps_declarations() {
 }
 #[test]
 fn python_ast_ignores_noncode_distinguishes_methods_and_traverses_suites() {
-    let a = analyze(Language::Python, PY, &RUN).unwrap();
-    assert_spans(PY, &a);
+    let source = normalized(PY);
+    let a = analyze(Language::Python, &source, &RUN).unwrap();
+    assert_spans(&source, &a);
     for (name, kind) in [
         ("Окно", Kind::Class),
         ("Окно.ширина", Kind::Field),
@@ -184,7 +189,7 @@ fn anchored_root_name_resolves_but_short_lookup_stays_ambiguous() {
         (Language::Python, PY, ".рисуй"),
         (Language::Rust, RUST, "::рисуй"),
     ] {
-        let a = analyze(lang, code, &RUN).unwrap();
+        let a = analyze(lang, &normalized(code), &RUN).unwrap();
         assert_eq!(symbol(&a, root).qualified, "рисуй");
         assert!(matches!(a.lookup("рисуй"), Lookup::Ambiguous { .. }));
     }
@@ -193,4 +198,31 @@ fn anchored_root_name_resolves_but_short_lookup_stays_ambiguous() {
     // syn does not interpret custom attribute contents (no macro expansion).
     assert_eq!(symbol(&a, "f").name_range.start.line, 2);
     assert_eq!(detect(Path::new("x"), "#!/usr/bin/python3..2"), None);
+}
+
+#[test]
+fn editor_decodes_crlf_fixtures_to_identical_symbol_and_lexical_coordinates() {
+    use forma_lang::highlight::highlight;
+    for (language, raw) in [(Language::Rust, RUST), (Language::Python, PY)] {
+        let lf = normalized(raw);
+        let crlf = lf.replace('\n', "\r\n");
+        assert!(crlf.contains("\r\n"));
+        assert_ne!(lf.as_bytes(), crlf.as_bytes());
+        assert_eq!(
+            analyze(language, &crlf, &RUN).unwrap_err(),
+            Error::NonNormalized
+        );
+        assert_eq!(
+            highlight(language, &crlf, &RUN).unwrap_err(),
+            Error::NonNormalized
+        );
+        let doc = forma_text::Document::from_bytes(crlf.as_bytes()).unwrap();
+        assert_eq!(doc.to_bytes().unwrap(), crlf.as_bytes());
+        let decoded = doc.text();
+        assert_eq!(decoded, lf);
+        let syntax = |src| serde_json::to_value(analyze(language, src, &RUN).unwrap()).unwrap();
+        let colors = |src| serde_json::to_value(highlight(language, src, &RUN).unwrap()).unwrap();
+        assert_eq!(syntax(&lf), syntax(&decoded));
+        assert_eq!(colors(&lf), colors(&decoded));
+    }
 }

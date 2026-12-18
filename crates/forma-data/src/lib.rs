@@ -2,6 +2,7 @@
 //! No project scripts, extension loading, network transports or model execution.
 #![forbid(unsafe_code)]
 
+pub mod database_backup;
 pub mod local_http;
 mod policy;
 pub mod reviewed_edit;

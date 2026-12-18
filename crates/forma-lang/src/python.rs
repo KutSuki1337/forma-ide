@@ -28,11 +28,11 @@ pub(super) fn analyze(out: &mut Indexer<'_>) -> Result<(), Error> {
     let mut pending = None;
     let (mut indents, mut brackets) = (0usize, 0usize);
     let mut segment = 0usize;
-    for one in lexer::lex(out.source, Mode::Module) {
-        if tokens.len() >= MAX_TOKENS {
+    for (count, one) in lexer::lex(out.source, Mode::Module).enumerate() {
+        if count >= MAX_TOKENS {
             return Err(Error::Limit("слишком много токенов Python"));
         }
-        if tokens.len() % 256 == 0 {
+        if count.is_multiple_of(256) {
             active(out.cancel)?;
         }
         let (tok, range) = match one {
@@ -42,6 +42,11 @@ pub(super) fn analyze(out: &mut Indexer<'_>) -> Result<(), Error> {
                 break;
             }
         };
+        // A shared full lexer also exposes trivia for highlighting. Ignore it
+        // here just as the grammar does, but charge it to the input budget.
+        if matches!(tok, Tok::Comment(_) | Tok::NonLogicalNewline) {
+            continue;
+        }
         segment += 1;
         if segment > 384 {
             return Err(Error::Limit("слишком сложное выражение Python"));

@@ -7,7 +7,7 @@ rust-version.workspace = true
 description = "Local SQLite and a bounded loopback HTTP client for Forma IDE"
 
 [dependencies]
-rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "limits"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "limits", "backup"] }
 
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }

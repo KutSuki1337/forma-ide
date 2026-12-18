@@ -58,6 +58,7 @@ pub struct Layout {
     pub tab: Rect,
     pub crumbs: Rect,
     pub editor: Rect,
+    pub tasks: Rect,
     pub status: Rect,
     pub gutter: f32,
 }
@@ -89,10 +90,21 @@ impl Layout {
             sidebar: Rect::new(rail_w, top, side_w, bottom - top),
             tab: Rect::new(ex, top, ew, tab),
             crumbs: Rect::new(ex, top + tab, ew, ey - top - tab),
+            tasks: Rect::default(),
             editor: Rect::new(ex, ey, ew, bottom - ey),
             status: Rect::new(0., bottom, w, status_h),
             gutter,
         }
+    }
+    pub fn with_tasks(mut self, open: bool) -> Self {
+        if open {
+            let h = (self.editor.h * 0.36)
+                .clamp(94., 250.)
+                .min((self.editor.h - 38.).max(0.));
+            self.editor.h -= h;
+            self.tasks = Rect::new(self.editor.x, self.editor.bottom(), self.editor.w, h);
+        }
+        self
     }
     pub fn rows(self, font_zoom: f32) -> usize {
         (self.editor.h / (LINE * font_zoom)).ceil().max(1.) as usize
@@ -118,6 +130,14 @@ mod tests {
                 let l = Layout::new(w as f32 / s, h as f32 / s, true, 9_999);
                 assert!(l.editor.w >= 340. && l.editor.h > 100.);
                 assert!(!l.sidebar.intersects(l.editor));
+                let opened = l.with_tasks(true);
+                assert!(opened.tasks.h > 40. && opened.editor.h > 40.);
+                assert!(
+                    !opened.tasks.intersects(opened.editor)
+                        && !opened.tasks.intersects(opened.sidebar)
+                );
+                assert!((opened.tasks.bottom() - l.editor.bottom()).abs() < 0.001);
+
                 let x = (l.code_x() + 1.) * s;
                 let y = (l.editor.y + 1.) * s;
                 assert!(l.editor.contains(x / s, y / s));

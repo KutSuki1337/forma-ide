@@ -1,3 +1,5 @@
+#[path = "view_tasks.rs"]
+mod tool_pane;
 use crate::{
     layout::{Layout, Rect},
     model::{Cmd, Lang, Menu, Model, Overlay, Prompt},
@@ -23,6 +25,7 @@ pub struct Row {
     pub run: Rc<Run>,
 }
 pub struct Frame {
+    pub review_max: usize,
     pub byte_cells: Vec<(Rect, u64)>,
     pub scene: Scene,
     pub layout: Layout,
@@ -315,9 +318,14 @@ fn section(f: &mut Frame, t: &mut Text, x: f32, y: f32, w: f32, name: &str) {
 fn rect_rule(s: &mut Scene, r: Rect, c: Ink) {
     s.box_(r, 0., c);
 }
+#[derive(Clone, Copy)]
+pub struct Workspace<'a> {
+    pub tabs: &'a crate::tabs::Strip,
+    pub tasks: &'a crate::tasks::Tasks,
+}
 pub fn build(
     m: &Model,
-    tabs: &crate::tabs::Strip,
+    workspace: Workspace<'_>,
     i: &mut Interact,
     t: &mut Text,
     w: u32,
@@ -325,13 +333,17 @@ pub fn build(
     scale: f32,
 ) -> Frame {
     t.begin();
+    let tabs = workspace.tabs;
+    let tasks = workspace.tasks;
     let l = Layout::new(
         w as f32 / scale,
         h as f32 / scale,
         m.sidebar,
         m.doc.line_count(),
-    );
+    )
+    .with_tasks(tasks.open);
     let mut f = Frame {
+        review_max: 0,
         scene: Scene::new(w, h, scale),
         layout: l,
         hits: Vec::new(),
@@ -669,12 +681,15 @@ pub fn build(
         Rect::new(0., l.toolbar.bottom() - 1., width, 1.),
         BORDER,
     );
+    if tasks.open {
+        tool_pane::pane(&mut f, t, m, tasks, i, dt);
+    }
     rect_rule(&mut f.scene, Rect::new(0., l.status.y, width, 1.), BORDER);
     status(&mut f, t, m);
     if let Some(overlay) = &m.overlay {
         // Modal focus scopes replace the click targets behind them.
         f.hits.clear();
-        overlay_view(&mut f, t, m, tabs, i, dt, overlay);
+        overlay_view(&mut f, t, m, workspace, i, dt, overlay);
     }
     // Tab IDs are never recycled. Drop animation state for departed controls.
     if i.springs.len() > 256 {
@@ -1237,11 +1252,13 @@ fn overlay_view(
     f: &mut Frame,
     t: &mut Text,
     m: &Model,
-    tabs: &crate::tabs::Strip,
+    workspace: Workspace<'_>,
     i: &mut Interact,
     dt: f32,
     o: &Overlay,
 ) {
+    let tasks = workspace.tasks;
+    let tabs = workspace.tabs;
     let l = f.layout;
     let lang = m.lang;
     let w = (l.bounds.w - 24.).clamp(120., 540.);
@@ -1249,6 +1266,7 @@ fn overlay_view(
     let top = (l.bounds.h * 0.16).clamp(34., 110.);
     f.scene.box_(l.bounds, 0., Ink(0, 0, 0, 101));
     match o {
+        Overlay::TaskReview => tool_pane::review(f, t, m, tasks, i, dt),
         Overlay::Menu(menu, idx) => {
             let entries = menu.commands();
             let num = (((l.bounds.h - top - 55.) / 29.).floor() as usize).clamp(1, entries.len());
@@ -1289,7 +1307,7 @@ fn overlay_view(
                     w - 12.,
                     28.,
                 );
-                let allow = m.can(c);
+                let allow = m.can(c) && tasks.can(c);
                 let highlighted = (*idx == n) || r.contains(i.pointer.0, i.pointer.1);
                 if highlighted {
                     f.scene.box_(r, 4., HOVER);
@@ -1347,6 +1365,8 @@ fn overlay_view(
             let popup = Rect::new(left, top, w, 145.);
             f.scene.border(popup, 10., 1., EDGE, MODAL);
             let c = match p {
+                Prompt::Program | Prompt::Arguments | Prompt::WorkingDir => Cmd::RunTask,
+                Prompt::Manifest | Prompt::Cargo => Cmd::TestTask,
                 Prompt::Open => Cmd::Open,
                 Prompt::SaveAs => Cmd::SaveAs,
                 Prompt::Find => Cmd::Find,
@@ -1356,7 +1376,34 @@ fn overlay_view(
                 t,
                 f,
                 Rect::new(left + 18., top + 7., w - 30., 29.),
-                c.label(lang),
+                match p {
+                    Prompt::Program => lang.t(
+                        "Program · absolute executable path",
+                        "Программа: абсолютный путь",
+                        "程序：可执行文件绝对路径",
+                    ),
+                    Prompt::Arguments => lang.t(
+                        "Arguments · JSON array, no credentials",
+                        "Аргументы: JSON-массив без секретов",
+                        "参数：JSON 字符串数组，请勿输入凭据",
+                    ),
+                    Prompt::WorkingDir => lang.t(
+                        "Working directory · absolute path",
+                        "Рабочая папка: абсолютный путь",
+                        "工作目录：绝对路径",
+                    ),
+                    Prompt::Manifest => lang.t(
+                        "Tests · select a trusted Cargo.toml",
+                        "Тесты: укажите доверенный Cargo.toml",
+                        "测试：选择可信的 Cargo.toml",
+                    ),
+                    Prompt::Cargo => lang.t(
+                        "Tests · path to trusted cargo executable",
+                        "Тесты: путь к программе cargo",
+                        "测试：可信 cargo 可执行文件路径",
+                    ),
+                    _ => c.label(lang),
+                },
                 TEXT,
             );
             let field_r = Rect::new(left + 16., top + 43., w - 32., 34.);
@@ -1378,7 +1425,14 @@ fn overlay_view(
                 );
             }
             if field.value.is_empty() && m.preedit.is_empty() {
-                let hint = if *p == Prompt::ByteOffset {
+                let hint = if *p == Prompt::Arguments {
+                    r#"["one argument", "--flag"]"#
+                } else if matches!(
+                    p,
+                    Prompt::Program | Prompt::WorkingDir | Prompt::Cargo | Prompt::Manifest
+                ) {
+                    lang.t("Absolute path", "Абсолютный путь", "绝对路径")
+                } else if *p == Prompt::ByteOffset {
                     lang.t(
                         "Decimal or 0x hexadecimal offset",
                         "Смещение: десятичное или 0x…",
@@ -1461,17 +1515,26 @@ fn overlay_view(
             );
         }
         Overlay::Confirm(next) => {
+            let closing_task = matches!(next, crate::model::Next::Exit) && tasks.busy();
             let popup = Rect::new(left, top, w, 136.);
             f.scene.border(popup, 12., 1., EDGE, MODAL);
             bold(
                 t,
                 f,
                 Rect::new(left + 16., top + 8., w - 32., 31.),
-                lang.t(
-                    "Unsaved changes",
-                    "Несохранённые изменения",
-                    "尚有未保存的更改",
-                ),
+                if closing_task {
+                    lang.t(
+                        "Closing will stop the task",
+                        "Закрытие остановит задачу",
+                        "关闭将终止任务",
+                    )
+                } else {
+                    lang.t(
+                        "Unsaved changes",
+                        "Несохранённые изменения",
+                        "尚有未保存的更改",
+                    )
+                },
                 TEXT,
             );
             let dirty_names: Vec<_> = tabs
@@ -1481,7 +1544,14 @@ fn overlay_view(
                 .map(|v| v.name.as_str())
                 .collect();
             let multiple = matches!(next, crate::model::Next::Exit) && dirty_names.len() > 1;
-            let name = if matches!(next, crate::model::Next::Exit) {
+            let name = if closing_task && dirty_names.is_empty() {
+                lang.t(
+                    "The running process will be cancelled.",
+                    "Выполняющийся процесс будет остановлен.",
+                    "正在运行的进程将被取消。",
+                )
+                .to_owned()
+            } else if matches!(next, crate::model::Next::Exit) {
                 format!("{} · {}", dirty_names.len(), dirty_names.join(", "))
             } else {
                 m.title()
@@ -1524,7 +1594,15 @@ fn overlay_view(
                 t,
                 f,
                 Rect::new(discard.x + 10., discard.y, discard.w - 15., discard.h),
-                if multiple {
+                if closing_task && dirty_names.is_empty() {
+                    lang.t("Stop and close", "Остановить и закрыть", "停止并关闭")
+                } else if closing_task {
+                    lang.t(
+                        "Discard and stop",
+                        "Не сохранять и остановить",
+                        "放弃并停止",
+                    )
+                } else if multiple {
                     lang.t("Discard all", "Не сохранять все", "全部放弃")
                 } else {
                     Cmd::Discard.label(lang)

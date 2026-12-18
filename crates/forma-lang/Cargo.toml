@@ -9,8 +9,9 @@ rust-version.workspace = true
 [dependencies]
 forma-text = { path = "../forma-text" }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+ra-ap-rustc_lexer = "=0.138.0"
 syn = { version = "2.0.119", features = ["full","visit"] }
-rustpython-parser = { version = "0.4.0", default-features = false, features = ["num-bigint"] }
+rustpython-parser = { version = "0.4.0", default-features = false, features = ["num-bigint","full-lexer"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

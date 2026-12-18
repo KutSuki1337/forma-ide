@@ -73,6 +73,15 @@ pub enum Cmd {
     ByteGoto,
     BytePrev,
     ByteNext,
+    TaskPanel,
+    RunTask,
+    TestTask,
+    StopTask,
+    CopyTask,
+    ClearTask,
+    ApproveTask,
+    TaskUp,
+    TaskDown,
     SelectTab(u64),
     CloseTab(u64),
     CloseCurrent,
@@ -129,6 +138,19 @@ impl Cmd {
             ByteGoto => l.t("Go to byte offset", "К смещению", "转到字节偏移"),
             BytePrev => l.t("Previous page", "Предыдущая страница", "上一页"),
             ByteNext => l.t("Next page", "Следующая страница", "下一页"),
+            TaskPanel => l.t(
+                "Run & Tests panel",
+                "Панель запуска и тестов",
+                "运行与测试面板",
+            ),
+            RunTask => l.t("Run program…", "Запустить программу…", "运行程序…"),
+            TestTask => l.t("Cargo tests…", "Тесты Cargo…", "Cargo 测试…"),
+            StopTask => l.t("Stop task", "Остановить задачу", "停止任务"),
+            CopyTask => l.t("Copy output", "Скопировать вывод", "复制输出"),
+            ClearTask => l.t("Clear output", "Очистить вывод", "清除输出"),
+            ApproveTask => l.t("Run once", "Запустить один раз", "运行一次"),
+            TaskUp => l.t("Earlier output", "Предыдущий вывод", "较早输出"),
+            TaskDown => l.t("Later output", "Следующий вывод", "较晚输出"),
             SelectTab(_) | OpenFile(_) | MenuRow(_) => "",
             CloseTab(_) | CloseCurrent => l.t("Close tab", "Закрыть вкладку", "关闭标签页"),
             NextTab => l.t("Next tab", "Следующая вкладка", "下一个标签页"),
@@ -139,6 +161,18 @@ impl Cmd {
         use Cmd::*;
         let mac = cfg!(target_os = "macos");
         match (self, mac) {
+            (TaskPanel, true) => "⇧ ⌘ R",
+            (TaskPanel, false) => "Ctrl+Shift+R",
+            (RunTask, _) => "Ctrl+F5",
+            (TestTask, true) => "⇧ ⌘ T",
+            (TestTask, false) => "Ctrl+Shift+T",
+            (StopTask, _) => "Shift+F5",
+            (CopyTask, true) => "⇧ ⌘ C",
+            (CopyTask, false) => "Ctrl+Shift+C",
+            (TaskUp, true) => "⇧ ⌘ ↑",
+            (TaskDown, true) => "⇧ ⌘ ↓",
+            (TaskUp, false) => "Ctrl+Shift+↑",
+            (TaskDown, false) => "Ctrl+Shift+↓",
             (CloseCurrent, true) => "⌘ W",
             (CloseCurrent, false) => "Ctrl+W",
             (NextTab, _) => "Ctrl+Tab",
@@ -189,10 +223,11 @@ impl Menu {
             Self::File => &[New, Open, Save, SaveAs, CloseCurrent, Close],
             Self::Edit => &[Undo, Redo, Find],
             Self::View => &[
-                Sidebar, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
+                Sidebar, TaskPanel, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
             ],
             Self::All => &[
-                Open, New, Save, SaveAs, Find, ByteGoto, Undo, Redo, Sidebar, ZoomIn, ZoomOut,
+                Open, New, Save, SaveAs, Find, TaskPanel, RunTask, TestTask, StopTask, CopyTask,
+                ClearTask, TaskUp, TaskDown, ByteGoto, Undo, Redo, Sidebar, ZoomIn, ZoomOut,
                 ZoomReset, Language, Motion,
             ],
         }
@@ -207,6 +242,11 @@ pub enum Next {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Prompt {
+    Program,
+    Arguments,
+    WorkingDir,
+    Manifest,
+    Cargo,
     ByteOffset,
     Open,
     SaveAs,
@@ -268,6 +308,7 @@ pub enum Overlay {
     Menu(Menu, usize),
     Prompt(Prompt, Field),
     Confirm(Next),
+    TaskReview,
 }
 #[derive(Default, Clone, Copy)]
 struct Selection {

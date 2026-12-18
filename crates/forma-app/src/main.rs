@@ -1,4 +1,5 @@
 mod local_tools;
+mod project;
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -47,10 +48,10 @@ fn hex_bytes(s: &OsString) -> Result<Vec<u8>, Box<dyn Error>> {
 fn language_worker(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
     match args {
         [cmd] if cmd == "languages" => (),
-        [cmd, _file] if cmd == "symbols" || cmd == "diagnostics" => (),
+        [cmd, _file] if cmd == "symbols" || cmd == "diagnostics" || cmd == "highlight" => (),
         [cmd, _file, _name] if cmd == "goto" => (),
         _ => return Err(
-            "use lang languages, lang symbols FILE, lang diagnostics FILE, or lang goto FILE NAME"
+            "use lang languages, lang symbols FILE, lang diagnostics FILE, lang highlight FILE, or lang goto FILE NAME"
                 .into(),
         ),
     }
@@ -88,7 +89,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     match args.as_slice() {
         [] => forma_ui::run(None)?,
         [arg] if arg == "--help" || arg == "-h" => {
-            println!("Forma IDE\n  forma-ide [--] [FILE]\n  forma-ide inspect FILE OFFSET LENGTH\n  forma-ide line-offset FILE LINE_1_BASED\n  forma-ide find-bytes FILE START HEX\n  forma-ide patch-copy FILE DEST OFFSET DELETE_LEN HEX\n  forma-ide snapshot INPUT OUTPUT WIDTH HEIGHT SCALE\n  forma-ide run PROGRAM [ARG ...]\n  forma-ide tests list|run|retry PROJECT [OPTIONS]\n  forma-ide lang languages|symbols|diagnostics|goto [FILE] [NAME]\n  forma-ide terminal [--cwd DIR] /absolute/executable [ARG ...]\n  forma-ide debug python PYTHON DEBUGPY_HOME SCRIPT LINE [--show-locals] [--stop]\n  forma-ide uuid\n  forma-ide base64 encode|decode\n  forma-ide timestamp from-unix|from-unix-ms|to-unix VALUE\n  forma-ide color '#RRGGBB'");
+            println!("Forma IDE\n  forma-ide [--] [FILE]\n  forma-ide inspect FILE OFFSET LENGTH\n  forma-ide line-offset FILE LINE_1_BASED\n  forma-ide find-bytes FILE START HEX\n  forma-ide patch-copy FILE DEST OFFSET DELETE_LEN HEX\n  forma-ide snapshot INPUT OUTPUT WIDTH HEIGHT SCALE\n  forma-ide run PROGRAM [ARG ...]\n  forma-ide tests list|run|retry PROJECT [OPTIONS]\n  forma-ide project preview-vscode FILE\n  forma-ide project new-rust-cli NEW_DIR\n  forma-ide git status|log|diff REPO [OPTIONS]\n  forma-ide lang languages|symbols|diagnostics|highlight|goto [FILE] [NAME]\n  forma-ide terminal [--cwd DIR] /absolute/executable [ARG ...]\n  forma-ide debug python PYTHON DEBUGPY_HOME SCRIPT LINE [--show-locals] [--stop]\n  forma-ide uuid\n  forma-ide base64 encode|decode\n  forma-ide timestamp from-unix|from-unix-ms|to-unix VALUE\n  forma-ide color '#RRGGBB'");
         }
         [arg] if arg == "--version" || arg == "-V" => {
             println!("Forma IDE {}", env!("CARGO_PKG_VERSION"))
@@ -158,6 +159,18 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 number(length)?,
                 io::stdout().lock(),
             )?;
+        }
+        [mode, action, file] if mode == "project" && action == "preview-vscode" => {
+            println!(
+                "{}",
+                serde_json::to_string(&project::preview_vscode(Path::new(file))?)?
+            );
+        }
+        [mode, action, file] if mode == "project" && action == "new-rust-cli" => {
+            project::create_rust_cli(Path::new(file))?;
+        }
+        [mode, tail @ ..] if mode == "git" => {
+            return Ok(forma_tools::git::cli(tail)?);
         }
         [mode, tail @ ..] if mode == "lang" => return language_worker(tail),
         [mode, tail @ ..] if mode == "terminal" => {

@@ -1,7 +1,8 @@
 //! TLS transport for an explicitly selected inbound session. It does not open
 //! listeners, reach a relay, persist invitations, run code or read project files.
 use crate::{Applied, Authority, Client, Edit, Error, Role};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -472,12 +473,96 @@ fn listener_loop(
     result
 }
 
+/// A peer connected to an explicitly chosen address with caller-installed
+/// certificate trust. Neither network discovery nor plaintext fallback occurs.
+pub struct ClientLink {
+    stream: StreamOwned<ClientConnection, DeadlineSocket>,
+    role: Role,
+}
+
+impl ClientLink {
+    pub fn connect(
+        address: std::net::SocketAddr,
+        identity: ServerName<'static>,
+        trust: Arc<ClientConfig>,
+        invitation: Zeroizing<String>,
+    ) -> io::Result<Self> {
+        if invitation.len() != 64 || !invitation.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "malformed collaboration invitation",
+            ));
+        }
+        let socket = TcpStream::connect_timeout(&address, TIMEOUT)?;
+        let tls = ClientConnection::new(trust, identity).map_err(|_| unavailable())?;
+        let mut stream = StreamOwned::new(tls, DeadlineSocket::new(socket));
+        // Borrow instead of copying the secret into another long-lived string.
+        #[derive(Serialize)]
+        struct Join<'a> {
+            op: &'static str,
+            invitation: &'a str,
+        }
+        write_frame(
+            &mut stream,
+            &Join {
+                op: "join",
+                invitation: &invitation,
+            },
+            MAX_INBOUND,
+        )?;
+        stream.sock.reset();
+        match read_frame::<Response>(&mut stream, MAX_OUTBOUND)? {
+            Some(Response::Joined { role }) => Ok(Self { stream, role }),
+            Some(Response::Rejected { .. }) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "collaboration invitation was refused",
+            )),
+            _ => Err(invalid_frame()),
+        }
+    }
+
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
+    /// The caller can display the model's revision or payload in its own UI.
+    /// No response is persisted or printed by this library.
+    pub fn snapshot(&mut self) -> io::Result<Response> {
+        self.request(Request::Snapshot)
+    }
+
+    pub fn apply(&mut self, change: Edit) -> io::Result<Response> {
+        self.request(Request::Edit { change })
+    }
+
+    fn request(&mut self, request: Request) -> io::Result<Response> {
+        self.stream.sock.reset();
+        write_frame(&mut self.stream, &request, MAX_INBOUND)?;
+        self.stream.sock.reset();
+        read_frame(&mut self.stream, MAX_OUTBOUND)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "collaboration host disconnected",
+            )
+        })
+    }
+}
+
+impl Drop for ClientLink {
+    fn drop(&mut self) {
+        use std::net::Shutdown;
+        // Best effort only; close immediately even if the host stopped.
+        self.stream.conn.send_close_notify();
+        let _ = self.stream.sock.stream.shutdown(Shutdown::Both);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rcgen::{generate_simple_self_signed, CertifiedKey};
-    use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
-    use rustls::{ClientConfig, ClientConnection, RootCertStore};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use rustls::RootCertStore;
     use std::net::{SocketAddr, TcpListener};
     use std::thread;
 
@@ -654,20 +739,21 @@ mod tests {
             session,
         )
         .unwrap();
-        let mut peer = Peer::connect(host.address(), client);
-        assert!(matches!(
-            peer.join(&invitation),
-            Response::Joined { role: Role::Viewer }
-        ));
+        let mut peer = ClientLink::connect(
+            host.address(),
+            ServerName::try_from("localhost").unwrap(),
+            client,
+            Zeroizing::new(invitation.reveal_for_delivery()),
+        )
+        .unwrap();
+        assert_eq!(peer.role(), Role::Viewer);
         assert!(
-            matches!(peer.send(&Request::Snapshot), Response::Snapshot { revision: 0, text } if text == "safe")
+            matches!(peer.snapshot().unwrap(), Response::Snapshot { revision: 0, text } if text == "safe")
         );
+        assert!(matches!(peer.apply(Edit {
+            revision: 0, sequence: 1, range: 0..4, insert: "bad".into()
+        }).unwrap(), Response::Rejected { code } if code == "read-only"));
         host.stop().unwrap();
-        // An active, authenticated connection was interrupted instead of
-        // making the owner's shutdown wait through an 8s read timeout.
-        assert!(!matches!(
-            read_frame::<Response>(&mut peer.0, MAX_OUTBOUND),
-            Ok(Some(_))
-        ));
+        assert!(peer.snapshot().is_err());
     }
 }

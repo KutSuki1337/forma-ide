@@ -133,3 +133,43 @@ fn stdin_unsaved_buffer_diagnostics_and_unsupported_path() {
         .status
         .success());
 }
+
+#[test]
+fn lexical_worker_protocol_from_stdin_and_mixed_eol_file_matches_normalized_bytes() {
+    let temp = Tmp::new();
+    let path = temp.0.join("色.py");
+    let input = "# 文\r\n值 = \"# not comment\"\r";
+    let mut raw = vec![0xff, 0xfe];
+    for w in input.encode_utf16() {
+        raw.extend(w.to_le_bytes());
+    }
+    fs::write(&path, &raw).unwrap();
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let file = json(out(&["highlight".as_ref(), path.as_os_str()]));
+    let mut child = cmd()
+        .args(["highlight-stdin", "python"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(normalized.as_bytes())
+        .unwrap();
+    let stdin = json(child.wait_with_output().unwrap());
+    assert_eq!(file, stdin);
+    assert_eq!(file["schema_version"], 1);
+    assert_eq!(file["source_bytes"], normalized.len());
+    assert_eq!(file["coordinate_system"], "normalized-utf8-bytes;half-open");
+    assert_eq!(file["complete"], true);
+    let a = file["spans"].as_array().unwrap();
+    assert_eq!(a.iter().filter(|s| s["kind"] == "comment").count(), 1);
+    let s = a.iter().find(|x| x["kind"] == "string").unwrap();
+    assert_eq!(
+        &normalized[s["start"].as_u64().unwrap() as usize..s["end"].as_u64().unwrap() as usize],
+        "\"# not comment\""
+    );
+    assert_eq!(fs::read(path).unwrap(), raw);
+}

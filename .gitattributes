@@ -1,0 +1,13 @@
+# The compiler and source fixtures consume stable LF text on all CI hosts.
+* text=auto
+*.rs text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.wgsl text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+LICENSE text eol=lf
+NOTICE text eol=lf

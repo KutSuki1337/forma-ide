@@ -1,7 +1,7 @@
 //! Standalone read-only language worker. Receives a path or a bounded UTF-8
 //! snapshot on stdin; never runs a compiler, interpreter, import or macro.
 #![forbid(unsafe_code)]
-use forma_lang::{analyze, detect, Language, LANGUAGES, MAX_SOURCE_BYTES};
+use forma_lang::{analyze, detect, highlight::highlight, Language, LANGUAGES, MAX_SOURCE_BYTES};
 use forma_text::{Document, PagedDocument};
 use serde::Serialize;
 use serde_json::json;
@@ -15,7 +15,7 @@ use std::{
 };
 
 const COORDS: &str = "normalized-utf8-bytes;half-open;one-based-lines-and-scalar-columns";
-const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | analyze-stdin rust|python";
+const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | analyze-stdin rust|python | highlight-stdin rust|python";
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     serde_json::to_writer(&mut out, value)?;
@@ -36,7 +36,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let cancel = AtomicBool::new(false);
     if let [cmd, language] = args.as_slice() {
-        if cmd == "analyze-stdin" {
+        if cmd == "analyze-stdin" || cmd == "highlight-stdin" {
             let lang = match language.to_str() {
                 Some("rust") => Language::Rust,
                 Some("python") => Language::Python,
@@ -50,14 +50,20 @@ fn run() -> Result<(), Box<dyn Error>> {
             if raw.len() > MAX_SOURCE_BYTES {
                 return Err("source exceeds 1 MiB UTF-8".into());
             }
-            let analysis = analyze(lang, std::str::from_utf8(&raw)?, &cancel)?;
+            let text = std::str::from_utf8(&raw)?;
+            if cmd == "highlight-stdin" {
+                return emit(&highlight(lang, text, &cancel)?);
+            }
+            let analysis = analyze(lang, text, &cancel)?;
             return emit(
                 &json!({"coordinate_system":COORDS,"language":lang,"symbols":analysis.symbols,"diagnostics":analysis.diagnostics}),
             );
         }
     }
     let (cmd, file, name) = match args.as_slice() {
-        [cmd, file] if cmd == "symbols" || cmd == "diagnostics" => (cmd.as_os_str(), file, None),
+        [cmd, file] if cmd == "symbols" || cmd == "diagnostics" || cmd == "highlight" => {
+            (cmd.as_os_str(), file, None)
+        }
         [cmd, file, name] if cmd == "goto" => (
             cmd.as_os_str(),
             file,
@@ -82,6 +88,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let source = document.text();
     let language = detect(path, &source).ok_or("no implemented analyzer for this file")?;
+    if cmd == "highlight" {
+        return emit(&highlight(language, &source, &cancel)?);
+    }
     let result = analyze(language, &source, &cancel)?;
     let mut value =
         json!({"language":language,"coordinate_system":COORDS,"diagnostics":result.diagnostics});

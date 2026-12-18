@@ -96,16 +96,32 @@ fn ctrl_and_navigation_bytes_go_to_the_real_slave() {
         r#"
         stty -echo -icanon min 1 time 0 || exit 99
         printf 'ready\n'
-        od -An -tu1 -N 3
+        codes=$(od -An -tu1 -N 3) || exit 98
+        printf 'CODES<%s>\n\n' "$codes"
     "#,
     );
     let term = TerminalSession::launch(spec).unwrap();
     let mut display = String::new();
     await_text(&term, &mut display, "ready");
     term.press(Key::Up).unwrap();
-    assert!(await_exit(&term, &mut display).success());
-    let codes: Vec<_> = display.lines().last().unwrap().split_whitespace().collect();
-    assert_eq!(codes, ["27", "91", "65"]);
+    let exit = await_exit(&term, &mut display);
+    assert!(
+        exit.success() && !exit.incomplete_output,
+        "{exit:?}: {display:?}"
+    );
+    assert_eq!(exit.dropped_output, 0, "{display:?}");
+    // Apple od -A n emits an extra blank line. The explicit frame isolates
+    // the numbers and the fixture keeps a blank trailer on all hosts.
+    let codes = display
+        .split_once("CODES<")
+        .and_then(|(_, frame)| frame.split_once('>'))
+        .map(|(codes, _)| codes)
+        .unwrap_or_else(|| panic!("missing byte frame: {display:?}"));
+    let codes: Vec<u8> = codes
+        .split_ascii_whitespace()
+        .map(|value| value.parse().expect("od decoded a decimal byte"))
+        .collect();
+    assert_eq!(codes, [27, 91, 65], "{display:?}");
 }
 
 #[test]
