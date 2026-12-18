@@ -2,7 +2,7 @@
 pub(super) mod column;
 #[path = "multicursor.rs"]
 mod multi;
-use crate::bytes::Page;
+use crate::bytes::{Dialog as HexDialog, Page};
 use crate::folding::{FoldState, FoldView, Revision, SourcePosition};
 use crate::lexical::Language;
 use crate::{layout::Layout, theme::LINE};
@@ -115,6 +115,13 @@ pub enum Cmd {
     ByteGoto,
     BytePrev,
     ByteNext,
+    ByteEdit,
+    ByteExport,
+    ByteApprove,
+    ByteBack,
+    ByteReviewPrev,
+    ByteReviewNext,
+    ByteDone,
     ProjectFind,
     ProjectRow(usize),
     DatabaseOpen,
@@ -252,6 +259,13 @@ impl Cmd {
             ByteGoto => l.t("Go to byte offset", "К смещению", "转到字节偏移"),
             BytePrev => l.t("Previous page", "Предыдущая страница", "上一页"),
             ByteNext => l.t("Next page", "Следующая страница", "下一页"),
+            ByteEdit => l.t("Edit byte", "Изменить байт", "编辑字节"),
+            ByteExport => l.t("Export new copy", "Экспорт новой копии", "导出新副本"),
+            ByteApprove => l.t("Create copy", "Создать копию", "创建副本"),
+            ByteBack => l.t("Back", "Назад", "返回"),
+            ByteReviewPrev => l.t("Previous", "Назад", "上一页"),
+            ByteReviewNext => l.t("Next", "Далее", "下一页"),
+            ByteDone => l.t("OK", "ОК", "确定"),
             Symbols => l.t(
                 "Go to document symbol…",
                 "К объявлению в файле…",
@@ -362,6 +376,7 @@ impl Cmd {
             (PreviousTab, _) => "Ctrl+Shift+Tab",
             (ByteGoto, true) => "⌘ G",
             (ByteGoto, false) => "Ctrl+G",
+            (ByteEdit, false) if cfg!(target_os = "linux") => "F2",
             (BytePrev, _) => "PgUp",
             (ByteNext, _) => "PgDn",
             (New, true) => "⌘ N",
@@ -405,10 +420,21 @@ impl Menu {
     pub fn commands(self) -> &'static [Cmd] {
         use Cmd::*;
         match self {
-            Self::File => &[New, Open, Save, SaveAs, CloseCurrent, Close],
+            Self::File => &[
+                New,
+                Open,
+                Save,
+                SaveAs,
+                #[cfg(target_os = "linux")]
+                ByteExport,
+                CloseCurrent,
+                Close,
+            ],
             Self::Edit => &[
                 Undo,
                 Redo,
+                #[cfg(target_os = "linux")]
+                ByteEdit,
                 Find,
                 ReplacePanel,
                 Symbols,
@@ -468,6 +494,10 @@ impl Menu {
                 TaskUp,
                 TaskDown,
                 ByteGoto,
+                #[cfg(target_os = "linux")]
+                ByteEdit,
+                #[cfg(target_os = "linux")]
+                ByteExport,
                 Undo,
                 Redo,
                 Sidebar,
@@ -564,6 +594,7 @@ pub enum Overlay {
     DatabaseSchema,
     FormDesigner,
     Replace,
+    Hex(HexDialog),
     Menu(Menu, usize),
     Prompt(Prompt, Field),
     Confirm(Next),
@@ -832,6 +863,9 @@ impl Model {
         if self.folds.reveal_source(rev, src) > 0 {
             self.first_row = self.display_for(top);
         }
+    }
+    pub fn unsaved(&self) -> bool {
+        self.doc.is_dirty() || self.page.as_ref().is_some_and(|p| p.file.is_dirty())
     }
     pub fn path(&self) -> Option<&Path> {
         self.page
@@ -1116,7 +1150,36 @@ impl Model {
             self.first_col = col.saturating_sub(cols.saturating_sub(4));
         }
     }
+    pub fn hex_receipt_waiting(&self) -> bool {
+        matches!(self.overlay, Some(Overlay::Hex(HexDialog::Outcome { .. })))
+    }
+    pub fn acknowledge_hex_receipt(&mut self, presented: Option<u64>) -> bool {
+        if let Some(Overlay::Hex(HexDialog::Outcome { id, .. })) = &self.overlay {
+            if presented == Some(*id) {
+                self.overlay = None;
+                return true;
+            }
+        }
+        false
+    }
     pub fn can(&self, c: Cmd) -> bool {
+        if let Some(Overlay::Hex(dialog)) = &self.overlay {
+            return match dialog {
+                HexDialog::Edit { .. } | HexDialog::Folder(_) => {
+                    matches!(c, Cmd::Submit | Cmd::Cancel)
+                }
+                HexDialog::Name { .. } => matches!(c, Cmd::Submit | Cmd::Cancel | Cmd::ByteBack),
+                HexDialog::Review { review, .. } => match c {
+                    Cmd::ByteApprove => review.can_create(),
+                    Cmd::ByteReviewPrev => review.can_step(false),
+                    Cmd::ByteReviewNext => review.can_step(true),
+                    Cmd::ByteBack | Cmd::Cancel => true,
+                    _ => false,
+                },
+                HexDialog::Working { cancelling, .. } => c == Cmd::Cancel && !cancelling,
+                HexDialog::Outcome { .. } => c == Cmd::ByteDone,
+            };
+        }
         if self.busy
             && matches!(
                 c,
@@ -1130,13 +1193,12 @@ impl Model {
         {
             return false;
         }
-        if self.page.is_some()
-            && matches!(
-                c,
-                Cmd::Save | Cmd::SaveAs | Cmd::Find | Cmd::ReplacePanel | Cmd::Undo | Cmd::Redo
-            )
-        {
-            return false;
+        match (self.page.as_ref(), c) {
+            (Some(_), Cmd::Save | Cmd::SaveAs | Cmd::Find | Cmd::ReplacePanel) => return false,
+            (Some(p), Cmd::ByteEdit | Cmd::Undo | Cmd::Redo) => return !self.busy && p.editable(),
+            (Some(p), Cmd::ByteExport) => return !self.busy && p.editable() && p.file.is_dirty(),
+            (None, Cmd::ByteEdit | Cmd::ByteExport) => return false,
+            _ => {}
         }
         if matches!(c, Cmd::ByteGoto | Cmd::BytePrev | Cmd::ByteNext) {
             return self.page.is_some() && !self.busy;

@@ -2,13 +2,15 @@
 mod database_io;
 #[path = "shell_form_design.rs"]
 mod form_io;
+#[path = "shell_hex.rs"]
+mod hex_io;
 #[path = "shell_minimap.rs"]
 mod minimap_io;
 #[path = "shell_project_find.rs"]
 mod project_io;
 #[path = "shell_terminal.rs"]
 mod terminal_io;
-use crate::bytes::{self, Grid, Page};
+use crate::bytes::{self, Grid};
 use crate::db_schema;
 use crate::definition;
 use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
@@ -24,7 +26,7 @@ use crate::terminal_panel;
 use crate::{
     layout::Layout,
     model::{self, Cmd, Field, Loaded, Menu, Model, Next, Overlay, Prompt},
-    render::{raster, Presenter},
+    render::{raster, Presentation, Presenter},
     text::Text,
     view::{self, Frame, Interact},
 };
@@ -51,7 +53,7 @@ use winit::{
 
 type ResultBox<T> = Result<T, Box<dyn Error>>;
 enum Job {
-    Page(Arc<forma_text::PagedDocument>, u64, u64),
+    Hex(hex_io::Job),
     Open(PathBuf, bool),
     Save(Document, Option<PathBuf>, Vec<PathBuf>, bool),
     Journal(Document, Arc<[u8]>, u64, TabId),
@@ -72,7 +74,7 @@ enum Complete {
     Definition(definition::Reply),
     Highlight(highlights::Reply),
     Minimap(minimap::Reply),
-    Page(Result<Page, String>),
+    Hex(hex_io::Reply),
     Open(Result<Loaded, String>),
     Save(Result<Saved, String>),
     Journal(u64, TabId, Result<(), String>),
@@ -93,7 +95,7 @@ fn save_path_reserved(path: &Path, other_paths: &[PathBuf]) -> bool {
 fn worker(rx: mpsc::Receiver<Job>, proxy: EventLoopProxy<Complete>) {
     for job in rx {
         let msg = match job {
-            Job::Page(f, top, at) => Complete::Page(Page::window(f, top, at)),
+            Job::Hex(job) => Complete::Hex(job.run()),
             Job::Open(path, recover) => Complete::Open(model::load_file(&path, recover)),
             Job::Save(mut doc, path, other_paths, clear) => {
                 let old = doc.path().map(Path::to_owned);
@@ -293,6 +295,7 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let error = app.fatal.take();
     // Normal window close waits in the event loop. This is only the bounded
     // fallback after native destruction or a fatal renderer/event-loop error.
+    app.hex.signal_cancel();
     app.terminal.finish_after_loop();
     drop(app);
     io.join()
@@ -332,8 +335,7 @@ struct Shell {
     rx: RxFinder,
     find_drag: bool,
     journal_pending: bool,
-    page_pending: bool,
-    copy_after_page: bool,
+    hex: hex_io::State,
     mods: ModifiersState,
     drag: bool,
     scroll_drag: bool,
@@ -388,8 +390,7 @@ impl Shell {
             rx,
             find_drag: false,
             journal_pending: false,
-            page_pending: false,
-            copy_after_page: false,
+            hex: hex_io::State::default(),
             mods: ModifiersState::empty(),
             drag: false,
             scroll_drag: false,
@@ -435,7 +436,7 @@ impl Shell {
     fn title(&self) {
         if let Some(w) = &self.window {
             let name = self.m.title();
-            let star = if self.m.doc.is_dirty() { "*" } else { "" };
+            let star = if self.m.unsaved() { "*" } else { "" };
             w.set_title(&format!("{name}{star} · Forma IDE"));
         }
     }
@@ -457,6 +458,7 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.hex.switched();
         self.definition.cancel();
         self.form = None;
         self.minimap.observe(Instant::now(), None);
@@ -496,6 +498,23 @@ impl Shell {
         ));
     }
     fn start_next(&mut self, this: Next, el: &ActiveEventLoop, discard: bool) {
+        if self.m.hex_receipt_waiting() {
+            // A close request may have raced an export's publication. Do
+            // not dismiss the resulting notice or queue a second close.
+            self.interaction.focus = Some(Cmd::ByteDone);
+            self.interaction.pressed = None;
+            self.notify();
+            return;
+        }
+        if matches!(this, Next::Exit | Next::CloseTab(_)) && self.hex_cancel_wait() {
+            return;
+        }
+        if matches!(self.m.overlay, Some(Overlay::Hex(_))) {
+            if !matches!(this, Next::Exit | Next::CloseTab(_)) {
+                return;
+            }
+            self.hex.switched();
+        }
         if matches!(self.m.overlay, Some(Overlay::TerminalClosing)) {
             return;
         }
@@ -544,7 +563,7 @@ impl Shell {
                 let Some(tab) = self.tabs.get_mut(&mut self.m, id) else {
                     return;
                 };
-                if tab.doc.is_dirty() && !discard {
+                if tab.unsaved() && !discard {
                     self.tabs.select(&mut self.m, id);
                     self.switched();
                     self.m.overlay = Some(Overlay::Confirm(Next::CloseTab(id)));
@@ -584,7 +603,7 @@ impl Shell {
         }
     }
     fn save(&mut self, to: Option<PathBuf>) {
-        if self.m.busy {
+        if self.m.busy || self.m.page.is_some() {
             return;
         }
         if to.is_none() && self.m.doc.path().is_none() {
@@ -618,17 +637,16 @@ impl Shell {
         let at = target.min(p.len().saturating_sub(1));
         let g = Grid::new(layout, self.m.zoom, p.len());
         let top = g.view_for(p.top, at, anchor_top);
+        let moved = p.selected != at || p.top != top;
         if p.set_cached(top, at, g.count()) {
+            if moved {
+                self.hex.moved();
+            }
             self.m.notice = None;
             self.notify();
             return;
         }
-        let file = p.file.clone();
-        if self.submit(Job::Page(file, top, at)) {
-            self.m.busy = true;
-            self.page_pending = true;
-            self.m.notice = None;
-        }
+        self.hex_seek(top, at);
     }
     fn relative_page(&mut self, delta: i64) {
         if let Some(p) = &self.m.page {
@@ -1169,8 +1187,22 @@ impl Shell {
         self.notify();
     }
     fn command(&mut self, c: Cmd, el: &ActiveEventLoop) {
+        if self.hex_modal_command(c) {
+            return;
+        }
         if self.in_form() {
             self.form_command(c, el);
+            return;
+        }
+        if matches!(c, Cmd::Save | Cmd::SaveAs)
+            && self.m.page.as_ref().is_some_and(|p| p.editable())
+        {
+            self.m.err(self.m.lang.t(
+                "Byte view never saves the original. Use Export New Copy.",
+                "В режиме байтов исходник не сохраняется. Используйте экспорт новой копии.",
+                "字节视图不会保存原文件。请导出新副本。",
+            ));
+            self.notify();
             return;
         }
         if c == Cmd::Find && self.m.page.is_some() {
@@ -1379,8 +1411,15 @@ impl Shell {
             Open => self.prompt(Prompt::Open),
             Save => self.save(None),
             SaveAs => self.prompt(Prompt::SaveAs),
-            Undo => self.m.history(true),
-            Redo => self.m.history(false),
+            Undo | Redo => {
+                if self.m.page.is_some() {
+                    self.hex_history(c == Redo);
+                } else {
+                    self.m.history(c == Undo);
+                }
+            }
+            ByteEdit | ByteExport => self.hex_begin(c == ByteExport),
+            ByteApprove | ByteBack | ByteReviewPrev | ByteReviewNext | ByteDone => {}
             Find => {
                 self.rx.close();
                 self.replace.close();
@@ -1576,6 +1615,7 @@ impl Shell {
                         }
                     }
                     Some(Overlay::FormDesigner) => self.m.overlay = Some(Overlay::FormDesigner),
+                    Some(Overlay::Hex(dialog)) => self.m.overlay = Some(Overlay::Hex(dialog)),
                     Some(
                         Overlay::ProjectPreview
                         | Overlay::DatabaseSchema
@@ -1599,7 +1639,10 @@ impl Shell {
                 .then_some(Cmd::Cancel);
             }
         }
-        if !project_submit && matches!(c, Undo | Redo | ZoomIn | ZoomOut | ZoomReset | Submit) {
+        if !project_submit
+            && self.m.page.is_none()
+            && matches!(c, Undo | Redo | ZoomIn | ZoomOut | ZoomReset | Submit)
+        {
             let l = self.layout();
             self.m.reveal(l);
         }
@@ -1626,11 +1669,7 @@ impl Shell {
         }
         if !field && self.m.page.is_some() {
             if k == "c" {
-                if self.page_pending {
-                    self.copy_after_page = true;
-                } else {
-                    self.copy_byte();
-                }
+                self.hex_copy_selected();
             }
             return true;
         }
@@ -1694,6 +1733,9 @@ impl Shell {
         true
     }
     fn input(&mut self, s: &str) {
+        if self.hex_input(s) {
+            return;
+        }
         self.interaction.focus = None;
         if let Some(Overlay::Prompt(Prompt::ProjectLiteral, field)) = &self.m.overlay {
             if s.contains(['\n', '\r', '\0'])
@@ -1759,6 +1801,7 @@ impl Shell {
     }
     fn key(&mut self, e: KeyEvent, el: &ActiveEventLoop) {
         if e.state != ElementState::Pressed
+            || self.hex_key(&e, el)
             || self.form_key(&e, el)
             || self.minimap_key(&e)
             || self.terminal_key(&e, el)
@@ -1774,6 +1817,15 @@ impl Shell {
             self.mods.control_key() && !self.mods.alt_key()
         };
         let k = e.logical_key.as_ref();
+        if !e.repeat
+            && self.mods.is_empty()
+            && k == Key::Named(NamedKey::F2)
+            && self.m.can(Cmd::ByteEdit)
+            && self.m.overlay.is_none()
+        {
+            self.command(Cmd::ByteEdit, el);
+            return;
+        }
         if matches!(
             self.m.overlay,
             Some(Overlay::TerminalReview | Overlay::TerminalClosing)
@@ -2475,6 +2527,7 @@ impl Shell {
             return;
         }
         let scale = self.scale();
+        self.hex_reflow(false);
         let live_minimap = self.minimap_demand();
         let Some(text) = &mut self.t else { return };
         let f = view::build(
@@ -2509,32 +2562,42 @@ impl Shell {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        if renderer.present(&f.scene, text, &window).is_err() {
-            if matches!(renderer, Presenter::Gpu(_)) {
+        let rendered = match renderer.present(&f.scene, text, &window) {
+            Ok(rendered) => rendered,
+            Err(_) if matches!(renderer, Presenter::Gpu(_)) => {
                 eprintln!("forma: GPU presentation unavailable: switching to software rendering");
                 self.renderer = None;
                 match Presenter::cpu(window.clone()) {
                     Ok(mut v) => match v.present(&f.scene, text, &window) {
-                        Ok(()) => self.renderer = Some(v),
+                        Ok(rendered) => {
+                            self.renderer = Some(v);
+                            rendered
+                        }
                         Err(_) => {
                             self.fatal = Some("software presentation unavailable".into());
                             el.exit();
+                            Presentation::Retry
                         }
                     },
                     Err(_) => {
                         self.fatal = Some("software presentation unavailable".into());
                         el.exit();
+                        Presentation::Retry
                     }
                 }
-            } else {
+            }
+            Err(_) => {
                 self.fatal = Some("software presentation unavailable".into());
                 el.exit();
+                Presentation::Retry
             }
-        }
+        };
         self.anim_at = f
             .animating
             .then(|| Instant::now() + Duration::from_millis(12));
-        self.frame = Some(f);
+        if self.hex_frame_ready(&f, rendered) {
+            self.frame = Some(f);
+        }
     }
 }
 impl ApplicationHandler<Complete> for Shell {
@@ -2648,20 +2711,7 @@ impl ApplicationHandler<Complete> for Shell {
                     }
                 }
             }
-            Complete::Page(v) => {
-                self.m.busy = false;
-                self.page_pending = false;
-                match v {
-                    Ok(p) => {
-                        self.m.page = Some(p);
-                        if self.copy_after_page {
-                            self.copy_byte();
-                        }
-                    }
-                    Err(e) => self.m.err(e),
-                }
-                self.copy_after_page = false;
-            }
+            Complete::Hex(reply) => self.hex_reap(reply),
             Complete::Regex(reply) => {
                 self.sync_rx();
                 if let Some((r, note)) = self.rx.accept(reply, self.tabs.active(), &self.m) {
@@ -2794,10 +2844,14 @@ impl ApplicationHandler<Complete> for Shell {
                 self.start_next(Next::Exit, el, false);
                 self.notify();
             }
-            WindowEvent::Destroyed => el.exit(),
+            WindowEvent::Destroyed => {
+                self.hex.signal_cancel();
+                el.exit();
+            }
             WindowEvent::RedrawRequested => self.redraw(el),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.form_ungrab();
+                self.hex_reflow(true);
                 if self.m.minimap {
                     self.frame = None;
                     self.sync_minimap(Instant::now());
@@ -2978,7 +3032,7 @@ impl ApplicationHandler<Complete> for Shell {
                 self.notify();
             }
             WindowEvent::DroppedFile(p) => {
-                if !self.in_form() {
+                if !self.in_form() && !matches!(self.m.overlay, Some(Overlay::Hex(_))) {
                     self.start_next(Next::Open(p), el, false);
                     self.notify();
                 }

@@ -34,7 +34,7 @@ fn brief(id: TabId, m: &Model) -> Brief {
         id,
         name: m.title(),
         path: m.path().map(Path::to_owned),
-        dirty: m.doc.is_dirty(),
+        dirty: m.unsaved(),
     }
 }
 pub struct Tabs {
@@ -68,7 +68,7 @@ impl Tabs {
         }
     }
     pub fn has_dirty(&self, m: &Model) -> bool {
-        self.refs(m).any(|(_, m)| m.doc.is_dirty())
+        self.refs(m).any(|(_, m)| m.unsaved())
     }
     pub fn cleared_paths(&self, m: &Model) -> Vec<PathBuf> {
         self.refs(m)
@@ -120,7 +120,7 @@ impl Tabs {
         if reuse_blank
             && self.slots.len() == 1
             && active.path().is_none()
-            && !active.doc.is_dirty()
+            && !active.unsaved()
             && active.doc.len_bytes() == 0
         {
             *active = model;

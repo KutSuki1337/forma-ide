@@ -4,6 +4,8 @@ mod column_view;
 mod find_view;
 #[path = "view_form_design.rs"]
 mod form_view;
+#[path = "view_hex.rs"]
+mod hex_view;
 #[path = "view_minimap.rs"]
 mod minimap_view;
 #[path = "view_project_find.rs"]
@@ -51,6 +53,8 @@ pub struct Frame {
     pub cell_step: f32,
     pub review_max: usize,
     pub byte_cells: Vec<(Rect, u64)>,
+    pub hex_review: Option<crate::bytes::ReviewFrame>,
+    pub hex_receipt: Option<u64>,
     pub scene: Scene,
     pub layout: Layout,
     pub hits: Vec<Hit>,
@@ -420,6 +424,8 @@ pub fn build(
         hits: Vec::new(),
         rows: Vec::new(),
         byte_cells: Vec::new(),
+        hex_review: None,
+        hex_receipt: None,
         caret: Rect::default(),
         animating: false,
     };
@@ -1344,6 +1350,24 @@ fn status(f: &mut Frame, t: &mut Text, m: &Model, state: crate::highlights::Stat
             (v.as_str(), if *error { ERROR } else { SECONDARY })
         } else if m.busy {
             (l.t("Reading…", "Чтение…", "正在读取…"), MUTED)
+        } else if p.editable() && p.file.is_dirty() {
+            (
+                l.t(
+                    "Byte edits in memory · original unchanged",
+                    "Правки байтов в памяти · исходник не изменён",
+                    "字节更改在内存中，原文件未改变",
+                ),
+                TYPE,
+            )
+        } else if p.editable() {
+            (
+                l.t(
+                    "Byte view · F2 edits one byte in memory",
+                    "Просмотр байтов · F2 меняет один байт в памяти",
+                    "字节视图 · F2 在内存中编辑一个字节",
+                ),
+                TYPE,
+            )
         } else {
             (
                 l.t(
@@ -1463,6 +1487,7 @@ fn overlay_view(
         f.scene.box_(l.bounds, 0., Ink(0, 0, 0, 101));
     }
     match o {
+        Overlay::Hex(dialog) => hex_view::draw(f, t, m, i, dt, dialog),
         Overlay::FormDesigner => {
             if let Some(form) = workspace.form {
                 form_view::draw(f, t, m.lang, form, i);
@@ -1934,6 +1959,13 @@ fn overlay_view(
                 .to_owned()
             } else if matches!(next, crate::model::Next::Exit) {
                 format!("{} · {}", dirty_names.len(), dirty_names.join(", "))
+            } else if m.page.as_ref().is_some_and(|p| p.file.is_dirty()) {
+                lang.t(
+                    "Discard in-memory byte edits? Existing files stay unchanged.",
+                    "Сбросить правки в памяти? Существующие файлы не изменятся.",
+                    "放弃内存中的字节更改？现有文件保持不变。",
+                )
+                .to_owned()
             } else {
                 m.title()
             };

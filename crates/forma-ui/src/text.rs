@@ -1,6 +1,6 @@
 //! Shaping and cached raster masks. We use installed fonts through fontdb and
 //! rustybuzz/swash: no bundled proprietary font or external glyph web service.
-use crate::{scene::Scene, theme::*};
+use crate::{layout::Rect, scene::Scene, theme::*};
 use cosmic_text::{
     Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
     Weight, Wrap,
@@ -41,6 +41,13 @@ struct Slot {
     left: i32,
     top: i32,
     uv: [u16; 4],
+}
+/// Consent/receipt text must not silently lose a glyph or draw clipped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RequiredText {
+    DoesNotFit,
+    GlyphUnavailable,
+    AtlasRetry,
 }
 pub struct Text {
     fonts: FontSystem,
@@ -271,6 +278,93 @@ impl Text {
         self.slots.insert(k, result);
         result
     }
+    pub(crate) fn atlas_needs_redraw(&self) -> bool {
+        self.exhausted
+    }
+
+    /// Draw one complete shaped modal line or roll back its display-list
+    /// entries. Ordinary editor drawing intentionally has its own policy.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_required(
+        &mut self,
+        s: &mut Scene,
+        x: f32,
+        y: f32,
+        bounds: Rect,
+        text: &str,
+        run: &Run,
+        ink: Ink,
+    ) -> Result<(), RequiredText> {
+        fn contains(outer: Rect, inner: Rect) -> bool {
+            inner.x >= outer.x
+                && inner.y >= outer.y
+                && inner.right() <= outer.right()
+                && inner.bottom() <= outer.bottom()
+        }
+
+        let checkpoint = s.quads.len();
+        let result = (|| {
+            if self.exhausted {
+                return Err(RequiredText::AtlasRetry);
+            }
+            if text.chars().any(char::is_control) || run.carets.len() != text.chars().count() + 1 {
+                return Err(RequiredText::GlyphUnavailable);
+            }
+            let scale = s.scale;
+            let end = x * scale + run.width;
+            let right = bounds.right() * scale;
+            if !end.is_finite() || !right.is_finite() || end > right {
+                return Err(RequiredText::DoesNotFit);
+            }
+            let viewport = Rect::new(0., 0., s.w as f32, s.h as f32);
+            let bounds = bounds.scaled(scale);
+            let ox = (x * scale).round();
+            let oy = (y * scale).round();
+            let mut visible = false;
+            for g in &run.glyphs {
+                let Some(ch) = text.get(g.byte..).and_then(|line| line.chars().next()) else {
+                    return Err(RequiredText::GlyphUnavailable);
+                };
+                if !ch.is_whitespace() && g.key.glyph_id == 0 {
+                    return Err(RequiredText::GlyphUnavailable);
+                }
+                let Some(t) = self.slot(g.key) else {
+                    if self.exhausted {
+                        return Err(RequiredText::AtlasRetry);
+                    }
+                    // Ordinary separators can advance without an ink mask.
+                    if ch.is_whitespace() {
+                        continue;
+                    }
+                    return Err(RequiredText::GlyphUnavailable);
+                };
+                let gx = ox + (g.x + t.left) as f32;
+                let gy = oy + (g.y - t.top) as f32;
+                let ink_box = Rect::new(gx, gy, f32::from(t.uv[2]), f32::from(t.uv[3]));
+                if !contains(bounds, ink_box) || !contains(viewport, ink_box) {
+                    return Err(RequiredText::DoesNotFit);
+                }
+                let index = s.quads.len();
+                s.glyph(gx, gy, t.uv, ink);
+                if s.quads
+                    .get(index)
+                    .is_none_or(|q| !contains(q.clip, ink_box))
+                {
+                    return Err(RequiredText::DoesNotFit);
+                }
+                visible |= !ch.is_whitespace();
+            }
+            if !visible && !text.chars().all(char::is_whitespace) {
+                return Err(RequiredText::GlyphUnavailable);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            s.quads.truncate(checkpoint);
+        }
+        result
+    }
+
     pub fn draw(
         &mut self,
         s: &mut Scene,
@@ -294,5 +388,41 @@ impl Text {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod required_tests {
+    use super::*;
+
+    #[test]
+    fn required_text_draw_is_atomic_and_retries_an_exhausted_atlas() {
+        let mut text = Text::new();
+        let message = "Copy published. Check it before relying on it.";
+        let run = text.shape_once(message, Face::Ui, 12., 20., 1.);
+        let mut scene = Scene::new(450, 64, 1.);
+        let bounds = Rect::new(6., 6., 438., 30.);
+        text.exhausted = true;
+        let checkpoint = scene.quads.len();
+        assert_eq!(
+            text.draw_required(&mut scene, 8., 8., bounds, message, &run, ERROR),
+            Err(RequiredText::AtlasRetry)
+        );
+        assert_eq!(scene.quads.len(), checkpoint);
+        assert!(text.atlas_needs_redraw());
+        text.begin();
+        assert!(!text.atlas_needs_redraw());
+        assert_eq!(
+            text.draw_required(&mut scene, 8., 8., bounds, message, &run, ERROR),
+            Ok(())
+        );
+        assert!(scene.quads.len() > checkpoint);
+        let before_clipped = scene.quads.len();
+        scene.clip(Rect::new(6., 6., 60., 30.));
+        assert_eq!(
+            text.draw_required(&mut scene, 8., 8., bounds, message, &run, ERROR),
+            Err(RequiredText::DoesNotFit)
+        );
+        assert_eq!(scene.quads.len(), before_clipped);
     }
 }

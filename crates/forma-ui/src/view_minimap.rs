@@ -130,6 +130,8 @@ mod tests {
             cell_step: 9.,
             review_max: 0,
             byte_cells: Vec::new(),
+            hex_review: None,
+            hex_receipt: None,
             scene: Scene::new(1180, 740, 1.),
             hits: Vec::new(),
             rows: Vec::new(),

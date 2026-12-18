@@ -254,6 +254,8 @@ mod tests {
             review_max: 0,
             cell_step: 9.,
             byte_cells: Vec::new(),
+            hex_review: None,
+            hex_receipt: None,
             scene: Scene::new(1180, 740, 1.),
             layout: l,
             hits: Vec::new(),

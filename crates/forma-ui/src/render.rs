@@ -12,6 +12,13 @@ use std::sync::{
 use winit::window::Window;
 type ErrBox = Box<dyn std::error::Error>;
 
+/// A recoverable surface retry is not a displayed frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Presentation {
+    Presented,
+    Retry,
+}
+
 pub enum Presenter {
     #[cfg(target_os = "linux")]
     X11Tiles(Box<crate::x11_tiles::Tiles>),
@@ -34,14 +41,21 @@ impl Presenter {
         eprintln!("forma: renderer=cpu");
         Ok(Self::Cpu(surface))
     }
-    pub fn present(&mut self, scene: &Scene, text: &Text, window: &Window) -> Result<(), ErrBox> {
+    pub fn present(
+        &mut self,
+        scene: &Scene,
+        text: &Text,
+        window: &Window,
+    ) -> Result<Presentation, ErrBox> {
         if scene.w == 0 || scene.h == 0 {
-            return Ok(());
+            return Ok(Presentation::Retry);
         }
         match self {
             Self::Gpu(g) => g.draw(scene, text, window),
             #[cfg(target_os = "linux")]
-            Self::X11Tiles(v) => v.draw(scene, text, window),
+            Self::X11Tiles(v) => v
+                .draw(scene, text, window)
+                .map(|()| Presentation::Presented),
             Self::Cpu(surface) => {
                 let sent = (|| -> Result<(), ErrBox> {
                     surface.resize(
@@ -63,10 +77,10 @@ impl Presenter {
                         tiled.draw(scene, text, window)?;
                         *self = Self::X11Tiles(Box::new(tiled));
                         eprintln!("forma: renderer=cpu transport=x11-tiled");
-                        return Ok(());
+                        return Ok(Presentation::Presented);
                     }
                 }
-                sent
+                sent.map(|()| Presentation::Presented)
             }
         }
     }
@@ -264,7 +278,7 @@ impl Gpu {
             mapped_at_creation: false,
         })
     }
-    fn draw(&mut self, s: &Scene, t: &Text, window: &Window) -> Result<(), ErrBox> {
+    fn draw(&mut self, s: &Scene, t: &Text, window: &Window) -> Result<Presentation, ErrBox> {
         if self.lost.load(Ordering::Acquire) {
             return Err("GPU device lost".into());
         }
@@ -283,11 +297,11 @@ impl Gpu {
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
                 self.surface.configure(&self.device, &self.config);
                 window.request_redraw();
-                return Ok(());
+                return Ok(Presentation::Retry);
             }
             Err(wgpu::SurfaceError::Timeout) => {
                 window.request_redraw();
-                return Ok(());
+                return Ok(Presentation::Retry);
             }
             Err(e) => return Err(e.into()),
         };
@@ -373,7 +387,7 @@ impl Gpu {
         self.queue.submit(Some(enc.finish()));
         window.pre_present_notify();
         frame.present();
-        Ok(())
+        Ok(Presentation::Presented)
     }
 }
 /// CPU fallback, pixel centers + same rounded-box distance field as WGSL.
