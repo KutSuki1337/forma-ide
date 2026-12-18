@@ -1,3 +1,5 @@
+mod slnx;
+
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use serde::Serialize;
 use std::io::{self, Read};
@@ -24,6 +26,10 @@ pub struct Preview {
     solution_configurations: usize,
     unimported_sections: usize,
     files_changed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xml_build_types: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xml_platforms: Option<usize>,
 }
 
 fn entry(path: &str, typ: &str) -> Project {
@@ -234,7 +240,15 @@ pub fn preview(path: &Path) -> io::Result<Preview> {
     if bytes.len() as u64 > MAX_IMPORT {
         return Err(invalid("solution preview exceeds 512 KiB"));
     }
-    parse(&bytes)
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("slnx"))
+    {
+        slnx::parse(&bytes)
+    } else {
+        parse(&bytes)
+    }
 }
 
 #[cfg(test)]

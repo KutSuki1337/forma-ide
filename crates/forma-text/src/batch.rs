@@ -45,6 +45,22 @@ impl EditBatchPlan {
     pub fn report(&self) -> &BatchResult {
         &self.report
     }
+    /// Used by rectangle editing after validation: a newly joined grapheme
+    /// can cover the lower-level byte caret. Maps against the staged result,
+    /// never mutates the live document or changes its history transaction.
+    pub(crate) fn map_carets(
+        &mut self,
+        mut f: impl FnMut(&Revision, u64) -> Result<u64, Error>,
+    ) -> Result<(), Error> {
+        let r = self.updated.as_ref().unwrap_or(&self.base);
+        for at in &mut self.report.carets {
+            *at = f(r, *at)?;
+        }
+        self.report.unique_carets.clone_from(&self.report.carets);
+        self.report.unique_carets.sort_unstable();
+        self.report.unique_carets.dedup();
+        Ok(())
+    }
 }
 fn active(cancel: &AtomicBool) -> Result<(), Error> {
     if cancel.load(Ordering::Relaxed) {

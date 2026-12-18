@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+unicode-segmentation = "=1.14.0"
+unicode-width = { version = "=0.2.3", default-features = false }
 unicode-ident = "1"
 serde = { version = "1", features = ["derive"] }
 forma-tools = { path = "../forma-tools" }

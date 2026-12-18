@@ -3,12 +3,15 @@
 #![forbid(unsafe_code)]
 
 pub mod database_backup;
+pub mod er_graph;
 pub mod local_http;
 pub mod ollama_ask;
 mod policy;
 pub mod query_plan;
 pub mod reviewed_edit;
+pub mod schema_compare;
 pub mod schema_migration;
+pub mod select_builder;
 pub mod table_inspector;
 pub mod table_viewer;
 pub mod typed_csv;

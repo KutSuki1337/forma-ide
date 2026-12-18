@@ -73,6 +73,32 @@ pub struct ColumnInfo {
     pub primary_key_position: u32,
     pub has_default: bool,
 }
+impl ColumnInfo {
+    /// SQLite affinity calculated from the declared storage type and STRICT mode.
+    pub fn affinity(&self, strict: bool) -> &'static str {
+        let declared = self.declared_type.to_ascii_uppercase();
+        if strict && declared == "ANY" {
+            "ANY"
+        } else if declared.contains("INT") {
+            "INTEGER"
+        } else if ["CHAR", "CLOB", "TEXT"]
+            .iter()
+            .any(|x| declared.contains(x))
+        {
+            "TEXT"
+        } else if declared.is_empty() || declared.contains("BLOB") {
+            "BLOB"
+        } else if ["REAL", "FLOA", "DOUB"]
+            .iter()
+            .any(|x| declared.contains(x))
+        {
+            "REAL"
+        } else {
+            "NUMERIC"
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableInfo {
     pub strict: bool,
@@ -276,7 +302,7 @@ impl TableSpec {
         }))
     }
 }
-fn quote(identifier: &str) -> String {
+pub(crate) fn quote(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 

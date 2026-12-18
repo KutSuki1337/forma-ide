@@ -51,9 +51,10 @@ impl Model {
         std::iter::once(self.primary()).chain(self.extras.iter().copied())
     }
     pub fn clear_extra(&mut self) {
+        self.block = None;
         self.extras.clear();
     }
-    fn assign(&mut self, mut cs: Vec<Caret>) {
+    pub(super) fn assign(&mut self, mut cs: Vec<Caret>) {
         if cs.is_empty() {
             return;
         }

@@ -163,6 +163,30 @@ jobs:
           mkdir -p "$dir"
           python3 crates/forma-data/tests/check_table_inspector.py target/release/forma-db >"$dir/sqlite-table-inspector.log" 2>&1
 
+      - name: Linux SQLite schema comparison against independent SQLite
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 crates/forma-data/tests/check_schema_compare_json.py target/release/forma-db >"$dir/sqlite-schema-compare.log" 2>&1
+
+      - name: Linux SQLite SELECT preview against independent SQLite
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 crates/forma-data/tests/check_select_builder.py target/release/forma-db >"$dir/sqlite-select-preview.log" 2>&1
+
+      - name: Linux SQLite relation graph against independent SQLite
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/forma-qa"
+          mkdir -p "$dir"
+          python3 crates/forma-data/tests/check_er_graph.py target/release/forma-db >"$dir/sqlite-er-graph.log" 2>&1
+
       - name: Install Linux desktop QA dependencies
         id: x11_tools
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.release.outcome == 'success' }}
@@ -182,6 +206,10 @@ jobs:
       - name: Linux X11 collapsed-code search (visible glyphs and selection)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
         run: python3 qa/ci_x11.py fold-find
+
+      - name: Linux X11 Unicode column selection and undo
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        run: python3 qa/ci_x11.py column
 
       - name: Real Linux X11 window (CPU at 300% app scale)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}

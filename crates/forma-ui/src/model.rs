@@ -1,3 +1,5 @@
+#[path = "column.rs"]
+pub(super) mod column;
 #[path = "multicursor.rs"]
 mod multi;
 use crate::bytes::Page;
@@ -54,6 +56,8 @@ impl Lang {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
+    ColumnGrid,
+    ColumnPad,
     AddCaretAbove,
     AddCaretBelow,
     KeepCaret,
@@ -122,6 +126,16 @@ impl Cmd {
             SaveAs => l.t("Save as", "Сохранить как", "另存为"),
             Undo => l.t("Undo", "Отменить", "撤销"),
             Redo => l.t("Redo", "Повторить", "重做"),
+            ColumnGrid => l.t(
+                "Column selection grid",
+                "Прямоугольное выделение",
+                "矩形列选择",
+            ),
+            ColumnPad => l.t(
+                "Toggle padding before column edits",
+                "Переключить отступ перед правкой столбца",
+                "切换列编辑前的空格填充",
+            ),
             AddCaretAbove => l.t(
                 "Add cursor above",
                 "Добавить курсор сверху",
@@ -222,6 +236,9 @@ impl Cmd {
         use Cmd::*;
         let mac = cfg!(target_os = "macos");
         match (self, mac) {
+            (ColumnGrid, true) => "⇧ ⌘ L",
+            (ColumnGrid, false) => "Ctrl+Shift+L",
+            (ColumnPad, _) => "F8",
             (AddCaretAbove, true) => "⌥ ⌘ ↑",
             (AddCaretBelow, true) => "⌥ ⌘ ↓",
             (AddCaretAbove, false) => "Ctrl+Alt+↑",
@@ -306,6 +323,8 @@ impl Menu {
                 AddCaretAbove,
                 AddCaretBelow,
                 KeepCaret,
+                ColumnGrid,
+                ColumnPad,
             ],
             Self::View => &[
                 Sidebar, TaskPanel, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
@@ -323,6 +342,8 @@ impl Menu {
                 AddCaretAbove,
                 AddCaretBelow,
                 KeepCaret,
+                ColumnGrid,
+                ColumnPad,
                 TaskPanel,
                 RunTask,
                 TestTask,
@@ -425,6 +446,7 @@ pub enum Overlay {
 }
 #[derive(Default, Clone)]
 struct Selection {
+    block: Option<column::Bookmark>,
     extras: Vec<Caret>,
     wanted: Option<u64>,
     cursor: u64,
@@ -517,6 +539,7 @@ pub fn load_file(path: &Path, recover: bool) -> Result<Loaded, String> {
     })
 }
 pub struct Model {
+    pub block: Option<column::Block>,
     pub extras: Vec<Caret>,
     pub folds: FoldState,
     pub fold_tab: u64,
@@ -547,6 +570,7 @@ pub struct Model {
 impl Model {
     pub fn new() -> Self {
         Self {
+            block: None,
             extras: Vec::new(),
             folds: FoldState::default(),
             fold_tab: 1,
@@ -576,6 +600,7 @@ impl Model {
         }
     }
     pub fn load(&mut self, v: Loaded) {
+        self.block = None;
         self.extras.clear();
         self.page = v.page;
         self.doc = v.doc;
@@ -686,6 +711,7 @@ impl Model {
     }
     fn selection(&self) -> Selection {
         Selection {
+            block: self.block.as_ref().map(|b| b.mark),
             extras: self.extras.clone(),
             wanted: self.wanted_col,
             cursor: self.cursor,
@@ -697,6 +723,7 @@ impl Model {
         self.extras = s.extras.clone();
         self.cursor = s.cursor.min(self.doc.len_bytes());
         self.anchor = s.anchor.min(self.doc.len_bytes());
+        self.restore_block(s.block);
     }
     pub fn range(&self) -> Range<u64> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
@@ -712,6 +739,7 @@ impl Model {
         self.notice = Some((msg.to_string(), true));
     }
     fn edited(&mut self, top_source: u64) {
+        self.block = None;
         self.generation += 1;
         self.folds.observe(self.fold_revision());
         self.first_row = top_source.min(self.doc.line_count().saturating_sub(1));
@@ -725,6 +753,10 @@ impl Model {
         }
     }
     pub fn insert(&mut self, s: &str) {
+        if self.block.is_some() {
+            self.block_input(s);
+            return;
+        }
         if !self.extras.is_empty() {
             self.edit_many(s, None);
             return;
@@ -786,6 +818,10 @@ impl Model {
         Ok((result.matches, result.changed))
     }
     pub fn erase(&mut self, back: bool) {
+        if self.block.is_some() {
+            self.block_erase(back);
+            return;
+        }
         if !self.extras.is_empty() {
             self.edit_many("", Some(back));
             return;
@@ -897,6 +933,26 @@ impl Model {
         self.select_to(at, extend);
     }
     pub fn reveal(&mut self, l: Layout) {
+        if let Some(b) = &self.block {
+            let at = b.mark.active;
+            let row = self.display_for(at.row);
+            let visible = l.rows(self.zoom).max(1) as u64;
+            if row < self.first_row {
+                self.first_row = row;
+            } else if row >= self.first_row + visible {
+                self.first_row = row + 1 - visible;
+            }
+            let cells = ((l.editor.right() - l.code_x() - 16.) / (9.5 * self.zoom))
+                .floor()
+                .max(1.) as u64;
+            let b = self.block.as_mut().unwrap();
+            if at.column < b.mark.first_cell {
+                b.mark.first_cell = at.column.saturating_sub(2);
+            } else if at.column >= b.mark.first_cell + cells {
+                b.mark.first_cell = at.column.saturating_sub(cells.saturating_sub(2));
+            }
+            return;
+        }
         self.expose_caret();
         self.reveal_offset(l, self.cursor);
     }
@@ -947,8 +1003,13 @@ impl Model {
             return self.page.is_some() && !self.busy;
         }
         match c {
+            Cmd::ColumnGrid => self.page.is_none() && !self.busy,
+            Cmd::ColumnPad => self.block.is_some(),
+            Cmd::Fold | Cmd::Unfold | Cmd::FoldRow(_) if self.block.is_some() => false,
             Cmd::KeepCaret => !self.extras.is_empty(),
-            Cmd::AddCaretAbove | Cmd::AddCaretBelow => self.page.is_none() && !self.busy,
+            Cmd::AddCaretAbove | Cmd::AddCaretBelow => {
+                self.page.is_none() && !self.busy && self.block.is_none()
+            }
             Cmd::Undo => !self.undo.is_empty() || self.doc.is_dirty(),
             Cmd::Redo => !self.redo.is_empty(),
             Cmd::Open

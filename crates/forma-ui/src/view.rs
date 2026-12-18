@@ -1,3 +1,5 @@
+#[path = "view_column.rs"]
+mod column_view;
 #[path = "view_replace.rs"]
 mod replacement_view;
 #[path = "view_symbols.rs"]
@@ -29,6 +31,7 @@ pub struct Row {
     pub run: Rc<Run>,
 }
 pub struct Frame {
+    pub cell_step: f32,
     pub review_max: usize,
     pub byte_cells: Vec<(Rect, u64)>,
     pub scene: Scene,
@@ -370,7 +373,13 @@ pub fn build(
         m.doc.line_count(),
     )
     .with_tasks(tasks.open || matches!(m.overlay, Some(Overlay::Replace)));
+    let cell_step = (t
+        .shape("0", Face::Code, CODE_SIZE * m.zoom, LINE * m.zoom, scale)
+        .width
+        / scale)
+        .max(1.);
     let mut f = Frame {
+        cell_step,
         review_max: 0,
         scene: Scene::new(w, h, scale),
         layout: l,
@@ -701,6 +710,8 @@ pub fn build(
     }
     if let Some(page) = &m.page {
         byte_view(&mut f, t, m, page, i, dt);
+    } else if m.block.is_some() {
+        column_view::draw(&mut f, t, m, workspace.paint);
     } else {
         editor(&mut f, t, m, workspace.paint, i);
     }
@@ -1315,7 +1326,9 @@ fn status(f: &mut Frame, t: &mut Text, m: &Model, state: crate::highlights::Stat
         Lang::Ru => format!("Стр. {}, стлб. {}", row + 1, col + 1),
         Lang::Zh => format!("行 {}，列 {}", row + 1, col + 1),
     };
-    let pos = if m.extras.is_empty() {
+    let pos = if m.block.is_some() {
+        column_view::status(m)
+    } else if m.extras.is_empty() {
         pos
     } else {
         format!(
@@ -1346,6 +1359,15 @@ fn status(f: &mut Frame, t: &mut Text, m: &Model, state: crate::highlights::Stat
         (msg.as_str(), if *e { ERROR } else { SUCCESS })
     } else if m.busy {
         (l.t("Working…", "Выполняется…", "处理中…"), MUTED)
+    } else if m.block.is_some() {
+        (
+            l.t(
+                "Drag or Shift+arrows to extend · Esc exits grid",
+                "Тяните мышью или Shift+стрелки · Esc: выйти",
+                "拖动或按 Shift+方向键扩展 · Esc 退出",
+            ),
+            AMBER,
+        )
     } else if m.doc.is_dirty() {
         (l.t("Modified", "Изменён", "已修改"), AMBER)
     } else if m.doc.path().is_some() {

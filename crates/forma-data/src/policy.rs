@@ -18,10 +18,11 @@ pub(super) enum Mode {
 }
 
 /// The only prepare-time pragmas the internal catalog reader may use. They
-/// take a table/index name, not a mutable PRAGMA setting.
+/// take a table/index name (or list table classes), not a mutable setting.
 #[derive(Clone, Copy)]
 pub(super) enum CatalogPragma {
     TableList,
+    TableColumns,
     IndexList,
     IndexColumns,
     ForeignKeys,
@@ -31,15 +32,20 @@ impl CatalogPragma {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::TableList => "table_list",
+            Self::TableColumns => "table_xinfo",
             Self::IndexList => "index_list",
             Self::IndexColumns => "index_xinfo",
             Self::ForeignKeys => "foreign_key_list",
         }
     }
 
-    fn allows(name: &str) -> bool {
+    fn allows(name: &str, value: Option<&str>) -> bool {
+        if value.is_none() {
+            return name.eq_ignore_ascii_case(Self::TableList.name());
+        }
         [
             Self::TableList,
+            Self::TableColumns,
             Self::IndexList,
             Self::IndexColumns,
             Self::ForeignKeys,
@@ -120,8 +126,10 @@ impl Gate {
             return match ctx.action {
                 Pragma {
                     pragma_name,
-                    pragma_value: Some(_),
-                } if ctx.database_name == Some("main") && CatalogPragma::allows(pragma_name) => {
+                    pragma_value,
+                } if ctx.database_name == Some("main")
+                    && CatalogPragma::allows(pragma_name, pragma_value) =>
+                {
                     Authorization::Allow
                 }
                 _ => Authorization::Deny,

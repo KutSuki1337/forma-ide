@@ -9,6 +9,10 @@ rust-version.workspace = true
 [lib]
 path = "src/lib.rs"
 
+[dependencies]
+unicode-segmentation = "=1.14.0"
+unicode-width = { version = "=0.2.3", default-features = false }
+
 # Safe SEEK_DATA / SEEK_HOLE on supported kernels; portable fallback uses
 # bounded positional reads. No additional application-level unsafe code.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

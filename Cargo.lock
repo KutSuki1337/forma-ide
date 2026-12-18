@@ -819,6 +819,7 @@ dependencies = [
  "forma-tools",
  "forma-ui",
  "getrandom 0.4.4",
+ "quick-xml",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -862,6 +863,8 @@ name = "forma-text"
 version = "0.1.0"
 dependencies = [
  "rustix 1.1.6",
+ "unicode-segmentation",
+ "unicode-width 0.2.3",
  "winx",
 ]
 
@@ -896,6 +899,8 @@ dependencies = [
  "softbuffer",
  "tempfile",
  "unicode-ident",
+ "unicode-segmentation",
+ "unicode-width 0.2.3",
  "wgpu",
  "winit",
  "x11rb",

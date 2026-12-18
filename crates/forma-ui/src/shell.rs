@@ -262,6 +262,7 @@ struct Shell {
     mods: ModifiersState,
     drag: bool,
     scroll_drag: bool,
+    block_drag: bool,
     extra_drag: Option<usize>,
     clipboard: Option<arboard::Clipboard>,
     forced_scale: Option<f32>,
@@ -299,6 +300,7 @@ impl Shell {
             mods: ModifiersState::empty(),
             drag: false,
             scroll_drag: false,
+            block_drag: false,
             extra_drag: None,
             clipboard: None,
             forced_scale: std::env::var("FORMA_SCALE")
@@ -373,6 +375,7 @@ impl Shell {
         self.drag = false;
         self.scroll_drag = false;
         self.extra_drag = None;
+        self.block_drag = false;
         self.frame = None;
         self.title();
         self.notify();
@@ -924,6 +927,11 @@ impl Shell {
             return;
         }
         match c {
+            ColumnGrid => {
+                self.m.toggle_block();
+                self.m.reveal(self.layout());
+            }
+            ColumnPad => self.m.toggle_pad(),
             AddCaretAbove | AddCaretBelow => {
                 if let Some(at) = self.m.add_vertical(if c == AddCaretAbove { -1 } else { 1 }) {
                     let l = self.layout();
@@ -1227,6 +1235,8 @@ impl Shell {
                 self.replace.field().map(|f| f.value[f.range()].to_owned())
             } else if let Some(Overlay::Prompt(_, f)) = &self.m.overlay {
                 Some(f.value[f.range()].to_owned())
+            } else if self.m.block.is_some() {
+                self.m.block_copy()
             } else if !self.m.extras.is_empty() {
                 self.m.copy_many()
             } else {
@@ -1317,6 +1327,16 @@ impl Shell {
                 return;
             }
         }
+        if self.m.overlay.is_none() && self.m.block.is_some() {
+            if k == Key::Named(NamedKey::Escape) {
+                self.command(Cmd::ColumnGrid, el);
+                return;
+            }
+            if k == Key::Named(NamedKey::F8) && !cmd && !shift && !self.mods.alt_key() {
+                self.command(Cmd::ColumnPad, el);
+                return;
+            }
+        }
         if self.m.overlay.is_none()
             && !self.m.extras.is_empty()
             && k == Key::Named(NamedKey::Escape)
@@ -1391,6 +1411,7 @@ impl Shell {
             if cmd && shift {
                 let c = match k {
                     Key::Character(ch) => match ch.to_lowercase().as_str() {
+                        "l" if !self.mods.alt_key() => Some(Cmd::ColumnGrid),
                         "r" => Some(Cmd::TaskPanel),
                         "t" => Some(Cmd::TestTask),
                         "c" if self.tasks.open => Some(Cmd::CopyTask),
@@ -1553,6 +1574,53 @@ impl Shell {
             }
             return;
         }
+        if self.m.block.is_some() {
+            let step = match k {
+                Key::Named(NamedKey::ArrowLeft) => Some((-1, 0)),
+                Key::Named(NamedKey::ArrowRight) => Some((1, 0)),
+                Key::Named(NamedKey::ArrowUp) => Some((0, -1)),
+                Key::Named(NamedKey::ArrowDown) => Some((0, 1)),
+                Key::Named(NamedKey::PageUp) => {
+                    Some((0, -(self.layout().rows(self.m.zoom) as i64).max(1)))
+                }
+                Key::Named(NamedKey::PageDown) => Some((0, self.layout().rows(self.m.zoom) as i64)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = step {
+                if !cmd && !self.mods.alt_key() {
+                    self.m.block_step(dx, dy, shift);
+                    self.m.reveal(self.layout());
+                }
+                return;
+            }
+            if k == Key::Named(NamedKey::Enter) {
+                self.m.block_no_newline();
+                return;
+            }
+            if matches!(k, Key::Named(NamedKey::Home | NamedKey::End)) {
+                let b = self.m.block.as_ref().unwrap();
+                let end = k == Key::Named(NamedKey::End);
+                let row = if cmd {
+                    if end {
+                        self.m.doc.line_count().saturating_sub(1)
+                    } else {
+                        0
+                    }
+                } else {
+                    b.mark.active.row
+                };
+                if let Some(col) = if end {
+                    super::model::column::cell_at(&self.m.doc, row, u64::MAX)
+                } else {
+                    Some(0)
+                } {
+                    self.m
+                        .block_to(forma_text::CellPoint { row, column: col }, shift);
+                    self.m.reveal(self.layout());
+                }
+                return;
+            }
+        }
         match k {
             Key::Named(NamedKey::ArrowLeft) => self.m.move_h(true, shift),
             Key::Named(NamedKey::ArrowRight) => self.m.move_h(false, shift),
@@ -1584,7 +1652,15 @@ impl Shell {
     }
     fn pointer_move(&mut self, x: f32, y: f32) {
         self.interaction.pointer = (x, y);
-        if let Some(i) = self.extra_drag {
+        if self.block_drag {
+            if let Some(p) = self
+                .frame
+                .as_ref()
+                .and_then(|f| f.column_hit(x, y, &self.m))
+            {
+                self.m.block_to(p, true);
+            }
+        } else if let Some(i) = self.extra_drag {
             if let Some((r, c)) = self.frame.as_ref().and_then(|f| f.position(x, y)) {
                 if let Some(p) = self.m.doc.offset_at(r, c) {
                     self.m.extend_extra(i, p);
@@ -1631,6 +1707,30 @@ impl Shell {
             if hit.is_none()
                 && self.m.overlay.is_none()
                 && self.m.page.is_none()
+                && !self.m.busy
+                && !self.mods.control_key()
+                && !self.mods.super_key()
+                && ((self.mods.alt_key() && self.mods.shift_key())
+                    || (self.m.block.is_some() && !self.mods.alt_key()))
+            {
+                if let Some(at) = self
+                    .frame
+                    .as_ref()
+                    .and_then(|f| f.column_hit(p.0, p.1, &self.m))
+                {
+                    if self.m.block.is_some() && self.mods.shift_key() && !self.mods.alt_key() {
+                        self.m.block_to(at, true);
+                        self.block_drag = true;
+                    } else {
+                        self.block_drag = self.m.start_block(at);
+                    }
+                    self.notify();
+                    return;
+                }
+            }
+            if hit.is_none()
+                && self.m.overlay.is_none()
+                && self.m.page.is_none()
                 && self.mods.alt_key()
                 && self.layout().editor.contains(p.0, p.1)
             {
@@ -1641,6 +1741,7 @@ impl Shell {
                 {
                     if let Some((r, c)) = self.frame.as_ref().and_then(|f| f.position(p.0, p.1)) {
                         if let Some(at) = self.m.doc.offset_at(r, c) {
+                            self.m.block = None;
                             self.extra_drag = self.m.add_caret(at, true);
                         }
                     }
@@ -1678,6 +1779,7 @@ impl Shell {
             self.drag = false;
             self.scroll_drag = false;
             self.extra_drag = None;
+            self.block_drag = false;
             let pressed = self.interaction.pressed.take();
             if let Some(cmd) = pressed {
                 if hit.is_some_and(|h| h.cmd == cmd && h.enabled) {
@@ -1948,6 +2050,7 @@ impl ApplicationHandler<Complete> for Shell {
                 self.drag = false;
                 self.scroll_drag = false;
                 self.extra_drag = None;
+                self.block_drag = false;
                 self.interaction.pressed = None;
                 self.notify();
             }
@@ -2046,6 +2149,15 @@ impl ApplicationHandler<Complete> for Shell {
                         .max(1.) as u64,
                 );
                 self.m.first_row = self.m.first_row.saturating_add_signed(step).min(max);
+                if let Some(b) = self.m.block.as_mut() {
+                    b.mark.first_cell = b
+                        .mark
+                        .first_cell
+                        .saturating_add_signed(-(dx.round() as i64))
+                        .min(super::model::column::COLUMN_LIMIT);
+                    self.notify();
+                    return;
+                }
                 self.m.first_col = self
                     .m
                     .first_col

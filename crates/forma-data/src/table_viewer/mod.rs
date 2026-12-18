@@ -192,20 +192,7 @@ pub struct Schema {
 }
 impl Schema {
     pub fn affinity(&self, c: &ColumnInfo) -> &'static str {
-        let t = c.declared_type.to_ascii_uppercase();
-        if self.strict && t == "ANY" {
-            "ANY"
-        } else if t.contains("INT") {
-            "INTEGER"
-        } else if ["CHAR", "CLOB", "TEXT"].iter().any(|x| t.contains(x)) {
-            "TEXT"
-        } else if t.is_empty() || t.contains("BLOB") {
-            "BLOB"
-        } else if ["REAL", "FLOA", "DOUB"].iter().any(|x| t.contains(x)) {
-            "REAL"
-        } else {
-            "NUMERIC"
-        }
+        c.affinity(self.strict)
     }
     fn json(&self) -> Value {
         json!({"table":self.table,"strict":self.strict,"order_by":self.rowid_alias,"has_triggers":self.has_triggers,"columns":self.columns.iter().map(|c|json!({"name":c.name,"declared_type":c.declared_type,"affinity":self.affinity(c),"not_null":c.not_null,"primary_key_position":c.primary_key_position,"has_default":c.has_default})).collect::<Vec<_>>()})

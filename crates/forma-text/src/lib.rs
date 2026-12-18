@@ -11,6 +11,11 @@ mod file_io;
 mod paged;
 pub use paged::{PagedDocument, SparseLineIndex, TextWindow, MAX_WINDOW_BYTES};
 mod batch;
+mod rectangle;
+pub use rectangle::{
+    CellPoint, RectangleBounds, RectanglePadding, RectangleRow, RectangleSelection, RectangleText,
+    MAX_RECT_COLUMN, MAX_RECT_LINE_BYTES, MAX_RECT_SCAN_BYTES, MAX_RECT_TAB_WIDTH,
+};
 mod rope;
 mod search;
 pub use batch::{
@@ -76,6 +81,7 @@ pub enum Error {
         reason: BatchConflict,
     },
     NonNormalizedNeedle,
+    InvalidRectangle(&'static str),
     Limit(&'static str),
     InvalidByteRange {
         start: u64,
@@ -123,6 +129,7 @@ impl fmt::Display for Error {
                 write!(f, "правки {} и {} несовместимы: {why}", first + 1, second + 1)
             }
             Self::StaleEdit => f.write_str("замена относится к предыдущей редакции; повторите поиск"),
+            Self::InvalidRectangle(reason) => f.write_str(reason),
             Self::NonNormalizedNeedle => f.write_str("образец ищется в нормализованном тексте; используйте LF вместо CR"),
             Self::StaleIndex => f.write_str("индекс строк относится к предыдущей редакции; перестройте индекс"),
             Self::Cancelled => f.write_str("операция отменена"),

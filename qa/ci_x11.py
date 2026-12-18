@@ -18,6 +18,7 @@ MODES = {
     "fallback": ("1920x1080x24", "native_x11.py", "--renderer", "fallback"),
     "hex": ("1920x1080x24", "native_hex_x11.py", "--renderer", "cpu"),
     "fold-find": ("1920x1080x24", "native_fold_find.py"),
+    "column": ("1920x1080x24", "native_column_selection.py"),
     "cpu-4k": ("3840x2160x24", "native_x11.py", "--renderer", "cpu",
                "--window-size", "3840x2160", "--require-x11-tiled"),
 }
@@ -42,7 +43,7 @@ def child(mode, directory):
     _, script, *args = MODES[mode]
     driver = Path(__file__).with_name(script)
     command = [sys.executable, str(driver), *args]
-    if mode == "fold-find":
+    if mode in {"fold-find", "column"}:
         binary = driver.resolve().parents[1] / "target" / "release" / "forma-ide"
         command += ["--binary", str(binary)]
     else:

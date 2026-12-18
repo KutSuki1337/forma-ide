@@ -1,3 +1,4 @@
+pub mod jetbrains_run;
 pub mod vs_solution;
 
 use serde::Serialize;

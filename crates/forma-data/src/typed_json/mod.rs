@@ -11,6 +11,20 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 use wire::{finish_record, value_record, Cell, Digest, Input, Output};
 
+/// Reuse the versioned SQLite value tags for non-file consumers.
+pub(crate) fn parse_query_value(value: &serde_json::Value) -> Result<crate::Cell> {
+    Ok(match Cell::parse(value)? {
+        Cell::Null => crate::Cell::Null,
+        Cell::Integer(value) => crate::Cell::Integer(value),
+        Cell::Real(value) => crate::Cell::Real(value),
+        Cell::Text(value) => match std::str::from_utf8(&value) {
+            Ok(text) => crate::Cell::Text(text.to_owned()),
+            Err(_) => crate::Cell::InvalidText(value.into_owned()),
+        },
+        Cell::Blob(value) => crate::Cell::Blob(value),
+    })
+}
+
 pub const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_JSON_ROWS: usize = 50_000;
 pub const MAX_JSON_DURATION: Duration = Duration::from_secs(30);

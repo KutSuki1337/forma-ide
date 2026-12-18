@@ -1,6 +1,7 @@
 //! Read-only catalog information for one explicitly selected ordinary SQLite
 //! table. No schema SQL, default values or table row data is returned.
 use crate::policy::{CatalogPragma, Mode};
+use crate::typed_csv::ColumnInfo;
 use crate::{read_statement, Error, Result, SqliteSession, MAX_COLUMNS};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, Statement};
@@ -13,7 +14,7 @@ pub const MAX_INSPECTION_BYTES: usize = 256 * 1_024;
 pub const MAX_INSPECTION_DURATION: Duration = Duration::from_secs(3);
 const MAX_NAME: usize = 1_024;
 const MIN_BYTES: usize = 128;
-const CHECKS: u32 = 1_000;
+pub(crate) const CHECKS: u32 = 1_000;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -96,7 +97,7 @@ pub struct Index {
     pub terms: Vec<IndexTerm>,
 }
 impl Index {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({
             "name": self.name, "unique": self.unique, "partial": self.partial,
             "origin": self.origin.as_str(), "terms": self.terms.iter().map(IndexTerm::json).collect::<Vec<_>>()
@@ -176,13 +177,7 @@ impl SqliteSession {
     /// name in main, from a single read snapshot. Incomplete metadata is an
     /// error, never a partial list that could conceal links or key terms.
     pub fn inspect_table(&self, name: &str, limits: Limits) -> Result<Inspection> {
-        if name.is_empty()
-            || name.len() > MAX_NAME
-            || name.contains('\0')
-            || name
-                .get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("sqlite_"))
-        {
+        if !valid_table_name(name) {
             return Err(Error::Invalid("expected an ordinary SQLite table name"));
         }
         let mut budget = Budget::new(limits)?;
@@ -191,31 +186,20 @@ impl SqliteSession {
     }
 
     fn inspect_table_inner(&self, name: &str, budget: &mut Budget) -> Result<Inspection> {
-        let tx = self.conn.unchecked_transaction()?;
-        {
-            let _scope = self
-                .gate
-                .enter_with_checks(Mode::Read, Some(budget.deadline), CHECKS);
-            // BEGIN is deferred. Pin the snapshot before inspecting separate
-            // catalogs, by touching only the catalog b-tree, not a user table.
-            tx.query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(()))
-                .optional()?;
-        }
-        let inspection = {
+        let inspection = with_snapshot(self, budget.deadline, |db| {
             let _scope = self
                 .gate
                 .enter_with_checks(Mode::Catalog, Some(budget.deadline), CHECKS);
-            let (strict, without_rowid) = table_class(&tx, name, budget)?;
-            Inspection {
+            let class = table_class(db, name, budget)?;
+            Ok(Inspection {
                 table: name.to_owned(),
-                strict,
-                without_rowid,
-                indexes: indexes(&tx, name, budget)?,
-                foreign_keys: foreign_keys(&tx, name, budget)?,
-            }
-        };
+                strict: class.strict,
+                without_rowid: class.without_rowid,
+                indexes: indexes(db, name, budget)?,
+                foreign_keys: foreign_keys(db, name, budget)?,
+            })
+        })?;
         budget.check()?;
-        tx.rollback()?; // Read snapshot was pinned; no write boundary is needed.
         let size = serde_json::to_vec(&inspection.json())
             .map_err(|_| Error::Invalid("could not encode SQLite table metadata"))?
             .len();
@@ -227,15 +211,35 @@ impl SqliteSession {
     }
 }
 
+/// Pins a single-catalog read snapshot; caller must select a read-only scope
+/// for the fixed statements it issues. No transaction is shared across files.
+pub(crate) fn with_snapshot<T>(
+    session: &SqliteSession,
+    deadline: Instant,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    let tx = session.conn.unchecked_transaction()?;
+    {
+        let _scope = session
+            .gate
+            .enter_with_checks(Mode::Read, Some(deadline), CHECKS);
+        tx.query_row("SELECT 1 FROM main.sqlite_schema LIMIT 1", [], |_| Ok(()))
+            .optional()?;
+    }
+    let report = read(&tx)?;
+    tx.rollback()?;
+    Ok(report)
+}
+
 const BYTE_LIMIT: Error = Error::Invalid("SQLite table inspection byte limit exceeded");
 const BAD_METADATA: Error = Error::Invalid("unexpected SQLite table metadata");
 const BAD_TABLE: Error = Error::Invalid("exact ordinary table not found in main");
 
-struct Budget {
+pub(crate) struct Budget {
     rows_left: usize,
     bytes_left: usize,
     max_bytes: usize,
-    deadline: Instant,
+    pub(crate) deadline: Instant,
 }
 impl Budget {
     fn new(limits: Limits) -> Result<Self> {
@@ -248,20 +252,27 @@ impl Budget {
                 "SQLite table inspection limits outside supported bounds",
             ));
         }
-        Ok(Self {
-            rows_left: limits.max_rows,
-            bytes_left: limits.max_bytes,
-            max_bytes: limits.max_bytes,
-            deadline: Instant::now() + limits.timeout,
-        })
+        Ok(Self::bounded(
+            limits.max_rows,
+            limits.max_bytes,
+            Instant::now() + limits.timeout,
+        ))
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn bounded(max_rows: usize, max_bytes: usize, deadline: Instant) -> Self {
+        Self {
+            rows_left: max_rows,
+            bytes_left: max_bytes,
+            max_bytes,
+            deadline,
+        }
+    }
+    pub(crate) fn check(&self) -> Result<()> {
         if Instant::now() >= self.deadline {
             return Err(Error::Invalid("SQLite table inspection deadline exceeded"));
         }
         Ok(())
     }
-    fn row(&mut self) -> Result<()> {
+    pub(crate) fn row(&mut self) -> Result<()> {
         self.check()?;
         self.rows_left = self
             .rows_left
@@ -280,12 +291,16 @@ impl Budget {
             _ => Err(BAD_METADATA),
         }
     }
-    fn text(&mut self, row: &Row<'_>, column: &str) -> Result<String> {
+    pub(crate) fn text(&mut self, row: &Row<'_>, column: &str) -> Result<String> {
         self.maybe_text(row, column)?.ok_or(BAD_METADATA)
     }
 }
 
-fn pragma<'db>(db: &'db Connection, kind: CatalogPragma, arg: &str) -> Result<Statement<'db>> {
+pub(crate) fn pragma<'db>(
+    db: &'db Connection,
+    kind: CatalogPragma,
+    arg: &str,
+) -> Result<Statement<'db>> {
     // SQLite does not accept a bound parameter in direct PRAGMA syntax. Use a
     // SQL string literal (doubled apostrophes, not an identifier) and `main`.
     // Direct PRAGMAs also avoid names being shadowed by tables/virtual tables.
@@ -293,26 +308,170 @@ fn pragma<'db>(db: &'db Connection, kind: CatalogPragma, arg: &str) -> Result<St
     read_statement(db, &sql)
 }
 
-fn table_class(db: &Connection, table: &str, budget: &mut Budget) -> Result<(bool, bool)> {
+pub(crate) fn system_name(name: &str) -> bool {
+    name.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("sqlite_"))
+}
+
+pub(crate) fn valid_table_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME && !name.contains('\0') && !system_name(name)
+}
+
+pub(crate) struct TableClass {
+    pub(crate) width: usize,
+    pub(crate) strict: bool,
+    pub(crate) without_rowid: bool,
+}
+
+pub(crate) fn table_class(db: &Connection, table: &str, budget: &mut Budget) -> Result<TableClass> {
     let mut statement = pragma(db, CatalogPragma::TableList, table)?;
     let mut rows = statement.query([])?;
     let row = rows.next()?.ok_or(BAD_TABLE)?;
     budget.row()?;
+    let width: u32 = row.get("ncol")?;
     if budget.text(row, "schema")? != "main"
         || budget.text(row, "name")? != table
         || budget.text(row, "type")? != "table"
-        || !(1..=MAX_COLUMNS as u32).contains(&row.get::<_, u32>("ncol")?)
+        || !(1..=MAX_COLUMNS as u32).contains(&width)
     {
         return Err(BAD_TABLE);
     }
-    let result = (row.get("strict")?, row.get("wr")?);
+    let result = TableClass {
+        width: width as usize,
+        strict: row.get("strict")?,
+        without_rowid: row.get("wr")?,
+    };
     if rows.next()?.is_some() {
         return Err(BAD_METADATA);
     }
     Ok(result)
 }
 
-fn indexes(db: &Connection, table: &str, budget: &mut Budget) -> Result<Vec<Index>> {
+pub(crate) struct CatalogTable {
+    pub(crate) name: String,
+    pub(crate) kind: &'static str,
+    pub(crate) class: Option<TableClass>,
+}
+
+/// The caller enters the narrow catalog scope first. Unlike selecting an
+/// eponymous pragma table, this cannot be shadowed by a user table or view.
+pub(crate) fn table_inventory(db: &Connection, budget: &mut Budget) -> Result<Vec<CatalogTable>> {
+    let mut statement = read_statement(db, "PRAGMA main.table_list")?;
+    let mut rows = statement.query([])?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        budget.row()?;
+        if budget.text(row, "schema")? != "main" {
+            return Err(BAD_METADATA);
+        }
+        let name = budget.text(row, "name")?;
+        if system_name(&name) {
+            continue;
+        }
+        let (kind, class) = match budget.text(row, "type")?.as_str() {
+            "table" => {
+                let width: u32 = row.get("ncol")?;
+                if !(1..=MAX_COLUMNS as u32).contains(&width) {
+                    return Err(BAD_METADATA);
+                }
+                (
+                    "table",
+                    Some(TableClass {
+                        width: width as usize,
+                        strict: row.get("strict")?,
+                        without_rowid: row.get("wr")?,
+                    }),
+                )
+            }
+            "view" => ("view", None),
+            "virtual" => ("virtual_table", None),
+            "shadow" => ("shadow_table", None),
+            _ => ("unknown_table_class", None),
+        };
+        entries.push(CatalogTable { name, kind, class });
+    }
+    Ok(entries)
+}
+
+pub(crate) struct CatalogColumn {
+    pub(crate) info: ColumnInfo,
+    pub(crate) position: u32,
+    pub(crate) kind: &'static str,
+}
+
+pub(crate) fn columns(
+    db: &Connection,
+    table: &str,
+    width: usize,
+    budget: &mut Budget,
+) -> Result<Vec<CatalogColumn>> {
+    read_columns(db, table, width, budget, true)
+}
+
+/// Structural projection for graphs: do not access the default-value field
+/// of the SQLite metadata row at all, even to determine presence.
+pub(crate) fn column_structure(
+    db: &Connection,
+    table: &str,
+    width: usize,
+    budget: &mut Budget,
+) -> Result<Vec<CatalogColumn>> {
+    read_columns(db, table, width, budget, false)
+}
+
+fn read_columns(
+    db: &Connection,
+    table: &str,
+    width: usize,
+    budget: &mut Budget,
+    default_presence: bool,
+) -> Result<Vec<CatalogColumn>> {
+    let mut stmt = pragma(db, CatalogPragma::TableColumns, table)?;
+    let mut rows = stmt.query([])?;
+    let mut result = Vec::with_capacity(width);
+    let mut names = std::collections::BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        budget.row()?;
+        let position: u32 = row.get("cid")?;
+        if position as usize >= width {
+            return Err(BAD_METADATA);
+        }
+        let kind = match row.get::<_, i64>("hidden")? {
+            0 => "ordinary",
+            2 => "virtual_generated",
+            3 => "stored_generated",
+            _ => "unsupported_column_kind",
+        };
+        let info = ColumnInfo {
+            name: budget.text(row, "name")?,
+            declared_type: budget.text(row, "type")?,
+            not_null: row.get("notnull")?,
+            primary_key_position: row.get("pk")?,
+            // Presence only, not the actual value/expression.
+            has_default: default_presence && !matches!(row.get_ref("dflt_value")?, ValueRef::Null),
+        };
+        if !names.insert(info.name.clone()) {
+            return Err(BAD_METADATA);
+        }
+        result.push(CatalogColumn {
+            info,
+            position,
+            kind,
+        });
+    }
+    result.sort_unstable_by_key(|column| column.position);
+    if result.len() != width
+        || result
+            .iter()
+            .enumerate()
+            .any(|(i, column)| column.position as usize != i)
+    {
+        return Err(BAD_METADATA);
+    }
+    Ok(result)
+}
+
+pub(crate) fn indexes(db: &Connection, table: &str, budget: &mut Budget) -> Result<Vec<Index>> {
     let mut items = {
         let mut statement = pragma(db, CatalogPragma::IndexList, table)?;
         let mut rows = statement.query([])?;
@@ -366,7 +525,11 @@ fn indexes(db: &Connection, table: &str, budget: &mut Budget) -> Result<Vec<Inde
     Ok(items)
 }
 
-fn foreign_keys(db: &Connection, table: &str, budget: &mut Budget) -> Result<Vec<ForeignKey>> {
+pub(crate) fn foreign_keys(
+    db: &Connection,
+    table: &str,
+    budget: &mut Budget,
+) -> Result<Vec<ForeignKey>> {
     let mut statement = pragma(db, CatalogPragma::ForeignKeys, table)?;
     let mut rows = statement.query([])?;
     let mut entries = Vec::new();
@@ -409,7 +572,7 @@ fn foreign_keys(db: &Connection, table: &str, budget: &mut Budget) -> Result<Vec
     Ok(grouped)
 }
 
-fn safe_error(error: Error) -> Error {
+pub(crate) fn safe_error(error: Error) -> Error {
     match error {
         Error::Sqlite(
             rusqlite::Error::SqliteFailure(code, _)
