@@ -13,6 +13,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
+pub mod sse_stream;
+
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
 pub const MAX_TIMEOUT_MS: u64 = 30_000;
 
@@ -182,6 +184,16 @@ pub(crate) async fn local_request(
     target: &str,
     body: Option<Bytes>,
 ) -> Result<(Response<Incoming>, Driver), HttpError> {
+    local_request_inner(addr, method, target, body, false).await
+}
+
+async fn local_request_inner(
+    addr: SocketAddr,
+    method: Method,
+    target: &str,
+    body: Option<Bytes>,
+    sse_accept: bool,
+) -> Result<(Response<Incoming>, Driver), HttpError> {
     if !addr.ip().is_loopback() || addr.port() == 0 || !target.starts_with('/') {
         return Err(HttpError::BadEndpoint);
     }
@@ -206,6 +218,9 @@ pub(crate) async fn local_request(
         .header(CONNECTION, "close");
     if body.is_some() {
         request = request.header(CONTENT_TYPE, "application/json");
+    }
+    if sse_accept {
+        request = request.header(hyper::header::ACCEPT, "text/event-stream");
     }
     let request = request
         .body(Full::new(body.unwrap_or_default()))

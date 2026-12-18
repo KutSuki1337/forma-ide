@@ -2,7 +2,8 @@
 //! snapshot on stdin; never runs a compiler, interpreter, import or macro.
 #![forbid(unsafe_code)]
 use forma_lang::{
-    analyze, detect, folds::folds, highlight::highlight, Language, LANGUAGES, MAX_SOURCE_BYTES,
+    analyze, detect, folds::folds, highlight::highlight, python_local_definition, Language,
+    LANGUAGES, MAX_SOURCE_BYTES,
 };
 use forma_text::{Document, PagedDocument};
 use serde::Serialize;
@@ -17,7 +18,7 @@ use std::{
 };
 
 const COORDS: &str = "normalized-utf8-bytes;half-open;one-based-lines-and-scalar-columns";
-const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python|javascript|typescript|c|cpp | folds-stdin rust|python";
+const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python|javascript|typescript|c|cpp | folds-stdin rust|python | definition-stdin python OFFSET";
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     serde_json::to_writer(&mut out, value)?;
@@ -25,6 +26,18 @@ fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
     out.flush()?;
     Ok(())
 }
+fn read_snapshot() -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut raw = Vec::new();
+    io::stdin()
+        .lock()
+        .take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_SOURCE_BYTES {
+        return Err("source exceeds 1 MiB UTF-8".into());
+    }
+    Ok(raw)
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let [cmd] = args.as_slice() {
@@ -37,6 +50,25 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     let cancel = AtomicBool::new(false);
+    if let [cmd, language, offset] = args.as_slice() {
+        if cmd == "definition-stdin" {
+            if language != "python" {
+                return Err("only Python local definitions are supported".into());
+            }
+            let offset = offset
+                .to_str()
+                .filter(|s| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|offset| *offset <= MAX_SOURCE_BYTES as u32)
+                .ok_or("offset must be a decimal byte within the bounded snapshot")?;
+            let raw = read_snapshot()?;
+            return emit(&python_local_definition(
+                std::str::from_utf8(&raw)?,
+                offset,
+                &cancel,
+            )?);
+        }
+    }
     if let [cmd, language] = args.as_slice() {
         if cmd == "analyze-stdin" || cmd == "highlight-stdin" || cmd == "folds-stdin" {
             let lang = language
@@ -46,14 +78,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             if cmd != "highlight-stdin" && !lang.supports_structure() {
                 return Err(forma_lang::Error::UnsupportedStructure.into());
             }
-            let mut raw = Vec::new();
-            io::stdin()
-                .lock()
-                .take((MAX_SOURCE_BYTES + 1) as u64)
-                .read_to_end(&mut raw)?;
-            if raw.len() > MAX_SOURCE_BYTES {
-                return Err("source exceeds 1 MiB UTF-8".into());
-            }
+            let raw = read_snapshot()?;
             let text = std::str::from_utf8(&raw)?;
             if cmd == "highlight-stdin" {
                 return emit(&highlight(lang, text, &cancel)?);

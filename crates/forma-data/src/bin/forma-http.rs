@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use forma_data::local_http::{get_local, HttpError, Limits, Media};
+use forma_data::local_http::{get_local, sse_stream, HttpError, Limits, Media};
 use forma_data::{openapi_fixture, sse_fixture};
 use std::{
     env,
@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str="forma-http get http://127.0.0.1:PORT/path [--timeout-ms 1..30000] [--max-bytes 1..2097152] [--json]\nforma-http inspect-sse FIXTURE.sse\nforma-http inspect-openapi DOCUMENT.json\n\nOne HTTP/1.1 GET to a numeric loopback address. No redirects, retries, credentials, proxy, history or automatic header display. Ctrl+C cancels the request. Default: 5 s, 256 KiB.\n--json  Show a local JSON preview with common credential fields redacted. Free-form text may still be sensitive.\ninspect-sse  Offline, bounded metadata-only preview of an explicitly selected UTF-8 SSE fixture; no URLs, sockets or payload output.\ninspect-openapi  Offline metadata-only inventory of one local JSON OpenAPI 3.0/3.1 document. No reference resolution, validation or collection import.";
+const USAGE: &str="forma-http get http://127.0.0.1:PORT/path [--timeout-ms 1..30000] [--max-bytes 1..2097152] [--json]\nforma-http inspect-sse FIXTURE.sse\nforma-http inspect-openapi DOCUMENT.json\nforma-http stream-sse http://127.0.0.1:PORT/path\n\nOne HTTP/1.1 GET to a numeric loopback address. No redirects, retries, credentials, proxy, history or automatic header display. Ctrl+C cancels the request. Default: 5 s, 256 KiB.\n--json  Show a local JSON preview with common credential fields redacted. Free-form text may still be sensitive.\ninspect-sse  Offline, bounded metadata-only preview of an explicitly selected UTF-8 SSE fixture; no URLs, sockets or payload output.\ninspect-openapi  Offline metadata-only inventory of one local JSON OpenAPI 3.0/3.1 document. No reference resolution, validation or collection import.\nstream-sse  One explicit loopback SSE GET (127.0.0.1 or [::1]) without redirects, reconnects or authentication. Flushes metadata records as events complete; 5 s total and 256 KiB, Ctrl+C cancels.";
 
 fn main() -> ExitCode {
     match run() {
@@ -21,7 +21,9 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("forma-http: {e}");
-            if e.downcast_ref::<HttpError>() == Some(&HttpError::Cancelled) {
+            if e.downcast_ref::<HttpError>() == Some(&HttpError::Cancelled)
+                || e.downcast_ref::<sse_stream::Error>() == Some(&sse_stream::Error::Cancelled)
+            {
                 ExitCode::from(130)
             } else {
                 ExitCode::FAILURE
@@ -65,8 +67,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         stdout.flush()?;
         return Ok(());
     }
+    if op == "stream-sse" {
+        let raw = args
+            .next()
+            .ok_or("expected one numeric loopback SSE endpoint")?
+            .into_string()
+            .map_err(|_| sse_stream::Error::BadEndpoint)?;
+        if args.next().is_some() {
+            return Err("expected one numeric loopback SSE endpoint without options".into());
+        }
+        return stream_sse(&raw, &mut stdout);
+    }
     if op != "get" {
-        return Err("expected get, inspect-sse or inspect-openapi (see --help)".into());
+        return Err("expected get, inspect-sse, inspect-openapi or stream-sse (see --help)".into());
     }
     let raw = args
         .next()
@@ -117,4 +130,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     stdout.flush()?;
     Ok(())
+}
+
+fn stream_sse(raw: &str, out: &mut impl Write) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stream = sse_stream::Session::start_cli(raw)?;
+    while let Some(event) = stream.next_blocking() {
+        if let Err(error) = write_record(out, &event.to_json()) {
+            stream.cancel();
+            let _ = stream.finish();
+            return Err(error.into());
+        }
+    }
+    let end = stream.finish()?;
+    if end.events_enqueued() != 0 || end.error().is_none() {
+        write_record(out, &end.to_json())?;
+    }
+    match end.error() {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
+fn write_record(out: &mut impl Write, value: &serde_json::Value) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    out.write_all(&bytes)?;
+    out.flush()
 }

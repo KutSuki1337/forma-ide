@@ -10,6 +10,8 @@ pub(crate) mod project_view;
 mod replacement_view;
 #[path = "view_db_schema.rs"]
 pub(crate) mod schema_view;
+#[path = "view_sticky.rs"]
+mod sticky_view;
 #[path = "view_symbols.rs"]
 mod symbol_view;
 #[path = "view_terminal.rs"]
@@ -695,7 +697,7 @@ pub fn build(
     let file = m.title();
     let path = m.path().unwrap_or_else(|| std::path::Path::new(""));
     tab_strip(&mut f, t, m, tabs, i, dt);
-    if l.crumbs.h > 0. {
+    if l.crumbs.h > 0. && !sticky_view::draw(&mut f, t, m) {
         f.scene.clip(l.crumbs);
         let mut x = l.crumbs.x + 14.;
         if let Some(parent) = path.parent().and_then(|d| d.file_name()) {

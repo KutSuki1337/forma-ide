@@ -5,6 +5,10 @@ pub mod folds;
 pub mod highlight;
 mod python;
 mod rust;
+pub use python::local_definition::{
+    python_local_definition, BindingKind, DefinitionError, DefinitionRange, DefinitionReply,
+    DefinitionResult, NoDefinition,
+};
 use serde::Serialize;
 use std::{
     fmt,
@@ -314,6 +318,33 @@ fn active(c: &AtomicBool) -> Result<(), Error> {
     }
 }
 
+fn check_analysis_source(source: &str) -> Result<(), Error> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(Error::Limit("анализ поддерживает до 1 МиБ UTF-8 за запрос"));
+    }
+    if source.starts_with('\u{feff}') || source.contains('\r') {
+        return Err(Error::NonNormalized);
+    }
+    Ok(())
+}
+
+fn parse_on_bounded_stack<T: Send>(
+    work: impl FnOnce() -> Result<T, Error> + Send,
+) -> Result<T, Error> {
+    // Per-request parser thread releases proc_macro2's thread-local source map.
+    // It also gives recursive third-party parsers a predictable stack on every
+    // platform. The IDE launches the whole analyzer in a separate process.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("forma-source-parser".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, work)
+            .map_err(|_| Error::WorkerUnavailable)?
+            .join()
+            .map_err(|_| Error::WorkerUnavailable)?
+    })
+}
+
 struct Indexer<'a> {
     source: &'a str,
     lines: Vec<u32>,
@@ -442,33 +473,17 @@ pub fn analyze(language: Language, source: &str, cancel: &AtomicBool) -> Result<
     if !language.supports_structure() {
         return Err(Error::UnsupportedStructure);
     }
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(Error::Limit("анализ поддерживает до 1 МиБ UTF-8 за запрос"));
-    }
-    if source.starts_with('\u{feff}') || source.contains('\r') {
-        return Err(Error::NonNormalized);
-    }
-    // Per-request parser thread releases proc_macro2's thread-local source map.
-    // It also gives recursive third-party parsers a predictable stack on every
-    // platform. The IDE launches the whole analyzer in a separate process.
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("forma-source-parser".into())
-            .stack_size(16 * 1024 * 1024)
-            .spawn_scoped(scope, || {
-                let mut output = Indexer::new(source, language, cancel);
-                match language {
-                    Language::Rust => rust::analyze(&mut output)?,
-                    Language::Python => python::analyze(&mut output)?,
-                    Language::JavaScript | Language::TypeScript | Language::C | Language::Cpp => {
-                        return Err(Error::UnsupportedStructure);
-                    }
-                }
-                active(cancel)?;
-                Ok(output.analysis)
-            })
-            .map_err(|_| Error::WorkerUnavailable)?
-            .join()
-            .map_err(|_| Error::WorkerUnavailable)?
+    check_analysis_source(source)?;
+    parse_on_bounded_stack(|| {
+        let mut output = Indexer::new(source, language, cancel);
+        match language {
+            Language::Rust => rust::analyze(&mut output)?,
+            Language::Python => python::analyze(&mut output)?,
+            Language::JavaScript | Language::TypeScript | Language::C | Language::Cpp => {
+                return Err(Error::UnsupportedStructure);
+            }
+        }
+        active(cancel)?;
+        Ok(output.analysis)
     })
 }

@@ -2,6 +2,7 @@
 //! is a bounded immutable snapshot on a pipe, never a project path or tempfile.
 use crate::{
     bundled::Sidecar,
+    definition::MAX_FRAME_BYTES,
     lexical::{Language, Lexical, MAX_INPUT_BYTES, MAX_REPLY_BYTES},
     model::Model,
     tabs::TabId,
@@ -87,6 +88,7 @@ enum Query {
     Folds,
     Highlight,
     Symbols,
+    Definition(u32),
 }
 fn response(
     mode: Query,
@@ -95,7 +97,9 @@ fn response(
     worker: &Path,
     current: impl Fn() -> bool,
 ) -> Option<(String, Vec<u8>)> {
-    if !matches!(mode, Query::Highlight) && !language.supports_structure() {
+    if (!matches!(mode, Query::Highlight) && !language.supports_structure())
+        || (matches!(mode, Query::Definition(_)) && language != Language::Python)
+    {
         return None;
     }
     if !current() || doc.len_bytes() > MAX_INPUT_BYTES as u64 {
@@ -105,19 +109,22 @@ fn response(
     if text.len() > MAX_INPUT_BYTES || !current() {
         return None;
     }
-    let spec = CommandSpec::new(worker)
-        .args([
-            match mode {
-                Query::Folds => "folds-stdin",
-                Query::Highlight => "highlight-stdin",
-                Query::Symbols => "analyze-stdin",
-            },
-            language.arg(),
-        ])
+    let (arg, limit) = match mode {
+        Query::Folds => ("folds-stdin", MAX_REPLY_BYTES),
+        Query::Highlight => ("highlight-stdin", MAX_REPLY_BYTES),
+        Query::Symbols => ("analyze-stdin", MAX_REPLY_BYTES),
+        Query::Definition(_) => ("definition-stdin", MAX_FRAME_BYTES),
+    };
+    let spec = CommandSpec::new(worker).args([arg, language.arg()]);
+    let spec = match mode {
+        Query::Definition(at) => spec.arg(at.to_string()),
+        _ => spec,
+    };
+    let spec = spec
         .cwd(worker.parent()?)
         .stdin_bytes(text.as_bytes())
         .ok()?
-        .capture_limit(MAX_REPLY_BYTES)
+        .capture_limit(limit)
         .timeout(Duration::from_secs(4));
     let h = TaskRunner::new(1).start(spec).ok()?;
     let result = loop {
@@ -164,6 +171,23 @@ pub(super) fn analyze_symbols(
 ) -> Option<(String, Vec<u8>)> {
     let worker = Sidecar::Language.installed()?;
     response(Query::Symbols, doc, language, &worker, current)
+}
+pub(super) fn local_definition(
+    doc: &Document,
+    at: u32,
+    current: &impl Fn() -> bool,
+) -> Option<(String, Vec<u8>)> {
+    if !current() || u64::from(at) > doc.len_bytes() {
+        return None;
+    }
+    let worker = Sidecar::Language.installed()?;
+    response(
+        Query::Definition(at),
+        doc,
+        Language::Python,
+        &worker,
+        current,
+    )
 }
 pub(super) fn analyze_folds(
     doc: &Document,
@@ -362,6 +386,27 @@ impl Drop for Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn definition_transport_refuses_every_non_python_language_before_work() {
+        let doc = Document::from_bytes(b"def f(x): return x").unwrap();
+        for language in [
+            Language::Rust,
+            Language::JavaScript,
+            Language::TypeScript,
+            Language::C,
+            Language::Cpp,
+        ] {
+            assert!(response(
+                Query::Definition(17),
+                &doc,
+                language,
+                Path::new("not an installed worker"),
+                || panic!("wrong language reached transport work"),
+            )
+            .is_none());
+        }
+    }
+
     #[test]
     fn no_worker_is_taken_from_project_or_symlink() {
         let dir = tempfile::tempdir().unwrap();

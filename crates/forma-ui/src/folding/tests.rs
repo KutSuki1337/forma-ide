@@ -65,6 +65,125 @@ fn nested() -> (Revision, FoldMap) {
 }
 
 #[test]
+fn sticky_selects_only_the_innermost_complete_open_block_above_the_viewport() {
+    let source = "fn outer() {\n  context();\n  if inner() {\n    call(\n      \"示例\",\n    );\n  }\n  after();\n}\npeer();\n";
+    let document = Document::from_bytes(source.as_bytes()).unwrap();
+    let language = Language::Rust;
+    let rev = rev(language, source);
+    let outer = wire_range(
+        source,
+        source.find('{').unwrap(),
+        source.rfind('}').unwrap() + 1,
+    );
+    let inner = wire_range(
+        source,
+        source.rfind('{').unwrap(),
+        source.find('}').unwrap() + 1,
+    );
+    let mut group = wire_range(
+        source,
+        source.find("call(").unwrap() + 4,
+        source.find(");\n  }").unwrap() + 1,
+    );
+    group["kind"] = json!("group");
+    let raw = reply(language, source, &[outer, inner, group]);
+    let mut folds = FoldState::default();
+    install(&mut folds, rev, map(language, source, &raw));
+    let sticky = |s: &FoldState, at: u64| {
+        s.view(rev)
+            .sticky_header_at(&document, at)
+            .map(|h| h.header)
+    };
+    assert_eq!(
+        (0..document.line_count())
+            .map(|r| sticky(&folds, r))
+            .collect::<Vec<_>>(),
+        [
+            None,
+            Some(0),
+            Some(0),
+            Some(2),
+            Some(2),
+            Some(2),
+            Some(2),
+            Some(0),
+            Some(0),
+            None,
+            None
+        ],
+    );
+    assert_eq!(folds.toggle_source(rev, 2), Some(true));
+    assert_eq!(folds.view(rev).source_row(3), Some(7));
+    assert_eq!(sticky(&folds, 3), Some(0));
+    assert_eq!(folds.toggle_source(rev, 0), Some(true));
+    assert_eq!(folds.view(rev).source_row(1), Some(9));
+    assert_eq!(sticky(&folds, 1), None);
+    assert_eq!(sticky(&folds, u64::MAX), None);
+}
+
+#[test]
+fn sticky_never_uses_pending_partial_stale_or_incompatible_geometry() {
+    let source =
+        "class Root:\n    def inner(self):\n        return 'é'\n    tail = 3\noutside = 4\n";
+    let document = Document::from_bytes(source.as_bytes()).unwrap();
+    let language = Language::Python;
+    let revision = rev(language, source);
+    let outer = wire_range(
+        source,
+        source.find(':').unwrap(),
+        source.find("outside").unwrap() - 1,
+    );
+    let inner = wire_range(
+        source,
+        source.find("self):").unwrap() + 5,
+        source.find("    tail").unwrap() - 1,
+    );
+    let mut raw = reply(language, source, &[outer, inner]);
+    let mut folds = FoldState::default();
+    let get = |s: &FoldState, revision: Revision| {
+        s.view(revision)
+            .sticky_header_at(&document, 2)
+            .map(|h| h.header)
+    };
+    assert_eq!(get(&folds, revision), None);
+    let ticket = folds.begin(revision).unwrap();
+    assert_eq!(get(&folds, revision), None);
+    assert!(folds.apply(ticket, revision, Some(map(language, source, &raw))));
+    assert_eq!(get(&folds, revision), Some(1));
+    let other_doc = Document::from_bytes(b"one\ntwo\nthree").unwrap();
+    assert!(folds
+        .view(revision)
+        .sticky_header_at(&other_doc, 2)
+        .is_none());
+    assert_eq!(
+        get(
+            &folds,
+            Revision {
+                generation: revision.generation + 1,
+                ..revision
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        get(
+            &folds,
+            Revision {
+                tab: revision.tab + 1,
+                ..revision
+            }
+        ),
+        None
+    );
+    raw["complete"] = json!(false);
+    raw["diagnostics"] = json!([{"start_byte":source.len(),"end_byte":source.len(),"code":"PY-FOLD-UNCLOSED-SUITE"}]);
+    install(&mut folds, revision, map(language, source, &raw));
+    assert_eq!(folds.view(revision).status(), Status::Partial);
+    assert!(folds.view(revision).foldable_at(1).is_some());
+    assert_eq!(get(&folds, revision), None);
+}
+
+#[test]
 fn collapse_nested_rows_and_move_by_display_rows_without_mutating_the_map() {
     let (v, m) = nested();
     assert_eq!(m.ranges()[1].parent, Some(0));

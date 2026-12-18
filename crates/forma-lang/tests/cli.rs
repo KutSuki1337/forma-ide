@@ -469,3 +469,112 @@ fn c_family_worker_is_lexical_only_and_uses_normalized_utf16_file_bytes() {
     }
     assert!(!t.0.join("this_header_is_deliberately_absent.h").exists());
 }
+
+fn with_snapshot(args: &[&str], snapshot: &[u8], dir: &Path) -> Output {
+    let mut child = cmd()
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(snapshot).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn definition_stdin_uses_the_current_snapshot_and_does_not_execute_or_read_a_path() {
+    let dir = Tmp::new();
+    let marker = dir.0.join("must-not-exist");
+    let source = "open('must-not-exist', 'w').close()\ndef f(arg):\n    note = '猫🙂'; computed = arg + 1\n    return computed";
+    let query = source.rfind("computed").unwrap();
+    let bound = source.find("computed").unwrap();
+    let output = with_snapshot(
+        &["definition-stdin", "python", &query.to_string()],
+        source.as_bytes(),
+        &dir.0,
+    );
+    assert!(output.stderr.is_empty());
+    assert!(output.stdout.len() < 1024 && output.stdout.ends_with(b"\n"));
+    let reply = json(output);
+    assert_eq!(
+        reply,
+        serde_json::json!({
+            "schema_version": 1,
+            "language": "python",
+            "coordinate_system": "normalized-utf8-bytes;half-open",
+            "source_bytes": source.len(),
+            "query_byte": query,
+            "result": {
+              "status": "found", "binding": "assignment",
+              "reference": {"start": query, "end": query + "computed".len()},
+              "definition": {"start": bound, "end": bound + "computed".len()},
+              "scope": {"start": source.find("def f").unwrap(), "end": source.len()}
+            }
+        })
+    );
+    assert!(!marker.exists());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+}
+
+#[test]
+fn definition_stdin_refuses_untrusted_offsets_languages_encodings_and_inputs_without_frames() {
+    let dir = Tmp::new();
+    fs::write(dir.0.join("looks_like_input.py"), b"def f(x): return x").unwrap();
+    for args in [
+        &["definition-stdin", "python", "looks_like_input.py"][..],
+        &["definition-stdin", "python", "+3"],
+        &["definition-stdin", "python", "4294967296"],
+        &["definition-stdin", "python", "1048577"],
+        &["definition-stdin", "python", "0x0"],
+        &["definition-stdin", "python", "0", "looks_like_input.py"],
+        &["definition-stdin", "rust", "0"],
+        &["definition-stdin", "cpp", "0"],
+    ] {
+        let o = cmd().current_dir(&dir.0).args(args).output().unwrap();
+        assert!(!o.status.success(), "{args:?}");
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
+    for (offset, raw) in [
+        ("3", b"xx\n".as_slice()),
+        ("2", "#é\n".as_bytes()),
+        ("0", b"\xff\xfe"),
+        ("0", b"\xef\xbb\xbfdef f(): pass"),
+        ("0", b"def f():\r\n    pass"),
+    ] {
+        let o = with_snapshot(&["definition-stdin", "python", offset], raw, &dir.0);
+        // EOF itself is a valid location, but it never denotes a reference.
+        if raw == b"xx\n" {
+            assert_eq!(json(o)["result"]["reason"], "not_a_reference");
+        } else {
+            assert!(!o.status.success() && o.stdout.is_empty(), "{raw:?}");
+        }
+    }
+    let flood = vec![b' '; forma_lang::MAX_SOURCE_BYTES + 1];
+    let over = with_snapshot(&["definition-stdin", "python", "0"], &flood, &dir.0);
+    assert!(!over.status.success() && over.stdout.is_empty());
+}
+
+#[test]
+fn definition_not_found_wire_never_retains_a_target_or_reuses_declaration_results() {
+    let dir = Tmp::new();
+    for (source, reason) in [
+        ("def f(x):\n    x = 1\n    return x", "ambiguous_binding"),
+        ("def f(x):\n    return x\ndef broken(:", "parse_error"),
+        ("def f(x):\n    x.proc\n    return x", "unsupported_scope"),
+    ] {
+        let at = source.find("return x").unwrap() + "return ".len();
+        let reply = json(with_snapshot(
+            &["definition-stdin", "python", &at.to_string()],
+            source.as_bytes(),
+            &dir.0,
+        ));
+        assert_eq!(
+            reply["result"],
+            serde_json::json!({"status":"not_found", "reason":reason})
+        );
+        assert_eq!(reply["query_byte"], at);
+        assert!(reply.get("symbols").is_none());
+    }
+}

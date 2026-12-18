@@ -363,6 +363,40 @@ impl<'a> FoldView<'a> {
             collapsed: i.collapsed[id],
         })
     }
+
+    /// There is one sticky opener, and only for a complete current lexical
+    /// block. Find the last range started before the first displayed line,
+    /// then follow its validated byte-nesting chain, not neighboring rows.
+    pub(crate) fn sticky_header_at(
+        &self,
+        doc: &Document,
+        display_top: u64,
+    ) -> Option<&'a FoldRange> {
+        let installed = self.installed.filter(|i| {
+            self.status == Status::Ready
+                && matches!(i.map.language, Language::Rust | Language::Python)
+                && u64::from(i.map.bytes) == doc.len_bytes()
+                && u64::from(i.map.rows) == doc.line_count()
+        })?;
+        let source_top = self.source_row(display_top)?;
+        let at = doc.line_start(source_top)?;
+        let ranges = installed.map.ranges();
+        let mut id = ranges
+            .partition_point(|r| u64::from(r.bytes.start) < at)
+            .checked_sub(1)?;
+        loop {
+            let range = &ranges[id];
+            if range.kind == wire::Kind::Block
+                && at < u64::from(range.bytes.end)
+                && !installed.collapsed[id]
+                && matches!(self.display_row(u64::from(range.header)),
+                    Some(SourcePosition::Visible(row)) if row < display_top)
+            {
+                return Some(range);
+            }
+            id = range.parent?;
+        }
+    }
 }
 
 #[cfg(test)]

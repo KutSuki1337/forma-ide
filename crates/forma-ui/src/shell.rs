@@ -8,6 +8,7 @@ mod project_io;
 mod terminal_io;
 use crate::bytes::{self, Grid, Page};
 use crate::db_schema;
+use crate::definition;
 use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
 use crate::folding::{SourcePosition, Status as FoldStatus};
 use crate::highlights::{self, Hub};
@@ -66,6 +67,7 @@ enum Complete {
     Replace(crate::replace::Reply),
     Folds(fold_jobs::Reply),
     Symbols(symbols::Reply),
+    Definition(definition::Reply),
     Highlight(highlights::Reply),
     Minimap(minimap::Reply),
     Page(Result<Page, String>),
@@ -243,6 +245,10 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let picker = Picker::new(move |result| {
         let _ = symbol_proxy.send_event(Complete::Symbols(result));
     });
+    let definition_proxy = events.create_proxy();
+    let definition = definition::Jobs::new(move |result| {
+        let _ = definition_proxy.send_event(Complete::Definition(result));
+    });
     let fold_proxy = events.create_proxy();
     let fold_jobs = fold_jobs::Jobs::new(move |result| {
         let _ = fold_proxy.send_event(Complete::Folds(result));
@@ -272,6 +278,7 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
         path,
         highlighter,
         picker,
+        definition,
         fold_jobs,
         replace,
         rx,
@@ -314,6 +321,8 @@ struct Shell {
     minimap: minimap::Hub,
     minimap_ime_pending: bool,
     picker: Picker,
+    definition: definition::Jobs,
+    definition_occluded: bool,
     fold_jobs: fold_jobs::Jobs,
     replace: crate::replace::Panel,
     rx: RxFinder,
@@ -339,6 +348,7 @@ impl Shell {
         path: Option<PathBuf>,
         highlighter: Hub,
         picker: Picker,
+        definition: definition::Jobs,
         fold_jobs: fold_jobs::Jobs,
         replace: crate::replace::Panel,
         rx: RxFinder,
@@ -366,6 +376,8 @@ impl Shell {
             minimap,
             minimap_ime_pending: false,
             picker,
+            definition,
+            definition_occluded: false,
             fold_jobs,
             replace,
             rx,
@@ -440,6 +452,7 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.definition.cancel();
         self.minimap.observe(Instant::now(), None);
         self.project_close();
         self.db_close();
@@ -949,23 +962,85 @@ impl Shell {
     fn pick(&mut self, idx: usize) {
         self.sync_picker();
         if let Some(r) = self.picker.jump(idx, self.tabs.active(), &self.m) {
-            self.m.select_to(r.end, false);
-            self.m.select_to(r.start, true);
             self.m.preedit.clear();
             self.m.overlay = None;
             self.picker.close();
             self.interaction.focus = None;
-            let lay = self.layout();
-            self.m.expose_selection();
-            let (row, _) = self.m.pos();
-            self.m.first_row = self
-                .m
-                .display_for(row)
-                .saturating_sub((lay.rows(self.m.zoom) / 3) as u64);
-            self.m.first_col = 0;
-            self.m.reveal(lay);
-            self.notify();
+            self.select_source_name(r);
         }
+    }
+    fn select_source_name(&mut self, r: std::ops::Range<u64>) {
+        self.m.select_to(r.end, false);
+        self.m.select_to(r.start, true);
+        let lay = self.layout();
+        self.m.expose_selection();
+        let (row, _) = self.m.pos();
+        self.m.first_row = self
+            .m
+            .display_for(row)
+            .saturating_sub((lay.rows(self.m.zoom) / 3) as u64);
+        self.m.first_col = 0;
+        self.m.reveal(lay);
+        self.notify();
+    }
+    fn definition_editor_active(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.has_focus())
+            && !self.definition_occluded
+            && self.m.overlay.is_none()
+            && self.interaction.focus.is_none()
+            && self.interaction.pressed.is_none()
+            && !self.terminal.capture
+            && !self.drag
+            && !self.scroll_drag
+            && !self.block_drag
+            && self.extra_drag.is_none()
+            && !self.find_drag
+    }
+    fn definition_key(&self) -> Option<definition::Key> {
+        if !self.definition_editor_active() {
+            return None;
+        }
+        definition::Key::model(self.tabs.active(), &self.m)
+    }
+    fn observe_definition(&mut self) {
+        if self.definition.pending() {
+            let key = self.definition_key();
+            self.definition.observe(key);
+        }
+    }
+    fn jump_to_definition(&mut self) {
+        if !self.definition_editor_active() {
+            return;
+        }
+        if self.m.doc.len_bytes() > crate::lexical::MAX_INPUT_BYTES as u64 {
+            self.m.notice = Some((
+                self.m
+                    .lang
+                    .t(
+                        "Python local definition supports files up to 1 MiB",
+                        "Переход к определению Python доступен в файлах до 1 МиБ",
+                        "Python 本地定义支持最大 1 MiB 的文件",
+                    )
+                    .into(),
+                false,
+            ));
+        } else if let Some(key) = self.definition_key() {
+            self.m.notice = None;
+            if !self.definition.start(key, self.m.doc.clone()) {
+                self.accept_definition_outcome(definition::Outcome::Unavailable);
+            }
+        }
+    }
+    fn accept_definition_outcome(&mut self, outcome: definition::Outcome) {
+        match outcome {
+            definition::Outcome::Jump(range) => {
+                self.m.notice = None;
+                self.frame = None;
+                self.select_source_name(range);
+            }
+            other => self.m.notice = other.note(self.m.lang).map(|note| (note.into(), false)),
+        }
+        self.notify();
     }
     fn sync_folding(&mut self) {
         self.m.fold_tab = self.tabs.active();
@@ -1179,6 +1254,7 @@ impl Shell {
                 self.prompt(Prompt::Symbols);
                 self.picker.open(self.tabs.active(), &self.m);
             }
+            LocalDefinition => self.jump_to_definition(),
             SymbolRow(i) => self.pick(i),
             ProjectFind => self.project_prompt(),
             ProjectRow(index) => {
@@ -1310,6 +1386,23 @@ impl Shell {
             }
             Sidebar => self.m.sidebar = !self.m.sidebar,
             ToggleMinimap => {}
+            ToggleStickyScroll => {
+                self.m.sticky_scroll = !self.m.sticky_scroll;
+                let l = self.m.lang;
+                self.m.notice = Some((
+                    if self.m.sticky_scroll {
+                        l.t(
+                            "Sticky scroll on · requires a verified Rust or Python fold map",
+                            "Закрепление включено · нужна проверенная карта сворачивания Rust или Python",
+                            "已开启粘性滚动 · 需要经过验证的 Rust 或 Python 折叠区域",
+                        )
+                    } else {
+                        l.t("Sticky scroll off", "Закрепление выключено", "已关闭粘性滚动")
+                    }
+                    .into(),
+                    false,
+                ));
+            }
             MinimapFocus => self.focus_minimap(),
             Palette | FileMenu | EditMenu | ViewMenu => {
                 if self.rx.on() && !self.rx.retained() {
@@ -1874,6 +1967,12 @@ impl Shell {
             return;
         }
         if self.m.overlay.is_none() {
+            if self.mods.is_empty() && k == Key::Named(NamedKey::F12) {
+                if !e.repeat {
+                    self.command(Cmd::LocalDefinition, el);
+                }
+                return;
+            }
             if cmd && shift {
                 let bracket = match e.physical_key {
                     winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::BracketLeft) => {
@@ -2608,6 +2707,13 @@ impl ApplicationHandler<Complete> for Shell {
                 self.picker.accept(reply, self.tabs.active(), &self.m);
                 self.sync_picker();
             }
+            Complete::Definition(reply) => {
+                let active = self.definition_key();
+                if let Some(outcome) = self.definition.accept(active, reply) {
+                    self.accept_definition_outcome(outcome);
+                }
+                return;
+            }
             Complete::Highlight(r) => {
                 if !self
                     .highlighter
@@ -2618,12 +2724,43 @@ impl ApplicationHandler<Complete> for Shell {
             }
             Complete::Warning(v) => self.m.err(v),
         }
+        self.observe_definition();
         self.title();
         self.notify();
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
+        }
+        // A live-position check on reply is not enough: the user can move
+        // away and back to the same caret/selection before the reply arrives.
+        // Retire the ticket at input time; ignore a held F12 or passive hover.
+        let retire_definition = match &event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                event.state == ElementState::Pressed
+                    && !(event.repeat
+                        && self.mods.is_empty()
+                        && event.logical_key.as_ref() == Key::Named(NamedKey::F12))
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Ime(Ime::Preedit(..) | Ime::Commit(_) | Ime::Disabled)
+            | WindowEvent::Focused(false)
+            | WindowEvent::Occluded(true)
+            | WindowEvent::CloseRequested
+            | WindowEvent::Destroyed
+            | WindowEvent::DroppedFile(_) => true,
+            _ => false,
+        };
+        if retire_definition {
+            self.definition.cancel();
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -2640,6 +2777,7 @@ impl ApplicationHandler<Complete> for Shell {
                 self.notify();
             }
             WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
+            WindowEvent::Occluded(value) => self.definition_occluded = value,
             WindowEvent::Focused(false) => {
                 if self.interaction.focus == Some(Cmd::MinimapFocus) {
                     self.interaction.focus = None;
@@ -2812,6 +2950,7 @@ impl ApplicationHandler<Complete> for Shell {
             }
             _ => {}
         }
+        self.observe_definition();
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();

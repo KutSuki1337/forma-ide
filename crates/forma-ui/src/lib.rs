@@ -4,6 +4,7 @@
 mod bundled;
 mod bytes;
 mod db_schema;
+mod definition;
 mod fold_jobs;
 mod folding;
 mod highlights;

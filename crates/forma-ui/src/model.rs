@@ -78,6 +78,7 @@ pub enum Cmd {
     Unfold,
     FoldRow(u64),
     Symbols,
+    LocalDefinition,
     SymbolRow(usize),
     New,
     Open,
@@ -88,6 +89,7 @@ pub enum Cmd {
     Find,
     Sidebar,
     ToggleMinimap,
+    ToggleStickyScroll,
     MinimapFocus,
     Palette,
     FileMenu,
@@ -192,6 +194,11 @@ impl Cmd {
                 "Показать / скрыть миникарту",
                 "切换缩略图",
             ),
+            ToggleStickyScroll => l.t(
+                "Toggle sticky scroll",
+                "Закреплять заголовок блока",
+                "切换粘性滚动",
+            ),
             MinimapFocus => l.t("Minimap", "Миникарта", "缩略图"),
             Palette => l.t("Commands", "Команды", "命令"),
             FileMenu => l.t("File", "Файл", "文件"),
@@ -229,6 +236,11 @@ impl Cmd {
                 "Go to document symbol…",
                 "К объявлению в файле…",
                 "转到文档符号…",
+            ),
+            LocalDefinition => l.t(
+                "Go to Python local definition",
+                "К локальному определению Python",
+                "跳转到 Python 本地定义",
             ),
             Fold => l.t(
                 "Fold from current line",
@@ -303,6 +315,7 @@ impl Cmd {
             (Unfold, false) => "Ctrl+Shift+]",
             (Symbols, true) => "⇧ ⌘ O",
             (Symbols, false) => "Ctrl+Shift+O",
+            (LocalDefinition, _) => "F12",
             (ProjectFind, true) => "⇧ ⌘ F",
             (ProjectFind, false) => "Ctrl+Shift+F",
             (DatabaseOpen, true) => "⇧ ⌘ D",
@@ -379,6 +392,7 @@ impl Menu {
                 Find,
                 ReplacePanel,
                 Symbols,
+                LocalDefinition,
                 Fold,
                 Unfold,
                 AddCaretAbove,
@@ -391,6 +405,7 @@ impl Menu {
             Self::View => &[
                 Sidebar,
                 ToggleMinimap,
+                ToggleStickyScroll,
                 TaskPanel,
                 TerminalPanel,
                 DatabaseOpen,
@@ -409,6 +424,7 @@ impl Menu {
                 Find,
                 ReplacePanel,
                 Symbols,
+                LocalDefinition,
                 Fold,
                 Unfold,
                 AddCaretAbove,
@@ -434,6 +450,7 @@ impl Menu {
                 Redo,
                 Sidebar,
                 ToggleMinimap,
+                ToggleStickyScroll,
                 ZoomIn,
                 ZoomOut,
                 ZoomReset,
@@ -642,6 +659,7 @@ pub struct Model {
     pub first_col: u64,
     pub sidebar: bool,
     pub minimap: bool,
+    pub sticky_scroll: bool,
     pub zoom: f32,
     pub lang: Lang,
     pub reduced: bool,
@@ -674,6 +692,7 @@ impl Model {
             first_col: 0,
             sidebar: true,
             minimap: false,
+            sticky_scroll: false,
             zoom: 1.,
             lang: Lang::from_env(),
             reduced: std::env::var_os("FORMA_REDUCED_MOTION").is_some(),
@@ -728,6 +747,7 @@ impl Model {
         self.reduced = other.reduced;
         self.sidebar = other.sidebar;
         self.minimap = other.minimap;
+        self.sticky_scroll = other.sticky_scroll;
         self.zoom = other.zoom;
     }
     pub fn minimap_eligible(&self) -> bool {
@@ -1107,6 +1127,15 @@ impl Model {
             Cmd::MinimapFocus => self.show_minimap() && !self.busy,
             Cmd::ColumnGrid => self.page.is_none() && !self.busy,
             Cmd::ColumnPad => self.block.is_some(),
+            Cmd::LocalDefinition => {
+                !self.busy
+                    && self.page.is_none()
+                    && self.preedit.is_empty()
+                    && self.block.is_none()
+                    && self.extras.is_empty()
+                    && self.doc.path().and_then(Language::for_structure_path)
+                        == Some(Language::Python)
+            }
             Cmd::Fold | Cmd::Unfold | Cmd::FoldRow(_) if self.block.is_some() => false,
             Cmd::KeepCaret => !self.extras.is_empty(),
             Cmd::AddCaretAbove | Cmd::AddCaretBelow => {

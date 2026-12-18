@@ -5,7 +5,9 @@ use rustpython_parser::{
     text_size::TextRange,
     Mode, Tok,
 };
-use std::ops::Range;
+use std::{ops::Range, sync::atomic::AtomicBool};
+
+pub(crate) mod local_definition;
 
 fn bytes(r: TextRange) -> Range<usize> {
     usize::from(r.start())..usize::from(r.end())
@@ -22,18 +24,29 @@ struct Header {
     name: Range<usize>,
 }
 
-pub(super) fn analyze(out: &mut Indexer<'_>) -> Result<(), Error> {
+enum Parsed {
+    Module {
+        body: Vec<Stmt>,
+        headers: Vec<Header>,
+    },
+    Syntax {
+        message: String,
+        offset: usize,
+    },
+}
+
+fn parse(source: &str, cancel: &AtomicBool) -> Result<Parsed, Error> {
     let mut tokens = vec![];
     let mut headers = vec![];
     let mut pending = None;
     let (mut indents, mut brackets) = (0usize, 0usize);
     let mut segment = 0usize;
-    for (count, one) in lexer::lex(out.source, Mode::Module).enumerate() {
+    for (count, one) in lexer::lex(source, Mode::Module).enumerate() {
         if count >= MAX_TOKENS {
             return Err(Error::Limit("слишком много токенов Python"));
         }
         if count.is_multiple_of(256) {
-            active(out.cancel)?;
+            active(cancel)?;
         }
         let (tok, range) = match one {
             Ok(v) => v,
@@ -82,13 +95,25 @@ pub(super) fn analyze(out: &mut Indexer<'_>) -> Result<(), Error> {
         }
         tokens.push(Ok((tok, range)));
     }
-    active(out.cancel)?;
-    let parsed = match parse_tokens(tokens, Mode::Module, "<buffer>") {
-        Ok(ast::Mod::Module(m)) => m,
-        Ok(_) => return Err(Error::InvalidSpan),
-        Err(e) => return diagnostic(out, &e.error.to_string(), usize::from(e.offset)),
-    };
-    walk(out, &headers, "", Owner::Module, &parsed.body, 0)
+    active(cancel)?;
+    match parse_tokens(tokens, Mode::Module, "<buffer>") {
+        Ok(ast::Mod::Module(m)) => Ok(Parsed::Module {
+            body: m.body,
+            headers,
+        }),
+        Ok(_) => Err(Error::InvalidSpan),
+        Err(e) => Ok(Parsed::Syntax {
+            message: e.error.to_string(),
+            offset: usize::from(e.offset),
+        }),
+    }
+}
+
+pub(super) fn analyze(out: &mut Indexer<'_>) -> Result<(), Error> {
+    match parse(out.source, out.cancel)? {
+        Parsed::Module { body, headers } => walk(out, &headers, "", Owner::Module, &body, 0),
+        Parsed::Syntax { message, offset } => diagnostic(out, &message, offset),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

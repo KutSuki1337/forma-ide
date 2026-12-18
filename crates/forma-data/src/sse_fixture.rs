@@ -47,10 +47,10 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct EventSummary {
-    custom: bool,
-    data_lines: usize,
-    data_bytes: usize,
+pub(crate) struct EventSummary {
+    pub(crate) custom: bool,
+    pub(crate) data_lines: usize,
+    pub(crate) data_bytes: usize,
 }
 
 /// The wire and debug views contain metadata only. Arbitrary names, IDs,
@@ -130,52 +130,65 @@ impl From<fixture_input::Error> for Error {
 
 fn inspect_reader(input: impl Read) -> Result<Inspection, Error> {
     let mut input = input.take(MAX_FIXTURE_BYTES as u64 + 1);
-    let mut parser = Parser::default();
-    let mut prefix = [0; 3];
-    let mut prefix_len = 0;
-    while prefix_len < prefix.len() {
-        let n = input
-            .read(&mut prefix[prefix_len..])
-            .map_err(|_| Error::ReadFailed)?;
-        if n == 0 {
-            break;
-        }
-        prefix_len += n;
-    }
-    parser.report.bytes = prefix_len;
-    if prefix_len != UTF8_BOM.len() || prefix != UTF8_BOM {
-        parser.push(&prefix[..prefix_len])?;
-    }
+    let mut decoder = Decoder::default();
     let mut chunk = [0; 4096];
     loop {
         let n = input.read(&mut chunk).map_err(|_| Error::ReadFailed)?;
         if n == 0 {
             break;
         }
-        if parser.report.bytes + n > MAX_FIXTURE_BYTES {
+        if decoder.bytes_seen() + n > MAX_FIXTURE_BYTES {
             return Err(Error::FixtureLimit);
         }
-        parser.report.bytes += n;
-        parser.push(&chunk[..n])?;
+        let mut bytes = &chunk[..n];
+        while let Some(event) = decoder.next_event(&mut bytes)? {
+            decoder.report.events.push(event);
+        }
     }
-    // End of input never implies a blank line. Validate any uncompleted
-    // byte line as UTF-8 but don't apply its fields or emit its data event.
-    std::str::from_utf8(&parser.line).map_err(|_| Error::InvalidUtf8)?;
-    parser.report.discarded_incomplete_tail = !parser.line.is_empty() || parser.block_nonempty;
-    Ok(parser.report)
+    decoder.report.discarded_incomplete_tail = decoder.finish()?;
+    Ok(decoder.report)
 }
 
+/// Shared incremental framing for file and transport. A pull stops at one
+/// complete metadata record so the transport can publish it before EOF and
+/// before parsing any later bytes from the same HTTP frame.
 #[derive(Default)]
-struct Parser {
+pub(crate) struct Decoder {
     report: Inspection,
     event: EventSummary,
     line: Vec<u8>,
     skip_lf: bool,
     block_nonempty: bool,
+    bom_prefix: usize,
+    bom_resolved: bool,
+    completed: usize,
 }
-impl Parser {
-    fn push(&mut self, data: &[u8]) -> Result<(), Error> {
-        for &byte in data {
+impl Decoder {
+    pub(crate) fn bytes_seen(&self) -> usize {
+        self.report.bytes
+    }
+
+    pub(crate) fn next_event(
+        &mut self,
+        remaining: &mut &[u8],
+    ) -> Result<Option<EventSummary>, Error> {
+        while let Some((&byte, rest)) = remaining.split_first() {
+            if self.report.bytes == MAX_FIXTURE_BYTES {
+                return Err(Error::FixtureLimit);
+            }
+            *remaining = rest;
+            self.report.bytes += 1;
+            if !self.bom_resolved {
+                if UTF8_BOM[self.bom_prefix] == byte {
+                    self.bom_prefix += 1;
+                    self.bom_resolved = self.bom_prefix == UTF8_BOM.len();
+                    continue;
+                }
+                // Possible BOM bytes are never line endings; if the prefix
+                // diverges, those bytes are ordinary input to the first line.
+                self.line.extend_from_slice(&UTF8_BOM[..self.bom_prefix]);
+                self.bom_resolved = true;
+            }
             if self.skip_lf {
                 self.skip_lf = false;
                 if byte == b'\n' {
@@ -184,34 +197,48 @@ impl Parser {
             }
             match byte {
                 b'\n' | b'\r' => {
-                    self.finish_line()?;
+                    let complete = self.finish_line()?;
                     self.line.clear();
                     self.skip_lf = byte == b'\r';
+                    if complete.is_some() {
+                        return Ok(complete);
+                    }
                 }
                 _ if self.line.len() == MAX_LINE_BYTES => return Err(Error::LineLimit),
                 _ => self.line.push(byte),
             }
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn finish_line(&mut self) -> Result<(), Error> {
+    /// EOF does not deliver a record. Report an incomplete block, and still
+    /// reject malformed UTF-8 rather than quietly ignoring a broken tail.
+    pub(crate) fn finish(&self) -> Result<bool, Error> {
+        if !self.bom_resolved && self.bom_prefix != 0 {
+            return Err(Error::InvalidUtf8);
+        }
+        std::str::from_utf8(&self.line).map_err(|_| Error::InvalidUtf8)?;
+        Ok(!self.line.is_empty() || self.block_nonempty)
+    }
+
+    fn finish_line(&mut self) -> Result<Option<EventSummary>, Error> {
         let line = std::str::from_utf8(&self.line).map_err(|_| Error::InvalidUtf8)?;
         if line.is_empty() {
             let event = std::mem::take(&mut self.event);
             self.block_nonempty = false;
             if event.data_lines != 0 {
-                if self.report.events.len() == MAX_EVENTS {
+                if self.completed == MAX_EVENTS {
                     return Err(Error::EventLimit);
                 }
-                self.report.events.push(event);
+                self.completed += 1;
+                return Ok(Some(event));
             }
-            return Ok(());
+            return Ok(None);
         }
         self.block_nonempty = true;
         if line.starts_with(':') {
             self.report.comment_lines += 1;
-            return Ok(());
+            return Ok(None);
         }
         let (field, value) = line.split_once(':').map_or((line, ""), |(field, tail)| {
             (field, tail.strip_prefix(' ').unwrap_or(tail))
@@ -233,7 +260,7 @@ impl Parser {
             }
             _ => self.report.ignored_field_lines += 1,
         }
-        Ok(())
+        Ok(None)
     }
 }
 
