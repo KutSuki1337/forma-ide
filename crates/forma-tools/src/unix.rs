@@ -2,7 +2,7 @@
 //! of a fresh process group. Only this object reaps that leader.
 
 use std::ffi::OsStr;
-use std::io::{self, PipeReader, Read};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
@@ -12,14 +12,21 @@ pub fn command(program: &OsStr) -> io::Result<Command> {
 }
 
 pub fn prepare_reader(pipe: &PipeReader) -> io::Result<()> {
-    let fd = pipe.as_raw_fd();
+    nonblocking(pipe.as_raw_fd())
+}
+
+pub fn prepare_writer(pipe: &PipeWriter) -> io::Result<()> {
+    nonblocking(pipe.as_raw_fd())
+}
+
+fn nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
     // SAFETY: fd is borrowed from a live pipe; F_GETFL takes no extra argument.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: only this end is read here; flags are the current status bits
-    // with O_NONBLOCK added. The separate child write end stays blocking.
+    // SAFETY: the live fd is the parent's pipe end; flags are the current
+    // status bits with O_NONBLOCK added. The separate child end stays blocking.
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(io::Error::last_os_error());
     }
@@ -28,6 +35,10 @@ pub fn prepare_reader(pipe: &PipeReader) -> io::Result<()> {
 
 pub fn read_available(pipe: &mut PipeReader, buf: &mut [u8]) -> io::Result<usize> {
     pipe.read(buf)
+}
+
+pub fn write_available(pipe: &mut PipeWriter, bytes: &[u8]) -> io::Result<usize> {
+    pipe.write(bytes)
 }
 
 pub struct Group {

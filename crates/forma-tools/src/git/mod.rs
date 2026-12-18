@@ -1,13 +1,15 @@
-//! Explicit, read-only local Git operations on a trusted ordinary worktree.
+//! Explicit local Git inspection and single-path index changes on a trusted ordinary worktree.
 //! Detect does not run Git; status/log/diff are active local requests. No
 //! network transports, hooks, external diff, text conversions or configured
 //! clean/smudge/process filters. This is not a filesystem sandbox: Git still
 //! interprets the trusted repository's ordinary object/configuration format.
 
 mod cli;
+mod index;
 mod parse;
 
 pub use cli::cli;
+pub use index::IndexChange;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -106,6 +108,7 @@ impl DiffEntry {
 /// bounded Git request; different calls can see different concurrent edits.
 pub struct GitRepo {
     root: PathBuf,
+    command_dir: PathBuf,
     git_dir: PathBuf,
     executable: PathBuf,
 }
@@ -142,9 +145,14 @@ impl GitRepo {
             ));
         }
         let git_dir = root.join(".git");
+        #[cfg(windows)]
+        let command_dir = git_windows_directory(&root)?;
+        #[cfg(not(windows))]
+        let command_dir = root.clone();
         let executable = locate_git(&root)?;
         Ok(Self {
             root,
+            command_dir,
             git_dir,
             executable,
         })
@@ -173,18 +181,9 @@ impl GitRepo {
             return Err(input_error("Git log count must be between 1 and 200"));
         }
         self.require_modern_git()?;
-        let command = self
-            .base()
-            .args(["rev-parse", "--verify", "--quiet", "HEAD"]);
-        let head = complete(run(&command)?)?;
-        if head.exit_code == Some(1) && head.stdout.is_empty() && head.stderr.is_empty() {
+        let Some(head) = self.head_oid()? else {
             return Ok(Vec::new());
-        }
-        if !head.success() {
-            return Err(failed("resolve HEAD", &head));
-        }
-        let head_bytes = head.stdout.strip_suffix(b"\n").unwrap_or(&head.stdout);
-        let head = parse::object_id(head_bytes.strip_suffix(b"\r").unwrap_or(head_bytes))?;
+        };
         let command = self
             .base()
             .args([
@@ -222,6 +221,21 @@ impl GitRepo {
         execute(&command, "diff")
     }
 
+    fn head_oid(&self) -> io::Result<Option<String>> {
+        let command = self
+            .base()
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+        let head = complete(run(&command)?)?;
+        if head.exit_code == Some(1) && head.stdout.is_empty() && head.stderr.is_empty() {
+            return Ok(None);
+        }
+        if !head.success() {
+            return Err(failed("resolve HEAD", &head));
+        }
+        let bytes = head.stdout.strip_suffix(b"\n").unwrap_or(&head.stdout);
+        parse::object_id(bytes.strip_suffix(b"\r").unwrap_or(bytes)).map(Some)
+    }
+
     fn diff_command(&self, side: DiffSide) -> io::Result<CommandSpec> {
         let mut command = self.read_command()?.args([
             "diff",
@@ -240,8 +254,12 @@ impl GitRepo {
     }
 
     fn base(&self) -> CommandSpec {
+        self.base_pathnames().arg("--literal-pathspecs")
+    }
+
+    fn base_pathnames(&self) -> CommandSpec {
         CommandSpec::new(&self.executable)
-            .cwd(&self.root)
+            .cwd(&self.command_dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env(
                 "GIT_CONFIG_GLOBAL",
@@ -257,10 +275,11 @@ impl GitRepo {
             .env("GIT_TRACE2_EVENT", "0")
             .env("GIT_TRACE2_PERF", "0")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .args(["--no-pager", "--literal-pathspecs", "--git-dir"])
-            .arg(&self.git_dir)
-            .arg("--work-tree")
-            .arg(&self.root)
+            .args(["--no-pager", "--git-dir"])
+            // Resolve these fixed selectors from our verified cwd. Passing
+            // Rust's verbatim absolute paths here breaks Git for Windows.
+            .arg(self.git_dir.file_name().expect("direct .git directory"))
+            .args(["--work-tree", "."])
             .args([
                 "-c",
                 "core.fsmonitor=false",
@@ -371,6 +390,45 @@ fn local_path(path: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     let _ = path;
     Ok(())
+}
+
+#[cfg(windows)]
+fn git_windows_directory(canonical: &Path) -> io::Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+
+    let Some(Component::Prefix(prefix)) = canonical.components().next() else {
+        return Err(input_error(
+            "Git working directory is not an absolute local drive path",
+        ));
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) if canonical.is_absolute() => Ok(canonical.to_owned()),
+        Prefix::VerbatimDisk(_) => {
+            let wide: Vec<_> = canonical.as_os_str().encode_wide().skip(4).collect();
+            let conventional = PathBuf::from(OsString::from_wide(&wide));
+            if !conventional.is_absolute()
+                || !matches!(conventional.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            {
+                return Err(input_error(
+                    "Git working directory has no conventional local drive spelling",
+                ));
+            }
+            // Removing the prefix can change how Win32 interprets case,
+            // special names, trailing dots/spaces or junctions. Never pass
+            // a cwd that no longer resolves to the same validated root.
+            if conventional.canonicalize()? != canonical {
+                return Err(input_error(
+                    "Git working directory changes meaning without the verbatim path prefix",
+                ));
+            }
+            Ok(conventional)
+        }
+        _ => Err(input_error(
+            "Git working directory must not be a UNC or device path",
+        )),
+    }
 }
 
 fn locate_git(root: &Path) -> io::Result<PathBuf> {

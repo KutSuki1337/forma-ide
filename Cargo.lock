@@ -875,6 +875,7 @@ dependencies = [
  "forma-tools",
  "png",
  "pollster",
+ "serde",
  "serde_json",
  "softbuffer",
  "tempfile",

@@ -317,3 +317,84 @@ fn child_environment_is_allowlisted() {
     assert!(result.success());
     assert_eq!(result.stdout, b"sentinel-present:false;path-present:true");
 }
+
+#[test]
+fn explicit_binary_stdin_drains_both_outputs_and_closes_at_end() {
+    use forma_tools::MAX_STDIN_BYTES;
+    let child = fixture();
+    let mut payload = vec![0u8; MAX_STDIN_BYTES];
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    let spec = child
+        .spec("feed")
+        .capture_limit(MAX_STDIN_BYTES + 128 * 1024)
+        .stdin_bytes(&payload)
+        .unwrap();
+    let result = TaskRunner::new(1).start(spec).unwrap().wait().unwrap();
+    assert!(result.success(), "{result:?}");
+    assert!(!result.stdin_closed_early && !result.stdout_truncated && !result.stderr_truncated);
+    assert_eq!(result.stdin_written, payload.len());
+    assert_eq!(&result.stdout[..128 * 1024], vec![b'o'; 128 * 1024]);
+    assert_eq!(&result.stdout[128 * 1024..], payload);
+    assert_eq!(result.stderr, vec![b'e'; 128 * 1024]);
+}
+
+#[test]
+fn early_stdin_closure_is_not_silently_reported_as_success() {
+    let child = fixture();
+    let payload = vec![0xA7u8; forma_tools::MAX_STDIN_BYTES];
+    let actual = run(&child.spec("reject-input").stdin_bytes(&payload).unwrap()).unwrap();
+    assert_eq!(actual.exit_code, Some(0));
+    assert_eq!(actual.stdout, b"input ignored\n");
+    assert!(actual.stdin_closed_early && actual.stdin_written < payload.len());
+    assert!(!actual.success() && !actual.timed_out && !actual.cancelled);
+}
+
+#[test]
+fn bounded_stdin_does_not_prevent_timeout_or_background_cancellation() {
+    use forma_tools::MAX_STDIN_BYTES;
+    let child = fixture();
+    let payload = vec![0x7Fu8; MAX_STDIN_BYTES];
+    let timed = run(&child
+        .spec("hold")
+        .stdin_bytes(&payload)
+        .unwrap()
+        .timeout(Duration::from_millis(180)))
+    .unwrap();
+    assert!(timed.timed_out && timed.stdin_written < MAX_STDIN_BYTES && !timed.stdin_closed_early);
+    let runner = TaskRunner::new(1);
+    let task = runner
+        .start(child.spec("hold").stdin_bytes(payload).unwrap())
+        .unwrap();
+    wait_for_event(&task, b"ready");
+    task.cancel();
+    let cancelled = task.wait().unwrap();
+    assert!(
+        cancelled.cancelled
+            && cancelled.stdin_written < MAX_STDIN_BYTES
+            && !cancelled.stdin_closed_early
+    );
+    assert!(runner
+        .start(child.spec("stdin"))
+        .unwrap()
+        .wait()
+        .unwrap()
+        .success());
+    assert_eq!(runner.active(), 0);
+}
+
+#[test]
+fn oversized_stdin_is_rejected_before_start_and_default_is_still_empty() {
+    let child = fixture();
+    let too_large = vec![0; forma_tools::MAX_STDIN_BYTES + 1];
+    let err = match child.spec("stdin").stdin_bytes(too_large) {
+        Ok(_) => panic!("oversized stdin accepted"),
+        Err(e) => e,
+    };
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let actual = run(&child.spec("stdin")).unwrap();
+    assert_eq!(actual.stdout, b"0");
+    assert_eq!(actual.stdin_written, 0);
+    assert!(!actual.stdin_closed_early);
+}

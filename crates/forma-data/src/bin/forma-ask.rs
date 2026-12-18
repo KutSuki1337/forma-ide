@@ -1,0 +1,122 @@
+#![forbid(unsafe_code)]
+use forma_data::ollama_ask::{
+    ask_local, validate_target, End, Error as AskError, Limits, MAX_QUESTION_BYTES,
+};
+use std::{
+    env,
+    io::{self, BufRead, IsTerminal, Read, Write},
+    process::ExitCode,
+};
+
+type Error = Box<dyn std::error::Error>;
+const HELP:&str="forma-ask http://127.0.0.1:PORT MODEL:TAG --trust-local [--timeout-ms N] [--max-bytes N] [--max-tokens N]\n\nOne typed question to a selected, already installed text model. Use only a trusted Ollama server whose operator has disabled cloud mode (OLLAMA_NO_CLOUD=1). An interactive terminal is required. No prompt arguments, project/file reads, tools, downloads, credentials, history, or provider fallback. Ctrl+C cancels.";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("forma-ask: {e}");
+            if e.downcast_ref::<AskError>() == Some(&AskError::Cancelled) {
+                ExitCode::from(130)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+fn run() -> Result<(), Error> {
+    let mut args = env::args_os().skip(1);
+    let mut out = io::stdout().lock();
+    let origin = args.next().ok_or("expected origin (see --help)")?;
+    if origin == "--help" || origin == "-h" {
+        writeln!(out, "{HELP}")?;
+        out.flush()?;
+        return Ok(());
+    }
+    let origin = origin.into_string().map_err(|_| "invalid origin")?;
+    let model = args
+        .next()
+        .ok_or("expected model:tag (see --help)")?
+        .into_string()
+        .map_err(|_| "invalid model name")?;
+    let mut trusted = false;
+    let mut limits = Limits::default();
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--trust-local") => trusted = true,
+            Some("--timeout-ms") => {
+                limits.timeout_ms = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(|v| v.parse().ok()))
+                    .ok_or("expected milliseconds")?;
+            }
+            Some("--max-bytes") => {
+                limits.max_wire_bytes = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(|v| v.parse().ok()))
+                    .ok_or("expected byte cap")?;
+            }
+            Some("--max-tokens") => {
+                limits.max_tokens = args
+                    .next()
+                    .and_then(|v| v.to_str().and_then(|v| v.parse().ok()))
+                    .ok_or("expected token cap")?;
+            }
+            _ => return Err("unknown option (see --help)".into()),
+        }
+    }
+    if !trusted {
+        return Err(
+            "verify cloud mode is disabled on this server, then supply --trust-local".into(),
+        );
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(
+            "an interactive terminal is required; piped questions/output are disabled".into(),
+        );
+    }
+    validate_target(&origin, &model, limits)?;
+    writeln!(
+        out,
+        "Type one non-sensitive question for the selected local model:"
+    )?;
+    out.flush()?;
+    let mut input = String::new();
+    io::stdin()
+        .lock()
+        .take((MAX_QUESTION_BYTES + 2) as u64)
+        .read_line(&mut input)
+        .map_err(|_| "could not read UTF-8 question")?;
+    let question = input
+        .strip_suffix('\n')
+        .ok_or("question must end with Enter and fit its byte cap")?;
+    let question = question.strip_suffix('\r').unwrap_or(question);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut printed = false;
+    let answer = runtime.block_on(ask_local(
+        &origin,
+        &model,
+        question,
+        limits,
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+        |chunk| {
+            printed = true;
+            out.write_all(chunk.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|_| AskError::Display)
+        },
+    ));
+    if printed {
+        writeln!(out)?;
+        out.flush()?;
+    }
+    let stats = answer?;
+    if stats.end == End::Length {
+        eprintln!("forma-ask: the model stopped at its generation limit");
+    }
+    Ok(())
+}

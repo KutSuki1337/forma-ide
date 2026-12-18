@@ -4,7 +4,7 @@ use crate::{
     layout::{Layout, Rect},
     model::{Cmd, Lang, Menu, Model, Overlay, Prompt},
     scene::{icon, Icon, Scene},
-    text::{rust_spans, Face, Run, Text},
+    text::{Face, Run, Text},
     theme::*,
 };
 use std::collections::HashMap;
@@ -296,14 +296,35 @@ fn file_icon(path: &std::path::Path) -> Icon {
         _ => Icon::File,
     }
 }
-fn syntax_name(m: &Model) -> &'static str {
-    if m.doc
-        .path()
-        .is_some_and(|p| p.extension().is_some_and(|e| e == "rs"))
-    {
-        "Rust"
-    } else {
-        m.lang.t("Plain text", "Текст", "纯文本")
+fn syntax_name(m: &Model, state: crate::highlights::State) -> String {
+    use crate::{highlights::State, lexical::Language};
+    let Some(lang) = m.doc.path().and_then(Language::for_path) else {
+        return m.lang.t("Plain text", "Текст", "纯文本").into();
+    };
+    let name = match lang {
+        Language::Rust => "Rust",
+        Language::Python => "Python",
+    };
+    let suffix = match state {
+        State::Pending => "…",
+        State::Ready => m.lang.t("Lexical", "Лексика", "词法"),
+        State::Partial => m.lang.t("Partial", "Частично", "部分"),
+        State::Large => m.lang.t("Plain >1 MiB", "Текст >1 МиБ", "纯文本 >1 MiB"),
+        State::Unavailable | State::None => m.lang.t("Plain", "Текст", "纯文本"),
+    };
+    format!("{name} · {suffix}")
+}
+fn token_color(k: crate::lexical::Kind) -> Ink {
+    use crate::lexical::Kind::*;
+    match k {
+        Keyword => KEYWORD,
+        String | Character => STRING,
+        Number => NUMBER,
+        Comment | DocComment => COMMENT,
+        Literal => LITERAL,
+        Lifetime => TYPE,
+        Invalid => ERROR,
+        Identifier | Operator | Punctuation => CODE,
     }
 }
 fn section(f: &mut Frame, t: &mut Text, x: f32, y: f32, w: f32, name: &str) {
@@ -320,6 +341,7 @@ fn rect_rule(s: &mut Scene, r: Rect, c: Ink) {
 }
 #[derive(Clone, Copy)]
 pub struct Workspace<'a> {
+    pub paint: crate::highlights::Paint<'a>,
     pub tabs: &'a crate::tabs::Strip,
     pub tasks: &'a crate::tasks::Tasks,
 }
@@ -674,7 +696,7 @@ pub fn build(
     if let Some(page) = &m.page {
         byte_view(&mut f, t, m, page, i, dt);
     } else {
-        editor(&mut f, t, m);
+        editor(&mut f, t, m, workspace.paint);
     }
     rect_rule(
         &mut f.scene,
@@ -685,7 +707,7 @@ pub fn build(
         tool_pane::pane(&mut f, t, m, tasks, i, dt);
     }
     rect_rule(&mut f.scene, Rect::new(0., l.status.y, width, 1.), BORDER);
-    status(&mut f, t, m);
+    status(&mut f, t, m, workspace.paint.state);
     if let Some(overlay) = &m.overlay {
         // Modal focus scopes replace the click targets behind them.
         f.hits.clear();
@@ -826,13 +848,12 @@ fn tab_strip(
     }
     f.scene.full_clip();
 }
-fn editor(f: &mut Frame, t: &mut Text, m: &Model) {
+fn editor(f: &mut Frame, t: &mut Text, m: &Model, paint: crate::highlights::Paint<'_>) {
     let l = f.layout;
     let s = f.scene.scale;
     let (row, col) = m.pos();
     let row_h = LINE * m.zoom;
     let fs = CODE_SIZE * m.zoom;
-    let syntax = syntax_name(m) == "Rust";
     let sel = m.range();
     let code_x = l.code_x();
     let max_col = (((l.editor.right() - code_x) / fs).ceil() as usize * 3 + 32).clamp(64, 2048);
@@ -888,7 +909,17 @@ fn editor(f: &mut Frame, t: &mut Text, m: &Model) {
                 );
             }
         }
-        let spans = if syntax { rust_spans(&val) } else { Vec::new() };
+        let spans = paint
+            .lexical
+            .and_then(|data| {
+                m.doc.offset_at(num, m.first_col).map(|from| {
+                    data.line_spans(from..from + val.len() as u64, &val)
+                        .into_iter()
+                        .map(|(a, b, k)| (a, b, token_color(k)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
         t.draw(&mut f.scene, code_x, y, &run, CODE, &spans);
         if num == row && col >= m.first_col {
             let x = code_x
@@ -1142,7 +1173,7 @@ fn byte_view(
     }
     f.scene.full_clip();
 }
-fn status(f: &mut Frame, t: &mut Text, m: &Model) {
+fn status(f: &mut Frame, t: &mut Text, m: &Model, state: crate::highlights::State) {
     if let Some(p) = &m.page {
         let r = f.layout.status;
         let l = m.lang;
@@ -1209,7 +1240,8 @@ fn status(f: &mut Frame, t: &mut Text, m: &Model) {
     );
     let eol = m.doc.preferred_eol().to_string();
     let mut x = r.right() - 12.;
-    for a in [syntax_name(m), eol.as_str(), enc.as_str(), pos.as_str()] {
+    let syntax = syntax_name(m, state);
+    for a in [syntax.as_str(), eol.as_str(), enc.as_str(), pos.as_str()] {
         if x < 150. {
             break;
         }

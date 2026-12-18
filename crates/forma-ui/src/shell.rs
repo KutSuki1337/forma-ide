@@ -1,4 +1,5 @@
 use crate::bytes::{self, Grid, Page};
+use crate::highlights::{self, Hub};
 use crate::tabs::{Strip, TabId, Tabs};
 use crate::tasks::{self, Tasks};
 use crate::{
@@ -42,6 +43,7 @@ struct Saved {
     warning: Option<String>,
 }
 enum Complete {
+    Highlight(highlights::Reply),
     Page(Result<Page, String>),
     Open(Result<Loaded, String>),
     Save(Result<Saved, String>),
@@ -149,11 +151,16 @@ pub fn snapshot(
     }
     let mut t = Text::new();
     let mut interaction = Interact::default();
+    let (lexical, state) = highlights::for_export(&m);
     let f = view::build(
         &m,
         view::Workspace {
             tabs: &Strip::single(&m),
             tasks: &Tasks::default(),
+            paint: highlights::Paint {
+                lexical: lexical.as_ref(),
+                state,
+            },
         },
         &mut interaction,
         &mut t,
@@ -197,7 +204,11 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
         .name("forma-file-io".into())
         .spawn(move || worker(rx, proxy))
         .map_err(|_| "cannot start the file worker")?;
-    let mut app = Shell::new(tx, path);
+    let event_proxy = events.create_proxy();
+    let highlighter = Hub::new(move |result| {
+        let _ = event_proxy.send_event(Complete::Highlight(result));
+    });
+    let mut app = Shell::new(tx, path, highlighter);
     let result = events.run_app(&mut app);
     let error = app.fatal.take();
     drop(app);
@@ -221,6 +232,7 @@ struct Shell {
     jobs: mpsc::SyncSender<Job>,
     tabs: Tabs,
     tasks: Tasks,
+    highlighter: Hub,
     journal_pending: bool,
     page_pending: bool,
     copy_after_page: bool,
@@ -234,7 +246,7 @@ struct Shell {
     pixel_scroll: f32,
 }
 impl Shell {
-    fn new(jobs: mpsc::SyncSender<Job>, path: Option<PathBuf>) -> Self {
+    fn new(jobs: mpsc::SyncSender<Job>, path: Option<PathBuf>, highlighter: Hub) -> Self {
         Self {
             m: Model::new(),
             t: None,
@@ -246,6 +258,7 @@ impl Shell {
             jobs,
             tabs: Tabs::new(),
             tasks: Tasks::default(),
+            highlighter,
             journal_pending: false,
             page_pending: false,
             copy_after_page: false,
@@ -309,6 +322,8 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.highlighter
+            .observe(self.tabs.active(), &self.m, Instant::now());
         self.interaction.focus = None;
         self.interaction.pressed = None;
         self.drag = false;
@@ -1144,6 +1159,7 @@ impl Shell {
             view::Workspace {
                 tabs: &self.tabs.strip(&self.m),
                 tasks: &self.tasks,
+                paint: self.highlighter.view(self.tabs.active(), &self.m),
             },
             &mut self.interaction,
             text,
@@ -1291,6 +1307,14 @@ impl ApplicationHandler<Complete> for Shell {
                 }
                 self.copy_after_page = false;
             }
+            Complete::Highlight(r) => {
+                if !self
+                    .highlighter
+                    .apply(r, self.tabs.active(), &self.m, Instant::now())
+                {
+                    return;
+                }
+            }
             Complete::Warning(v) => self.m.err(v),
         }
         self.title();
@@ -1414,6 +1438,9 @@ impl ApplicationHandler<Complete> for Shell {
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
+        if self.highlighter.tick(self.tabs.active(), &self.m, now) {
+            self.notify();
+        }
         if self.tasks.poll() && self.tasks.open {
             self.notify();
         }
@@ -1449,6 +1476,7 @@ impl ApplicationHandler<Complete> for Shell {
             .into_iter()
             .chain(self.anim_at)
             .chain(task_check)
+            .chain(self.highlighter.deadline())
             .min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use super::{display_patch, DiffSide, GitRepo};
 
-const USAGE:&str="Usage: forma-ide git status REPO\n       forma-ide git log REPO [COUNT]\n       forma-ide git diff REPO --staged|--unstaged [--summary]\nExplicit local read-only commands for a trusted ordinary Git worktree. No external diff, textconv or remote operations.";
+const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git log REPO [COUNT]\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\nRequires Git 2.36+ and a trusted ordinary local worktree. Stage/unstage changes only the chosen index entry, never the worktree. No external diff, textconv or remote operations.";
 
 pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
     if matches!(args,[flag] if flag=="-h" || flag=="--help") {
@@ -85,6 +85,20 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
             } else {
                 out.write_all(display_patch(&repo.diff_patch(side)?).as_bytes())?;
             }
+        }
+        (Some(operation @ ("stage" | "unstage")), [separator, selected]) if separator == "--" => {
+            let repo = GitRepo::open(Path::new(dir))?;
+            let result = if operation == "stage" {
+                repo.stage(Path::new(selected))?
+            } else {
+                repo.unstage(Path::new(selected))?
+            };
+            let report = match (operation, result.changed) {
+                ("stage", true) => "staged",
+                ("unstage", true) => "unstaged",
+                _ => "index unchanged",
+            };
+            writeln!(io::stdout().lock(), "{report}: {}", result.path.display())?;
         }
         _ => return usage(),
     }

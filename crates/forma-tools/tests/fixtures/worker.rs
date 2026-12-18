@@ -40,6 +40,19 @@ fn main() {
             io::stdin().read_to_end(&mut bytes).unwrap();
             print!("{}", bytes.len());
         }
+        "feed" => {
+            // Fill both native pipes before reading stdin. A supervisor that
+            // writes the entire input first would deadlock at this point.
+            io::stdout().write_all(&[b'o'; 128 * 1024]).unwrap();
+            io::stderr().write_all(&[b'e'; 128 * 1024]).unwrap();
+            let mut input = Vec::new();
+            io::stdin().read_to_end(&mut input).unwrap();
+            io::stdout().write_all(&input).unwrap();
+        }
+        "reject-input" => {
+            println!("input ignored");
+            io::stdout().flush().unwrap();
+        }
         "envcheck" => {
             let present = std::env::var_os("FORMA_FIXTURE_API_KEY").is_some();
             let path_present = std::env::var_os("PATH").is_some();

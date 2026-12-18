@@ -2,7 +2,9 @@
 //! No WebView, external editor component or widget toolkit is used.
 #![forbid(unsafe_code)]
 mod bytes;
+mod highlights;
 mod layout;
+mod lexical;
 mod model;
 mod render;
 mod scene;

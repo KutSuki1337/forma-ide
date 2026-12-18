@@ -1,10 +1,10 @@
 //! One explicit, finite HTTP/1.1 GET to a numeric loopback socket. No DNS,
 //! proxies, credentials, redirects, retries, command runner, disk or history.
-use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1;
 use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use hyper::{Request, Uri};
+use hyper::{Method, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::fmt;
@@ -167,15 +167,25 @@ pub async fn get_local(
     }
 }
 
-struct Driver(tokio::task::JoinHandle<()>);
+pub(crate) struct Driver(tokio::task::JoinHandle<()>);
 impl Drop for Driver {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-async fn exchange(endpoint: Endpoint, cap: usize) -> Result<HttpResponse, HttpError> {
-    let socket = TcpStream::connect(endpoint.addr)
+/// Internal transport for explicitly authorized local calls. No DNS, retry,
+/// redirects, proxy or cookies; callers own the caps and deadline.
+pub(crate) async fn local_request(
+    addr: SocketAddr,
+    method: Method,
+    target: &str,
+    body: Option<Bytes>,
+) -> Result<(Response<Incoming>, Driver), HttpError> {
+    if !addr.ip().is_loopback() || addr.port() == 0 || !target.starts_with('/') {
+        return Err(HttpError::BadEndpoint);
+    }
+    let socket = TcpStream::connect(addr)
         .await
         .map_err(|_| HttpError::Connect)?;
     let mut builder = http1::Builder::new();
@@ -186,18 +196,29 @@ async fn exchange(endpoint: Endpoint, cap: usize) -> Result<HttpResponse, HttpEr
         .map_err(|_| HttpError::Protocol)?;
     // Aborting on drop matters: simply dropping a JoinHandle detaches the task and
     // might keep a slow server's socket alive after timeout/cancellation.
-    let _driver = Driver(tokio::spawn(async move {
+    let driver = Driver(tokio::spawn(async move {
         let _ = conn.await;
     }));
-    let request = Request::get(endpoint.target)
-        .header(HOST, endpoint.addr.to_string())
-        .header(CONNECTION, "close")
-        .body(Empty::<Bytes>::new())
+    let mut request = Request::builder()
+        .method(method)
+        .uri(target)
+        .header(HOST, addr.to_string())
+        .header(CONNECTION, "close");
+    if body.is_some() {
+        request = request.header(CONTENT_TYPE, "application/json");
+    }
+    let request = request
+        .body(Full::new(body.unwrap_or_default()))
         .map_err(|_| HttpError::BadEndpoint)?;
-    let resp = sender
+    let response = sender
         .send_request(request)
         .await
         .map_err(|_| HttpError::Protocol)?;
+    Ok((response, driver))
+}
+
+async fn exchange(endpoint: Endpoint, cap: usize) -> Result<HttpResponse, HttpError> {
+    let (resp, _driver) = local_request(endpoint.addr, Method::GET, &endpoint.target, None).await?;
     if resp
         .headers()
         .get(CONTENT_LENGTH)

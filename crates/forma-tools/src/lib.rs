@@ -1,7 +1,8 @@
 //! Run a *user-selected* local executable, with literal OS arguments. Nothing
 //! runs merely because a workspace was opened. This is a process supervisor,
 //! not a sandbox: trusted build tools and their inputs run with the user's OS
-//! permissions. Stdin is closed; an interactive terminal needs a PTY instead.
+//! permissions. Stdin is closed unless a bounded in-memory payload was explicitly
+//! supplied. An interactive terminal needs a PTY instead.
 //!
 //! Use [`TaskRunner`] in a UI, [`run`] in a synchronous CLI. Output is binary:
 //! the caller, not the supervisor, chooses an encoding. Never display raw
@@ -13,7 +14,7 @@ pub mod git;
 pub mod terminal;
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, PipeReader};
+use std::io::{self, PipeReader, PipeWriter};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,6 +32,8 @@ mod platform;
 
 /// Maximum number of simultaneous workers in one runner.
 pub const MAX_JOBS: usize = 16;
+/// Strict cap on a caller-supplied, one-shot stdin payload.
+pub const MAX_STDIN_BYTES: usize = 1024 * 1024;
 /// Maximum retained prefix of each stream; additional bytes are still drained.
 pub const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 /// Default retained prefix of each stream.
@@ -47,6 +50,7 @@ pub struct CommandSpec {
     program: OsString,
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
+    input: Option<Arc<[u8]>>,
     environment: Vec<(OsString, OsString)>,
     timeout: Duration,
     capture_limit: usize,
@@ -58,6 +62,7 @@ impl CommandSpec {
             program: program.as_ref().to_owned(),
             args: Vec::new(),
             cwd: None,
+            input: None,
             environment: Vec::new(),
             timeout: Duration::from_secs(300),
             capture_limit: DEFAULT_CAPTURE_BYTES,
@@ -90,6 +95,21 @@ impl CommandSpec {
         self.environment
             .push((name.as_ref().to_owned(), value.as_ref().to_owned()));
         self
+    }
+
+    /// Deliver these bytes verbatim, then close stdin. No terminal, file,
+    /// command interpolation or logging. Intended, for example, for a
+    /// trusted local worker receiving an in-memory editor snapshot.
+    pub fn stdin_bytes(mut self, bytes: impl AsRef<[u8]>) -> io::Result<Self> {
+        let bytes = bytes.as_ref();
+        if bytes.len() > MAX_STDIN_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tool stdin payload exceeds 1 MiB",
+            ));
+        }
+        self.input = (!bytes.is_empty()).then(|| Arc::from(bytes));
+        Ok(self)
     }
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -127,6 +147,11 @@ pub struct RunResult {
     pub signal: Option<i32>,
     pub cancelled: bool,
     pub timed_out: bool,
+    /// Bytes accepted by the OS pipe, not proof the child consumed them.
+    pub stdin_written: usize,
+    /// The child closed its input/exited before the whole payload was queued.
+    /// A supervisor stop or deadline is reported separately.
+    pub stdin_closed_early: bool,
     /// True if the byte cap was exceeded or an inherited writer outlived cleanup.
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
@@ -139,7 +164,7 @@ pub struct RunResult {
 
 impl RunResult {
     pub fn success(&self) -> bool {
-        !self.cancelled && !self.timed_out && self.exit_code == Some(0)
+        !self.cancelled && !self.timed_out && !self.stdin_closed_early && self.exit_code == Some(0)
     }
 }
 
@@ -325,6 +350,71 @@ impl Capture {
     }
 }
 
+struct Input<'a> {
+    bytes: &'a [u8],
+    writer: Option<PipeWriter>,
+    written: usize,
+    closed_early: bool,
+}
+
+impl<'a> Input<'a> {
+    fn new(bytes: Option<&'a [u8]>) -> io::Result<(Self, Stdio)> {
+        let (writer, stdin) = if bytes.is_some() {
+            let (read, write) = io::pipe()?;
+            platform::prepare_writer(&write)?;
+            (Some(write), Stdio::from(read))
+        } else {
+            (None, Stdio::null())
+        };
+        Ok((
+            Self {
+                bytes: bytes.unwrap_or_default(),
+                writer,
+                written: 0,
+                closed_early: false,
+            },
+            stdin,
+        ))
+    }
+
+    fn pump(&mut self) -> io::Result<bool> {
+        let Some(writer) = &mut self.writer else {
+            return Ok(false);
+        };
+        let end = (self.written + CHUNK_BYTES).min(self.bytes.len());
+        match platform::write_available(writer, &self.bytes[self.written..end]) {
+            Ok(0) => Ok(false),
+            Ok(n) => {
+                self.written += n;
+                if self.written == self.bytes.len() {
+                    // There is no parent duplicate of this write handle.
+                    // Close immediately, including when a worker waits for EOF.
+                    self.writer.take();
+                }
+                Ok(true)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                self.close(true);
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn close(&mut self, natural_completion: bool) {
+        self.writer.take();
+        self.closed_early |= natural_completion && self.written < self.bytes.len();
+    }
+}
+
 fn tool_environment() -> impl Iterator<Item = (&'static str, OsString)> {
     // Read only explicitly allowed names; never enumerate, log, or persist
     // the host environment. Keep dynamic loaders, wrappers, proxies, tokens,
@@ -391,6 +481,7 @@ fn execute(
         });
     }
 
+    let (mut input, stdin) = Input::new(spec.input.as_deref())?;
     let (out_read, out_write) = io::pipe()?;
     let (err_read, err_write) = io::pipe()?;
     let mut out = Capture::new(out_read, Stream::Stdout)?;
@@ -398,7 +489,7 @@ fn execute(
     set_tool_environment(&mut cmd);
     cmd.args(&spec.args)
         .envs(spec.environment.iter().map(|(key, value)| (key, value)))
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(out_write)
         .stderr(err_write);
     if let Some(cwd) = &spec.cwd {
@@ -421,14 +512,20 @@ fn execute(
         }
         let output = out.pump(spec.capture_limit, events, &mut dropped)?;
         let errors = err.pump(spec.capture_limit, events, &mut dropped)?;
-        if !output && !errors {
+        let sent = input.pump()?;
+        if !output && !errors && !sent {
             thread::sleep(POLL_INTERVAL.min(spec.timeout.saturating_sub(started.elapsed())));
         }
     };
 
     let status = if cancelled || timed_out {
-        group.finish()?
+        // Kill before signalling EOF: an input-blocked worker should not
+        // start processing a partial request merely because it was stopped.
+        let status = group.finish()?;
+        input.close(false);
+        status
     } else {
+        input.close(true);
         group.finish_after_observed_exit()?
     };
     // Draining after wait preserves trailing bytes from short-lived tools.
@@ -451,6 +548,8 @@ fn execute(
         signal,
         cancelled,
         timed_out,
+        stdin_written: input.written,
+        stdin_closed_early: input.closed_early,
         stdout_truncated: out.truncated(),
         stderr_truncated: err.truncated(),
         stdout_bytes: out.seen,

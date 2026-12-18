@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes
+import json
 import os
 from pathlib import Path
 import shutil
@@ -79,6 +80,36 @@ def failure(directory):
     return "NATIVE_TEST_ASSERTION"
 
 
+
+def hex_context(directory):
+    """Emit only closed-set fields from the controlled test; never a source path or raw log."""
+    try:
+        report = json.loads((directory / "native" / "report.json").read_text(encoding="utf-8"))
+        case = report["hex_case"]
+        gib = case["gib"]
+        phase = case["phase"]
+        kinds = {"early_exit", "clean_close"}
+        phases = {"fixture", "prepare_app", "launch_open", "first_byte", "middle", "hole", "end",
+                  "read_only", "clean_close", "verify_source", "passed"}
+        classes = {"x11_reset", "x11_display", "xkb", "frame_present", "file_io", "rust_panic",
+                   "app_message", "empty"}
+        if case["fixture"] != "sparse" or type(gib) is not int or gib not in {10, 100, 101}:
+            return " HEX_CONTEXT_UNAVAILABLE"
+        result = f" fixture=sparse gib={gib} phase={phase if phase in phases else 'unknown'}"
+        kind = case.get("exit_kind")
+        if kind in kinds:
+            result += f" exit_kind={kind}"
+            code = case.get("exit_code")
+            if type(code) is int and -127 <= code <= 255:
+                result += f" exit_code={code}"
+            category = case.get("stderr_class")
+            if category in classes:
+                result += f" stderr_class={category}"
+        return result
+    except (OSError, ValueError, TypeError, KeyError):
+        return " HEX_CONTEXT_UNAVAILABLE"
+
+
 def run(mode):
     tools = ("xvfb-run", "Xvfb", "xauth", "xkbcomp", "xdpyinfo", "xdotool", "xclip")
     if not all(map(shutil.which, tools)):
@@ -95,7 +126,8 @@ def run(mode):
         directory = Path(work)
         stage(directory, "DISPLAY_START")
         screen = MODES[mode][0]
-        server = f"-screen 0 {screen} -dpi 96 -nolisten tcp"
+        # Keep the display alive when the hex gate replaces its final X11 client.
+        server = f"-screen 0 {screen} -dpi 96 -nolisten tcp -noreset"
         if mode == "cpu-4k":
             server += " -extension MIT-SHM"
         cmd = ["xvfb-run", "-a", "-e", str(directory / "display.log"), "-s", server,
@@ -108,7 +140,10 @@ def run(mode):
             return "QA_TIMEOUT"
         except OSError:
             return "QA_STARTUP"
-        return None if code == 0 else failure(directory)
+        if code == 0:
+            return None
+        detail = hex_context(directory) if mode == "hex" else ""
+        return failure(directory) + detail
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 //! nonblocking even if a descendant retains an inherited pipe handle.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, PipeReader, Read};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -19,7 +19,7 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::System::Pipes::{PeekNamedPipe, SetNamedPipeHandleState, PIPE_NOWAIT};
 use windows_sys::Win32::System::Threading::{
     GetProcessIdOfThread, OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
@@ -107,6 +107,30 @@ fn filter_sdk_paths(value: &OsStr, roots: &[PathBuf]) -> Option<OsString> {
 
 pub fn prepare_reader(_pipe: &PipeReader) -> io::Result<()> {
     Ok(())
+}
+
+pub fn prepare_writer(pipe: &PipeWriter) -> io::Result<()> {
+    // SAFETY: this live anonymous pipe handle has GENERIC_WRITE permission.
+    // Wait mode affects only the parent's writer, not the child's stdin.
+    check(unsafe {
+        SetNamedPipeHandleState(pipe.as_raw_handle(), &PIPE_NOWAIT, ptr::null(), ptr::null())
+    })
+}
+
+pub fn write_available(pipe: &mut PipeWriter, bytes: &[u8]) -> io::Result<usize> {
+    match pipe.write(bytes) {
+        Err(err)
+            if matches!(
+                err.raw_os_error().map(|n| n as u32),
+                Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
+            ) =>
+        {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        // A byte pipe in PIPE_NOWAIT mode may write only a prefix, or zero
+        // bytes when full. The caller pumps output and retries fairly.
+        result => result,
+    }
 }
 
 pub fn read_available(pipe: &mut PipeReader, buf: &mut [u8]) -> io::Result<usize> {

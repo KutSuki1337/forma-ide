@@ -4,6 +4,7 @@
 
 pub mod database_backup;
 pub mod local_http;
+pub mod ollama_ask;
 mod policy;
 pub mod reviewed_edit;
 pub mod schema_migration;

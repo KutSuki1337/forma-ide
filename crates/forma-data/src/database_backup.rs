@@ -26,6 +26,7 @@ pub enum Error {
     InvalidSource,
     InvalidDestination,
     DestinationExists,
+    DestinationChanged,
     TooLarge,
     Deadline,
     Cancelled,
@@ -46,6 +47,9 @@ impl fmt::Display for Error {
             }
             Self::DestinationExists => {
                 f.write_str("backup destination already exists; choose a different filename")
+            }
+            Self::DestinationChanged => {
+                f.write_str("destination directory changed; no file published")
             }
             Self::TooLarge => f.write_str("SQLite snapshot exceeds the selected byte limit"),
             Self::Deadline => f.write_str("SQLite snapshot deadline exceeded; no file published"),
@@ -199,7 +203,21 @@ pub fn copy_snapshot(
 ) -> Result<Report> {
     let budget = Budget::new(limits, cancel)?;
     budget.check()?;
-    reject_existing(destination)?;
+    let output_name = destination.file_name().ok_or(Error::InvalidDestination)?;
+    let selected_parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // SQLite NOFOLLOW reports CANTOPEN_SYMLINK for *any* symlink in a
+    // pathname. System temp parents may be aliases (e.g. /var on macOS).
+    // Resolve only the user's selected, existing parent. Never resolve
+    // a final destination/sidecar, and keep NOFOLLOW on the staged SQLite DB.
+    let parent = selected_parent.canonicalize()?;
+    if !fs::symlink_metadata(&parent)?.is_dir() {
+        return Err(Error::InvalidDestination);
+    }
+    let output = parent.join(output_name);
+    reject_existing(&output)?;
     let source = checked_source(source, &budget)?;
     let mut origin = open_db(&source, false, &budget)?;
     let tx = origin.transaction()?;
@@ -227,13 +245,9 @@ pub fn copy_snapshot(
         .filter(|n| *n <= budget.max_bytes)
         .ok_or(Error::TooLarge)?;
 
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     let dir = tempfile::Builder::new()
         .prefix(".forma-snapshot-")
-        .tempdir_in(parent)?;
+        .tempdir_in(&parent)?;
     let staged = tempfile::Builder::new()
         .suffix(".sqlite")
         .tempfile_in(dir.path())?;
@@ -307,8 +321,13 @@ pub fn copy_snapshot(
     }
     staged.as_file().sync_all()?;
     budget.check()?;
-    reject_existing(destination)?;
-    staged.persist_noclobber(destination).map_err(|e| {
+    if selected_parent.canonicalize().ok().as_deref() != Some(parent.as_path())
+        || !fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir())
+    {
+        return Err(Error::DestinationChanged);
+    }
+    reject_existing(&output)?;
+    staged.persist_noclobber(&output).map_err(|e| {
         if e.error.kind() == io::ErrorKind::AlreadyExists {
             Error::DestinationExists
         } else {
@@ -316,7 +335,7 @@ pub fn copy_snapshot(
         }
     })?;
     #[cfg(unix)]
-    fs::File::open(parent)
+    fs::File::open(&parent)
         .and_then(|d| d.sync_all())
         .map_err(|_| Error::PublishedNotSynced)?;
     Ok(Report { pages, bytes })

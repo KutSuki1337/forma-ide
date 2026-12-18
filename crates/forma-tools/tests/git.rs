@@ -248,3 +248,167 @@ fn path_records_are_not_split_on_hostile_whitespace_or_invalid_utf8() {
     assert_eq!(name.path.as_bytes(), path);
     assert_eq!(name.path.display(), display);
 }
+
+#[test]
+fn exact_stage_and_unstage_preserve_worktree_and_other_index_entries() {
+    let repo = Repo::new();
+    let chosen = "--choice [literal], 文件.txt";
+    repo.write(chosen, b"baseline chosen\n");
+    repo.write("sibling.txt", b"baseline sibling\n");
+    repo.commit("before explicit index edits");
+    repo.write(chosen, b"chosen worktree contents\n");
+    repo.write("sibling.txt", b"sibling partial stage\n");
+    repo.git(&["add", "--", "sibling.txt"]);
+    repo.write("sibling.txt", b"sibling still working\n");
+    let selected = repo.open();
+
+    assert!(selected.stage(chosen).unwrap().changed);
+    assert!(!selected.stage(chosen).unwrap().changed);
+    let status = selected.status().unwrap();
+    let entry = status
+        .entries
+        .iter()
+        .find(|e| e.path.as_bytes() == chosen.as_bytes())
+        .unwrap();
+    assert_eq!((entry.index, entry.worktree), ('M', '.'));
+    assert!(selected.unstage(chosen).unwrap().changed);
+    assert!(!selected.unstage(chosen).unwrap().changed);
+    let status = selected.status().unwrap();
+    let entry = status
+        .entries
+        .iter()
+        .find(|e| e.path.as_bytes() == chosen.as_bytes())
+        .unwrap();
+    assert_eq!((entry.index, entry.worktree), ('.', 'M'));
+    let sibling = status
+        .entries
+        .iter()
+        .find(|e| e.path.as_bytes() == b"sibling.txt")
+        .unwrap();
+    assert_eq!((sibling.index, sibling.worktree), ('M', 'M'));
+    let patch = display_patch(&selected.diff_patch(DiffSide::Staged).unwrap());
+    assert!(patch.contains("+sibling partial stage") && !patch.contains("chosen worktree"));
+    assert_eq!(
+        fs::read(repo.root.join(chosen)).unwrap(),
+        b"chosen worktree contents\n"
+    );
+    assert_eq!(
+        fs::read(repo.root.join("sibling.txt")).unwrap(),
+        b"sibling still working\n"
+    );
+}
+
+#[test]
+fn staged_deletion_restores_only_head_index_entry_and_unborn_unstage_removes_only_index() {
+    let repo = Repo::new();
+    repo.write("selected.txt", b"unchanged bytes\n");
+    repo.commit("fixture before deletion");
+    fs::remove_file(repo.root.join("selected.txt")).unwrap();
+    let git = repo.open();
+    assert!(git.stage("selected.txt").unwrap().changed);
+    let status = git.status().unwrap();
+    assert_eq!(
+        (status.entries[0].index, status.entries[0].worktree),
+        ('D', '.')
+    );
+    assert!(git.unstage("selected.txt").unwrap().changed);
+    let status = git.status().unwrap();
+    assert_eq!(
+        (status.entries[0].index, status.entries[0].worktree),
+        ('.', 'D')
+    );
+    assert!(!repo.root.join("selected.txt").exists());
+
+    let initial = Repo::new();
+    initial.write("first.txt", b"first draft\n");
+    let git = initial.open();
+    assert!(git.stage("first.txt").unwrap().changed);
+    assert!(git.status().unwrap().head.is_none());
+    assert_eq!(git.status().unwrap().entries[0].index, 'A');
+    assert!(git.unstage("first.txt").unwrap().changed);
+    assert_eq!(git.status().unwrap().entries[0].kind, EntryKind::Untracked);
+    assert_eq!(
+        fs::read(initial.root.join("first.txt")).unwrap(),
+        b"first draft\n"
+    );
+}
+
+#[test]
+fn directories_parent_paths_ignored_files_and_filters_cannot_change_the_index() {
+    let repo = Repo::new();
+    repo.write("anchor.txt", b"fixture baseline\n");
+    repo.write(".gitignore", b"ignored.txt\n");
+    repo.write(".gitattributes", b"filtered.bin filter=quoted\n");
+    repo.commit("before guarded selections");
+    repo.write("ignored.txt", b"explicit ignored fixture\n");
+    repo.write("filtered.bin", b"content would need a configured filter");
+    fs::create_dir(repo.root.join("folder")).unwrap();
+    repo.write("folder/nested.txt", b"must not stage directory recursively");
+    let git = repo.open();
+    let index = repo.root.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    for file in [
+        "folder",
+        "../outside.txt",
+        ".git/config",
+        "ignored.txt",
+        "filtered.bin",
+    ] {
+        assert!(git.stage(file).is_err(), "unexpected stage of {file}");
+    }
+    assert!(git.unstage("folder").is_err());
+    assert!(git.unstage(repo.root.join("anchor.txt")).is_err());
+    assert_eq!(fs::read(&index).unwrap(), before);
+    assert!(!repo.root.join(".git/index.lock").exists());
+    assert!(git.diff_summary(DiffSide::Staged).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlink_or_symlink_ancestor_without_reading_or_indexing_destination() {
+    use std::os::unix::fs::symlink;
+    let repo = Repo::new();
+    let external = tempdir().unwrap();
+    let target = external.path().join("outside");
+    fs::write(&target, b"leave external fixture alone").unwrap();
+    symlink(&target, repo.root.join("link")).unwrap();
+    symlink(external.path(), repo.root.join("link-dir")).unwrap();
+    let git = repo.open();
+    assert!(git.stage("link").is_err());
+    assert!(git.stage("link-dir/outside").is_err());
+    assert!(git.unstage("link").is_err());
+    assert!(!repo.root.join(".git/index").exists());
+    assert_eq!(fs::read(&target).unwrap(), b"leave external fixture alone");
+}
+
+#[test]
+fn canonical_worktree_with_spaces_is_the_exact_git_command_directory() {
+    let repo = Repo::new();
+    let canonical = repo.root.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        assert!(matches!(
+            canonical.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+        ));
+    }
+    let selected = GitRepo::open(&canonical).unwrap();
+    assert_eq!(selected.root(), canonical);
+    assert!(selected.status().unwrap().head.is_none());
+    assert!(selected.log(1).unwrap().is_empty());
+
+    repo.write("exact file.txt", b"fixture\n");
+    repo.commit("canonical worktree fixture");
+    assert_eq!(
+        selected.log(1).unwrap()[0].display_subject(),
+        "canonical worktree fixture"
+    );
+    repo.write("exact file.txt", b"changed fixture\n");
+    assert_eq!(
+        selected.diff_summary(DiffSide::Unstaged).unwrap()[0]
+            .path
+            .as_bytes(),
+        b"exact file.txt",
+    );
+}

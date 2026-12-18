@@ -227,3 +227,102 @@ fn nondefault_page_size_is_copied_and_openable() {
         7725
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn parent_directory_alias_is_allowed_but_leaf_and_sidecar_links_are_not() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempdir().unwrap();
+    let real = tmp.path().join("real");
+    let alias = tmp.path().join("parent-alias");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &alias).unwrap();
+    let source = alias.join("original.sqlite");
+    let destination = alias.join("copy.sqlite");
+    let db = large_db(&source);
+    let copy = || {
+        copy_snapshot(
+            &source,
+            &destination,
+            Limits::default(),
+            &Cancellation::default(),
+            |_| {},
+        )
+    };
+
+    let original = fs::read(&source).unwrap();
+    symlink(&source, &destination).unwrap();
+    assert_eq!(copy(), Err(Error::DestinationExists));
+    assert!(fs::symlink_metadata(&destination).unwrap().is_symlink());
+    fs::remove_file(&destination).unwrap();
+
+    let side = alias.join("copy.sqlite-wal");
+    symlink(&source, &side).unwrap();
+    assert_eq!(copy(), Err(Error::DestinationExists));
+    assert!(fs::symlink_metadata(&side).unwrap().is_symlink());
+    fs::remove_file(&side).unwrap();
+
+    let leaf = alias.join("source-leaf.sqlite");
+    symlink(&source, &leaf).unwrap();
+    assert_eq!(
+        copy_snapshot(
+            &leaf,
+            &destination,
+            Limits::default(),
+            &Cancellation::default(),
+            |_| {}
+        ),
+        Err(Error::InvalidSource)
+    );
+    assert!(!destination.exists());
+
+    copy().unwrap();
+    let verified = Connection::open_with_flags(
+        real.join("copy.sqlite").canonicalize().unwrap(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    assert_eq!(
+        verified
+            .query_row("SELECT count(*) FROM note", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+    drop(db);
+    no_staging(&real);
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_alias_changed_during_copy_publishes_to_neither_directory() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempdir().unwrap();
+    let original = tmp.path().join("selected");
+    let other = tmp.path().join("other");
+    let alias = tmp.path().join("root-alias");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&other).unwrap();
+    symlink(&original, &alias).unwrap();
+    let source = tmp.path().join("source.sqlite");
+    let _db = large_db(&source);
+    let mut switched = false;
+    let result = copy_snapshot(
+        &source,
+        &alias.join("new.sqlite"),
+        Limits::default(),
+        &Cancellation::default(),
+        |_| {
+            if !switched {
+                switched = true;
+                fs::remove_file(&alias).unwrap();
+                symlink(&other, &alias).unwrap();
+            }
+        },
+    );
+    assert!(switched);
+    assert_eq!(result, Err(Error::DestinationChanged));
+    assert!(!original.join("new.sqlite").exists() && !other.join("new.sqlite").exists());
+    no_staging(&original);
+    no_staging(&other);
+}

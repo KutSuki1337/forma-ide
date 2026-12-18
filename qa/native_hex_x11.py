@@ -20,6 +20,48 @@ from sparse_edit_cli import Image, verify_entire_logical_file
 
 
 class HexDesktop(Desktop):
+    def phase(self, name):
+        self.report["hex_case"]["phase"] = name
+
+    def process_failure(self, kind):
+        meta = self.report["hex_case"]
+        meta["exit_kind"] = kind
+        if self.app is not None and self.app.poll() is not None:
+            meta["exit_code"] = self.app.returncode
+        # Scan the private log locally, never copy a raw line/value into CI.
+        try:
+            text = self.log.read_text(encoding="utf-8", errors="replace")[-4096:].lower()
+        except (AttributeError, OSError):
+            text = ""
+        tests = (
+            ("x11_reset", ("connection reset", "x connection to", "x server shutdown")),
+            ("x11_display", ("x11 error", "failed to open display", "x11 connection",
+                             "connection refused", "os error 111", "display is not set")),
+            ("xkb", ("xkbcommon", "xkb extension", "keymap")),
+            ("frame_present", ("failed to draw image", "surface lost", "swapchain")),
+            ("file_io", ("file operation", "input/output error", "os error 5")),
+            ("rust_panic", ("panicked at", "thread 'main' panicked")),
+        )
+        meta["stderr_class"] = next(
+            (label for label, fragments in tests if any(fragment in text for fragment in fragments)),
+            "app_message" if text else "empty",
+        )
+
+    def assert_alive(self):
+        try:
+            return super().assert_alive()
+        except RuntimeError:
+            self.process_failure("early_exit")
+            raise
+
+    def close(self, window):
+        self.phase("clean_close")
+        try:
+            super().close(window)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            self.process_failure("clean_close")
+            raise
+
     def jump(self, address):
         self.keys("ctrl+g", "ctrl+a")
         self.type_text(address)
@@ -52,6 +94,7 @@ class HexDesktop(Desktop):
 
 
 def exercise(binary, out, fixture_parent, size_gib, renderer, report):
+    report["hex_case"] = {"fixture": "sparse", "gib": size_gib, "phase": "fixture"}
     with tempfile.TemporaryDirectory(
         prefix=f"forma-qa-hex-{size_gib}-", dir=fixture_parent,
     ) as work:
@@ -61,6 +104,7 @@ def exercise(binary, out, fixture_parent, size_gib, renderer, report):
         stat = write_fixture(path, size)
         baseline = Image.from_disk(path)
         old = path.stat()
+        report["hex_case"]["phase"] = "prepare_app"
         desktop = HexDesktop(binary, out, fixture, renderer, 1.0, report)
         try:
             with path.open("rb") as source:
@@ -70,32 +114,39 @@ def exercise(binary, out, fixture_parent, size_gib, renderer, report):
                     desktop.copy_byte(offset, expected, method)
 
                 started = time.monotonic()
+                desktop.phase("launch_open")
                 window = desktop.start(path, f"{size_gib}GiB-open")
+                desktop.phase("first_byte")
                 check(0, "start")
                 stat["ready_copy_observation_ms"] = round((time.monotonic() - started) * 1000, 3)
                 desktop.capture(window, f"{size_gib}GiB-start")
 
+                desktop.phase("middle")
                 midpoint = size // 2 + 1
                 require(midpoint > 2**32, "Fixture must verify a 64-bit offset")
                 desktop.jump(str(midpoint))
                 check(midpoint, "decimal Ctrl+G")
                 desktop.capture(window, f"{size_gib}GiB-middle")
 
+                desktop.phase("hole")
                 hole = size // 4 + 17
                 desktop.jump(hex(hole))
                 check(hole, "hex Ctrl+G into unallocated range")
+                desktop.phase("end")
                 desktop.keys("ctrl+End")
                 check(size - 1, "Ctrl+End")
                 desktop.capture(window, f"{size_gib}GiB-end")
 
                 # Input/Save must not turn a viewer into a text editor, make a file
                 # dirty, or alter any bytes. The external fixture is synthetic.
+                desktop.phase("read_only")
                 desktop.set_clipboard("This must not overwrite the sparse fixture")
                 desktop.keys("ctrl+v", "ctrl+s")
                 desktop.expect_title(window, path)
                 check(size - 1, "Ctrl+V / Ctrl+S left the last byte unchanged")
                 desktop.close(window)
 
+            desktop.phase("verify_source")
             stat["reference_compare"] = verify_entire_logical_file(path, baseline)
             new = path.stat()
             require((old.st_dev, old.st_ino, old.st_mtime_ns) ==
@@ -104,6 +155,7 @@ def exercise(binary, out, fixture_parent, size_gib, renderer, report):
             require(not list(desktop.profile.glob("recovery-v1/*.snapshot")),
                     "Read-only viewer unexpectedly created a recovery snapshot")
             report["fixtures"].append(stat)
+            desktop.phase("passed")
             desktop.record(f"read-only native hex viewer {size_gib} GiB: exact source, offsets including above 4 GiB, no writes")
         finally:
             desktop.cleanup()
