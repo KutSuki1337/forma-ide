@@ -8,7 +8,7 @@ use cap_std::{
 };
 use serde::Serialize;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_DEPTH: usize = 16;
@@ -16,6 +16,9 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MATCHES: usize = 1024;
+pub const MAX_LITERAL_BYTES: usize = 1024;
+const MAX_ROOT_BYTES: usize = 4096;
+const MAX_ROOT_COMPONENTS: usize = 128;
 const DEADLINE: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -215,13 +218,73 @@ impl Scan<'_> {
     }
 }
 
-pub fn search(root: impl AsRef<Path>, needle: &str) -> io::Result<Search> {
-    if needle.is_empty() || needle.len() > 1024 || needle.contains(['\n', '\r', '\0']) {
+fn check_literal(needle: &str) -> io::Result<()> {
+    if needle.is_empty() || needle.len() > MAX_LITERAL_BYTES || needle.contains(['\n', '\r', '\0'])
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a bounded single-line literal",
         ));
     }
+    Ok(())
+}
+
+fn find(dir: &Dir, needle: &str) -> io::Result<Search> {
+    let mut scan = Scan {
+        needle,
+        until: Instant::now() + DEADLINE,
+        left_entries: MAX_ENTRIES,
+        result: Search::default(),
+    };
+    scan.visit(dir, "", 0)?;
+    Ok(scan.result)
+}
+
+/// Private literal mode: take a stable capability to the explicitly selected
+/// absolute local directory. Reject symlinks in the selection itself (including
+/// ancestors), UNC/device paths, a whole filesystem, and ambiguous `..`.
+/// No result in this preview grants authority to open a matching file later.
+pub fn search_absolute_nofollow(root: impl AsRef<Path>, needle: &str) -> io::Result<Search> {
+    check_literal(needle)?;
+    let root = root.as_ref();
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    if !root.is_absolute() || root.as_os_str().as_encoded_bytes().len() > MAX_ROOT_BYTES {
+        return Err(invalid());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if !matches!(root.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        {
+            return Err(invalid());
+        }
+    }
+    let mut anchor = PathBuf::new();
+    let mut relative = Vec::new();
+    for component in root.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir if relative.is_empty() => {
+                anchor.push(component.as_os_str());
+            }
+            Component::Normal(name) if relative.len() < MAX_ROOT_COMPONENTS => relative.push(name),
+            _ => return Err(invalid()),
+        }
+    }
+    if !anchor.is_absolute() || relative.is_empty() {
+        return Err(invalid());
+    }
+    // The preview has one stable folder-refusal category even where the
+    // platform reports a symlink as NotADirectory, ELOOP or a reparse error.
+    let mut dir = Dir::open_ambient_dir(anchor, ambient_authority()).map_err(|_| invalid())?;
+    for name in relative {
+        dir = dir.open_dir_nofollow(name).map_err(|_| invalid())?;
+    }
+    find(&dir, needle)
+}
+
+pub fn search(root: impl AsRef<Path>, needle: &str) -> io::Result<Search> {
+    check_literal(needle)?;
     if !root.as_ref().symlink_metadata()?.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -240,12 +303,5 @@ pub fn search(root: impl AsRef<Path>, needle: &str) -> io::Result<Search> {
         }
         _ => Dir::open_ambient_dir(root, ambient_authority())?,
     };
-    let mut scan = Scan {
-        needle,
-        until: Instant::now() + DEADLINE,
-        left_entries: MAX_ENTRIES,
-        result: Search::default(),
-    };
-    scan.visit(&dir, "", 0)?;
-    Ok(scan.result)
+    find(&dir, needle)
 }

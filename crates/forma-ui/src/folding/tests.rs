@@ -446,3 +446,19 @@ fn projected_rows_match_a_row_by_row_oracle_under_random_toggle_and_reveal() {
         }
     }
 }
+
+#[test]
+fn ecma_lexical_languages_cannot_start_or_install_a_fold_map() {
+    for language in [Language::JavaScript, Language::TypeScript] {
+        let source = "function x() {\n  return 1;\n}\n";
+        let revision = rev(language, source);
+        let mut state = FoldState::default();
+        assert!(state.begin(revision).is_none());
+        assert_eq!(state.view(revision).status(), Status::Plain);
+        assert_eq!(
+            FoldMap::parse_json(language, source, &encoded(&reply(language, source, &[])))
+                .unwrap_err(),
+            wire::WireError::Protocol,
+        );
+    }
+}

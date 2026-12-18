@@ -228,6 +228,9 @@ impl<'a> Builder<'a> {
 /// start_line as a header and hide start_line+1..=end_line on an exact revision.
 pub fn folds(language: Language, source: &str, cancel: &AtomicBool) -> Result<Folding, Error> {
     active(cancel)?;
+    if !language.supports_structure() {
+        return Err(Error::UnsupportedStructure);
+    }
     if source.len() > MAX_SOURCE_BYTES {
         return Err(Error::Limit("буфер сворачивания превышает 1 МиБ"));
     }
@@ -238,6 +241,7 @@ pub fn folds(language: Language, source: &str, cancel: &AtomicBool) -> Result<Fo
     match language {
         Language::Rust => rust::scan(&mut out)?,
         Language::Python => python::scan(&mut out)?,
+        Language::JavaScript | Language::TypeScript => return Err(Error::UnsupportedStructure),
     }
     out.finish(language)
 }

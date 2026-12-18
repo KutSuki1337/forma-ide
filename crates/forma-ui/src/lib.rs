@@ -10,6 +10,7 @@ mod highlights;
 mod layout;
 mod lexical;
 mod model;
+mod project_find;
 mod regex_find;
 mod render;
 mod replace;

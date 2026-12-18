@@ -25,6 +25,23 @@ const MAX_NAME: usize = 4096;
 pub enum Language {
     Rust,
     Python,
+    JavaScript,
+    TypeScript,
+}
+impl Language {
+    /// JavaScript/TypeScript are lexical-highlight-only, not parser backends.
+    pub const fn supports_structure(self) -> bool {
+        matches!(self, Self::Rust | Self::Python)
+    }
+    pub fn from_worker_arg(name: &str) -> Option<Self> {
+        Some(match name {
+            "rust" => Self::Rust,
+            "python" => Self::Python,
+            "javascript" => Self::JavaScript,
+            "typescript" => Self::TypeScript,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +87,34 @@ pub const LANGUAGES: &[LanguageInfo] = &[
         limitations: &[
             "no-import-resolution",
             "no-type-checker",
+            "single-buffer-only",
+        ],
+    },
+    LanguageInfo {
+        id: Language::JavaScript,
+        extensions: &["js", "mjs", "cjs"],
+        parser: "none (Forma ECMAScript lexical scanner)",
+        features: &["lexical-highlight"],
+        limitations: &[
+            "no-syntax-analysis",
+            "no-semantic-analysis",
+            "no-declarations-or-folds",
+            "no-jsx",
+            "partial-on-ambiguous-slash",
+            "single-buffer-only",
+        ],
+    },
+    LanguageInfo {
+        id: Language::TypeScript,
+        extensions: &["ts", "mts", "cts"],
+        parser: "none (Forma ECMAScript lexical scanner with TypeScript keywords)",
+        features: &["lexical-highlight"],
+        limitations: &[
+            "no-syntax-analysis",
+            "no-semantic-analysis",
+            "no-declarations-or-folds",
+            "no-tsx",
+            "partial-on-ambiguous-slash-or-angle-assertion",
             "single-buffer-only",
         ],
     },
@@ -204,6 +249,7 @@ pub enum Error {
     NonNormalized,
     InvalidSpan,
     WorkerUnavailable,
+    UnsupportedStructure,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -212,6 +258,9 @@ impl fmt::Display for Error {
             Self::Cancelled => "анализ отменён",
             Self::NonNormalized => "нужен текст буфера без BOM с нормализованными LF",
             Self::WorkerUnavailable => "процесс анализа не смог запустить рабочий поток",
+            Self::UnsupportedStructure => {
+                "для этого языка доступна только лексическая подсветка, без анализа и сворачивания"
+            }
             Self::InvalidSpan => "парсер вернул смещение за пределами исходника",
         })
     }
@@ -350,6 +399,9 @@ impl<'a> Indexer<'a> {
 /// error yields genuine syntax diagnostics and no invented symbols.
 pub fn analyze(language: Language, source: &str, cancel: &AtomicBool) -> Result<Analysis, Error> {
     active(cancel)?;
+    if !language.supports_structure() {
+        return Err(Error::UnsupportedStructure);
+    }
     if source.len() > MAX_SOURCE_BYTES {
         return Err(Error::Limit("анализ поддерживает до 1 МиБ UTF-8 за запрос"));
     }
@@ -368,6 +420,9 @@ pub fn analyze(language: Language, source: &str, cancel: &AtomicBool) -> Result<
                 match language {
                     Language::Rust => rust::analyze(&mut output)?,
                     Language::Python => python::analyze(&mut output)?,
+                    Language::JavaScript | Language::TypeScript => {
+                        return Err(Error::UnsupportedStructure);
+                    }
                 }
                 active(cancel)?;
                 Ok(output.analysis)

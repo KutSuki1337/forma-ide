@@ -96,6 +96,9 @@ pub struct FoldMap {
 }
 impl FoldMap {
     pub fn parse_json(language: Language, snapshot: &str, data: &[u8]) -> Result<Self, WireError> {
+        if !language.supports_structure() {
+            return Err(WireError::Protocol);
+        }
         if snapshot.len() > MAX_INPUT_BYTES || data.len() > MAX_REPLY_BYTES {
             return Err(WireError::Budget);
         }
@@ -219,5 +222,6 @@ fn known_issue(lang: Language, s: &str) -> bool {
                 | "PY-FOLD-UNCLOSED-DELIMITER"
                 | "PY-FOLD-UNCLOSED-SUITE"
         ),
+        Language::JavaScript | Language::TypeScript => false,
     }
 }

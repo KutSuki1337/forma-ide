@@ -105,7 +105,8 @@ fn identifier(s: &str) -> bool {
         && chars.all(unicode_ident::is_xid_continue)
 }
 fn parse(lang: Language, text: &str, bytes: &[u8]) -> Option<Catalog> {
-    if text.len() > MAX_INPUT_BYTES
+    if !lang.supports_structure()
+        || text.len() > MAX_INPUT_BYTES
         || bytes.len() > MAX_REPLY_BYTES
         || text.contains('\r')
         || text.starts_with('\u{feff}')
@@ -241,7 +242,7 @@ impl Key {
         Some(Self {
             tab,
             revision: m.generation,
-            language: Language::for_path(m.doc.path()?)?,
+            language: Language::for_structure_path(m.doc.path()?)?,
         })
     }
 }
@@ -613,5 +614,25 @@ mod tests {
         picker.close();
         picker.accept(reply(5), 2, &m);
         assert!(picker.rows.is_empty());
+    }
+
+    #[test]
+    fn ecma_lexical_languages_never_open_a_symbol_job_or_accept_a_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "function name() {}";
+        for (language, name) in [
+            (Language::JavaScript, "one.js"),
+            (Language::TypeScript, "one.ts"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let mut model = Model::new();
+            model.doc = Document::open(&path).unwrap();
+            let mut picker = Picker::new(|_| {});
+            picker.open(1, &model);
+            assert!(picker.phase == Phase::Unsupported);
+            assert!(picker.flight.is_none() && picker.queued.is_none());
+            assert!(read(language, text, &frame(language.arg(), vec![])).is_none());
+        }
     }
 }

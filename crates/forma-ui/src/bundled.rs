@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 pub enum Sidecar {
     Language,
     Catalog,
+    Search,
 }
 impl Sidecar {
     fn name(self) -> &'static str {
         match self {
             Self::Language => "forma-lang",
             Self::Catalog => "forma-db",
+            Self::Search => "forma-search",
         }
     }
     pub fn installed(self) -> Option<PathBuf> {

@@ -19,7 +19,7 @@ pub struct Revision {
 }
 impl Revision {
     fn eligible(self) -> bool {
-        self.language.is_some()
+        self.language.is_some_and(Language::supports_structure)
             && self.source_bytes <= MAX_INPUT_BYTES as u64
             && self.source_rows > 0
             && self.source_rows <= self.source_bytes + 1

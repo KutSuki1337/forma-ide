@@ -5,6 +5,7 @@
 //! interprets the trusted repository's ordinary object/configuration format.
 
 mod blame;
+mod branch_create;
 mod branches;
 mod cli;
 mod commit;
@@ -19,6 +20,9 @@ mod switch_preview;
 pub use blame::{
     preview_blame, BlameLine, BlamePreview, BlameRange, BlameSnapshot, BlameUnavailable,
     MAX_BLAME_LINES,
+};
+pub use branch_create::{
+    preview_branch_create, BranchCreatePreview, BranchCreateRefusal, BranchCreateReview,
 };
 pub use branches::{
     BranchHead, BranchListing, GitRef, LocalBranch, Tracking, TrackingUnavailable, Upstream,

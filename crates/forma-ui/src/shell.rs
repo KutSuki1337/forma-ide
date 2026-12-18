@@ -1,5 +1,7 @@
 #[path = "shell_db_schema.rs"]
 mod database_io;
+#[path = "shell_project_find.rs"]
+mod project_io;
 #[path = "shell_terminal.rs"]
 mod terminal_io;
 use crate::bytes::{self, Grid, Page};
@@ -7,6 +9,7 @@ use crate::db_schema;
 use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
 use crate::folding::{SourcePosition, Status as FoldStatus};
 use crate::highlights::{self, Hub};
+use crate::project_find;
 use crate::regex_find::{Direction as RxDirection, Finder as RxFinder};
 use crate::symbols::{self, Picker};
 use crate::tabs::{Strip, TabId, Tabs};
@@ -54,6 +57,7 @@ struct Saved {
     warning: Option<String>,
 }
 enum Complete {
+    Project(project_find::Reply),
     Database(db_schema::Reply),
     Regex(crate::regex_find::Reply),
     Replace(crate::replace::Reply),
@@ -175,6 +179,7 @@ pub fn snapshot(
             tasks: &Tasks::default(),
             terminal: &terminal_panel::Panel::default(),
             database: None,
+            project: None,
             picker: None,
             regex: None,
             replace: None,
@@ -249,6 +254,10 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let db_viewer = db_schema::Viewer::new(move |result| {
         let _ = db_proxy.send_event(Complete::Database(result));
     });
+    let search_proxy = events.create_proxy();
+    let project = project_find::Panel::new(move |result| {
+        let _ = search_proxy.send_event(Complete::Project(result));
+    });
     let mut app = Shell::new(
         tx,
         path,
@@ -258,6 +267,7 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
         replace,
         rx,
         db_viewer,
+        project,
     );
     let result = events.run_app(&mut app);
     let error = app.fatal.take();
@@ -287,6 +297,7 @@ struct Shell {
     tasks: Tasks,
     terminal: terminal_panel::Panel,
     db_viewer: db_schema::Viewer,
+    project: project_find::Panel,
     term_ime: Composition,
     resume_terminal_after_close_cancel: bool,
     highlighter: Hub,
@@ -320,6 +331,7 @@ impl Shell {
         replace: crate::replace::Panel,
         rx: RxFinder,
         db_viewer: db_schema::Viewer,
+        project: project_find::Panel,
     ) -> Self {
         Self {
             m: Model::new(),
@@ -334,6 +346,7 @@ impl Shell {
             tasks: Tasks::default(),
             terminal: terminal_panel::Panel::default(),
             db_viewer,
+            project,
             term_ime: Composition::default(),
             resume_terminal_after_close_cancel: false,
             highlighter,
@@ -411,6 +424,7 @@ impl Shell {
         }
     }
     fn switched(&mut self) {
+        self.project_close();
         self.db_close();
         self.terminal_focus(false);
         self.terminal.discard_setup();
@@ -457,6 +471,7 @@ impl Shell {
             ));
             return;
         }
+        self.project_close();
         self.db_close();
         if matches!(this, Next::Exit) && !discard {
             if !matches!(self.m.overlay, Some(Overlay::Confirm(Next::Exit))) {
@@ -1070,6 +1085,14 @@ impl Shell {
         if !self.m.can(c) || !self.tasks.can(c) || !self.terminal.can(c) {
             return;
         }
+        let project_submit = c == Cmd::Submit
+            && matches!(
+                self.m.overlay,
+                Some(Overlay::Prompt(
+                    Prompt::ProjectFolder | Prompt::ProjectLiteral,
+                    _
+                ))
+            );
         use Cmd::*;
         if self.replace_cmd(c) {
             return;
@@ -1136,6 +1159,11 @@ impl Shell {
                 self.picker.open(self.tabs.active(), &self.m);
             }
             SymbolRow(i) => self.pick(i),
+            ProjectFind => self.project_prompt(),
+            ProjectRow(index) => {
+                let rows = self.project_geometry().rows();
+                self.project.select(index, rows);
+            }
             DatabaseOpen => self.db_prompt(),
             DatabaseTable(index) => {
                 let rows = self.db_geometry().rows(db_schema::List::Tables);
@@ -1305,6 +1333,7 @@ impl Shell {
                 }
             }
             Cancel => {
+                self.project_close();
                 self.db_close();
                 let resume_terminal = matches!(self.m.overlay, Some(Overlay::Confirm(Next::Exit)))
                     && std::mem::take(&mut self.resume_terminal_after_close_cancel);
@@ -1368,12 +1397,20 @@ impl Shell {
                 match self.m.overlay.take() {
                     Some(Overlay::Prompt(kind, field)) => {
                         self.m.preedit.clear();
-                        if field.value.is_empty() && kind != Prompt::Arguments {
+                        if field.value.is_empty()
+                            && !matches!(
+                                kind,
+                                Prompt::Arguments | Prompt::ProjectFolder | Prompt::ProjectLiteral
+                            )
+                        {
                             self.prompt(kind);
                             return;
                         }
                         match kind {
                             Prompt::Symbols => {}
+                            Prompt::ProjectFolder | Prompt::ProjectLiteral => {
+                                self.project_submit(kind, field)
+                            }
                             Prompt::DatabaseFile => self.db_submit(field),
                             Prompt::TerminalProgram | Prompt::TerminalDirectory => {
                                 self.term_field(kind, field)
@@ -1409,7 +1446,8 @@ impl Shell {
                         }
                     }
                     Some(
-                        Overlay::DatabaseSchema
+                        Overlay::ProjectPreview
+                        | Overlay::DatabaseSchema
                         | Overlay::Confirm(_)
                         | Overlay::TaskReview
                         | Overlay::TerminalReview
@@ -1430,7 +1468,7 @@ impl Shell {
                 .then_some(Cmd::Cancel);
             }
         }
-        if matches!(c, Undo | Redo | ZoomIn | ZoomOut | ZoomReset | Submit) {
+        if !project_submit && matches!(c, Undo | Redo | ZoomIn | ZoomOut | ZoomReset | Submit) {
             let l = self.layout();
             self.m.reveal(l);
         }
@@ -1526,6 +1564,26 @@ impl Shell {
     }
     fn input(&mut self, s: &str) {
         self.interaction.focus = None;
+        if let Some(Overlay::Prompt(Prompt::ProjectLiteral, field)) = &self.m.overlay {
+            if s.contains(['\n', '\r', '\0'])
+                || field
+                    .value
+                    .len()
+                    .saturating_sub(field.range().len())
+                    .saturating_add(s.len())
+                    > project_find::MAX_LITERAL
+            {
+                self.project.rejected_input = true;
+                self.m.err(self.m.lang.t(
+                    "Use a single-line literal up to 1024 bytes.",
+                    "Введите одну строку буквального текста, до 1024 байт.",
+                    "请输入不超过 1024 字节的单行字面文本。",
+                ));
+                return;
+            }
+            self.project.rejected_input = false;
+            self.m.notice = None;
+        }
         if self.rx.on() {
             if let Some(Overlay::Prompt(Prompt::Find, field)) = &self.m.overlay {
                 let huge = field
@@ -1569,7 +1627,11 @@ impl Shell {
         }
     }
     fn key(&mut self, e: KeyEvent, el: &ActiveEventLoop) {
-        if e.state != ElementState::Pressed || self.terminal_key(&e, el) || self.db_key(&e, el) {
+        if e.state != ElementState::Pressed
+            || self.terminal_key(&e, el)
+            || self.db_key(&e, el)
+            || self.project_key(&e, el)
+        {
             return;
         }
         let shift = self.mods.shift_key();
@@ -1936,11 +1998,36 @@ impl Shell {
                 return;
             }
         }
+        if matches!(
+            self.m.overlay,
+            Some(Overlay::Prompt(Prompt::ProjectLiteral, _))
+        ) && !cmd
+            && matches!(k, Key::Character(_) | Key::Named(NamedKey::Space))
+        {
+            if let Some(text) = e
+                .text
+                .as_deref()
+                .filter(|v| !v.chars().any(char::is_control))
+            {
+                self.input(text);
+            }
+            return;
+        }
+        let project_literal = matches!(
+            self.m.overlay,
+            Some(Overlay::Prompt(Prompt::ProjectLiteral, _))
+        );
         if let Some(Overlay::Prompt(_, f)) = &mut self.m.overlay {
             match k {
                 Key::Named(NamedKey::Enter) => self.command(Cmd::Submit, el),
-                Key::Named(NamedKey::Backspace) => f.backspace(true),
-                Key::Named(NamedKey::Delete) => f.backspace(false),
+                Key::Named(NamedKey::Backspace | NamedKey::Delete) => {
+                    let before = f.value.len();
+                    f.backspace(k == Key::Named(NamedKey::Backspace));
+                    if project_literal && before != f.value.len() {
+                        self.project.rejected_input = false;
+                        self.m.notice = None;
+                    }
+                }
                 Key::Named(NamedKey::ArrowLeft) => f.go(f.left(), shift),
                 Key::Named(NamedKey::ArrowRight) => f.go(f.right(), shift),
                 Key::Named(NamedKey::Home) => f.go(0, shift),
@@ -2229,6 +2316,10 @@ impl Shell {
                 g.rows(db_schema::List::Columns),
             );
         }
+        if matches!(self.m.overlay, Some(Overlay::ProjectPreview)) {
+            let rows = self.project_geometry().rows();
+            self.project.select(self.project.selected, rows);
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -2245,6 +2336,7 @@ impl Shell {
                 tasks: &self.tasks,
                 terminal: &self.terminal,
                 database: Some(&self.db_viewer),
+                project: Some(&self.project),
                 regex: Some(&self.rx),
                 picker: Some(&self.picker),
                 replace: Some(&self.replace),
@@ -2325,6 +2417,13 @@ impl ApplicationHandler<Complete> for Shell {
     }
     fn user_event(&mut self, _: &ActiveEventLoop, msg: Complete) {
         match msg {
+            Complete::Project(reply) => {
+                if !matches!(self.m.overlay, Some(Overlay::ProjectPreview))
+                    || !self.project.accept(self.tabs.active(), reply)
+                {
+                    return;
+                }
+            }
             Complete::Database(reply) => {
                 if !matches!(self.m.overlay, Some(Overlay::DatabaseSchema))
                     || !self.db_viewer.accept(self.tabs.active(), reply)
@@ -2557,6 +2656,12 @@ impl ApplicationHandler<Complete> for Shell {
                 button: MouseButton::Left,
                 ..
             } => self.pointer(state, el),
+            WindowEvent::MouseWheel { delta, .. }
+                if matches!(self.m.overlay, Some(Overlay::ProjectPreview)) =>
+            {
+                self.project_scroll(delta);
+                self.notify();
+            }
             WindowEvent::MouseWheel { delta, .. }
                 if matches!(self.m.overlay, Some(Overlay::DatabaseSchema)) =>
             {

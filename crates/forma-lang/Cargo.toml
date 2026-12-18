@@ -10,6 +10,8 @@ rust-version.workspace = true
 forma-text = { path = "../forma-text" }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 ra-ap-rustc_lexer = "=0.138.0"
+# The already-locked Unicode ID_Start/ID_Continue tables (not Rust XID).
+regex-syntax = { version = "=0.8.11", default-features = false, features = ["std", "unicode"] }
 syn = { version = "2.0.119", features = ["full","visit"] }
 rustpython-parser = { version = "0.4.0", default-features = false, features = ["num-bigint","full-lexer"] }
 serde = { version = "1", features = ["derive"] }

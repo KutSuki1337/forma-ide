@@ -2,6 +2,8 @@
 mod column_view;
 #[path = "view_find.rs"]
 mod find_view;
+#[path = "view_project_find.rs"]
+pub(crate) mod project_view;
 #[path = "view_replace.rs"]
 mod replacement_view;
 #[path = "view_db_schema.rs"]
@@ -320,6 +322,8 @@ fn syntax_name(m: &Model, state: crate::highlights::State) -> String {
     let name = match lang {
         Language::Rust => "Rust",
         Language::Python => "Python",
+        Language::JavaScript => "JavaScript",
+        Language::TypeScript => "TypeScript",
     };
     let suffix = match state {
         State::Pending => "…",
@@ -365,6 +369,7 @@ pub struct Workspace<'a> {
     pub tasks: &'a crate::tasks::Tasks,
     pub terminal: &'a crate::terminal_panel::Panel,
     pub database: Option<&'a crate::db_schema::Viewer>,
+    pub project: Option<&'a crate::project_find::Panel>,
 }
 pub fn build(
     m: &Model,
@@ -1443,6 +1448,11 @@ fn overlay_view(
         f.scene.box_(l.bounds, 0., Ink(0, 0, 0, 101));
     }
     match o {
+        Overlay::ProjectPreview => {
+            if let Some(project) = workspace.project {
+                project_view::show(f, t, m, project, i, dt);
+            }
+        }
         Overlay::DatabaseSchema => {
             if let Some(viewer) = workspace.database {
                 schema_view::show(f, t, m, viewer, i, dt);
@@ -1525,7 +1535,7 @@ fn overlay_view(
                     Cmd::Save | Cmd::SaveAs => Icon::Save,
                     Cmd::Undo => Icon::Undo,
                     Cmd::Redo => Icon::Redo,
-                    Cmd::Find => Icon::Search,
+                    Cmd::Find | Cmd::ProjectFind => Icon::Search,
                     Cmd::Language => Icon::Globe,
                     Cmd::Close => Icon::Close,
                     Cmd::Sidebar => Icon::Panel,
@@ -1579,6 +1589,7 @@ fn overlay_view(
             let popup = Rect::new(left, top, w, 145.);
             f.scene.border(popup, 10., 1., EDGE, MODAL);
             let c = match p {
+                Prompt::ProjectFolder | Prompt::ProjectLiteral => Cmd::ProjectFind,
                 Prompt::DatabaseFile => Cmd::DatabaseOpen,
                 Prompt::Symbols => Cmd::Symbols,
                 Prompt::Program | Prompt::Arguments | Prompt::WorkingDir => Cmd::RunTask,
@@ -1598,6 +1609,16 @@ fn overlay_view(
                         "Program · absolute executable path",
                         "Программа: абсолютный путь",
                         "程序：可执行文件绝对路径",
+                    ),
+                    Prompt::ProjectFolder => lang.t(
+                        "Project search · absolute folder",
+                        "Поиск в проекте: абсолютный путь к папке",
+                        "项目查找：绝对目录",
+                    ),
+                    Prompt::ProjectLiteral => lang.t(
+                        "Project search · literal text",
+                        "Поиск в проекте: буквальный текст",
+                        "项目查找：字面文本",
                     ),
                     Prompt::DatabaseFile => lang.t(
                         "SQLite snapshot · absolute file path",
@@ -1643,7 +1664,11 @@ fn overlay_view(
             let h = field_r.h;
             let private = matches!(
                 p,
-                Prompt::DatabaseFile | Prompt::TerminalProgram | Prompt::TerminalDirectory
+                Prompt::ProjectFolder
+                    | Prompt::ProjectLiteral
+                    | Prompt::DatabaseFile
+                    | Prompt::TerminalProgram
+                    | Prompt::TerminalDirectory
             );
             let run = if private {
                 Rc::new(t.shape_once(&field.value, Face::Code, 13., h, f.scene.scale))
@@ -1665,7 +1690,19 @@ fn overlay_view(
                 );
             }
             if field.value.is_empty() && m.preedit.is_empty() {
-                let hint = if *p == Prompt::DatabaseFile {
+                let hint = if *p == Prompt::ProjectFolder {
+                    lang.t(
+                        "Existing local folder without symlinks",
+                        "Существующая локальная папка без ссылок",
+                        "不含符号链接的现有本地目录",
+                    )
+                } else if *p == Prompt::ProjectLiteral {
+                    lang.t(
+                        "Exact, case-sensitive text",
+                        "Точный текст с учётом регистра",
+                        "精确匹配，区分大小写",
+                    )
+                } else if *p == Prompt::DatabaseFile {
                     lang.t(
                         "Existing standalone SQLite file only",
                         "Только существующий автономный файл SQLite",
@@ -1735,6 +1772,34 @@ fn overlay_view(
                 }
             }
             f.scene.full_clip();
+            if matches!(p, Prompt::ProjectFolder | Prompt::ProjectLiteral) {
+                let status = if let Some((note, true)) = &m.notice {
+                    note
+                } else if *p == Prompt::ProjectFolder {
+                    lang.t(
+                        "Reads local files. Shows only matching paths and positions.",
+                        "Читает локальные файлы. Показывает только пути и позиции.",
+                        "读取本地文件，仅显示匹配路径和位置。",
+                    )
+                } else {
+                    lang.t(
+                        "Single line. Do not enter credentials.",
+                        "Одна строка. Не вводите секреты.",
+                        "仅限单行，请勿输入凭据。",
+                    )
+                };
+                ui(
+                    t,
+                    f,
+                    Rect::new(left + 17., top + 78., w - 34., 18.),
+                    status,
+                    if m.notice.as_ref().is_some_and(|(_, err)| *err) {
+                        ERROR
+                    } else {
+                        MUTED
+                    },
+                );
+            }
             if *p == Prompt::DatabaseFile {
                 ui(
                     t,
@@ -1770,7 +1835,11 @@ fn overlay_view(
                 t,
                 f,
                 Rect::new(submit.x + 10., submit.y, submit.w - 17., submit.h),
-                Cmd::Submit.label(lang),
+                if *p == Prompt::ProjectLiteral {
+                    lang.t("Search", "Найти", "查找")
+                } else {
+                    Cmd::Submit.label(lang)
+                },
                 AMBER_HOVER,
             );
             let cancel = button(

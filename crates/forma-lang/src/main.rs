@@ -17,7 +17,7 @@ use std::{
 };
 
 const COORDS: &str = "normalized-utf8-bytes;half-open;one-based-lines-and-scalar-columns";
-const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python | folds-stdin rust|python";
+const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python|javascript|typescript | folds-stdin rust|python";
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     serde_json::to_writer(&mut out, value)?;
@@ -39,11 +39,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     let cancel = AtomicBool::new(false);
     if let [cmd, language] = args.as_slice() {
         if cmd == "analyze-stdin" || cmd == "highlight-stdin" || cmd == "folds-stdin" {
-            let lang = match language.to_str() {
-                Some("rust") => Language::Rust,
-                Some("python") => Language::Python,
-                _ => return Err("unsupported language; use rust or python".into()),
-            };
+            let lang = language
+                .to_str()
+                .and_then(Language::from_worker_arg)
+                .ok_or("unsupported language")?;
+            if cmd != "highlight-stdin" && !lang.supports_structure() {
+                return Err(forma_lang::Error::UnsupportedStructure.into());
+            }
             let mut raw = Vec::new();
             io::stdin()
                 .lock()

@@ -69,3 +69,53 @@ fn the_file_that_exactly_fills_the_global_budget_is_still_searched() {
     assert_eq!(found.matches[0].file, "case-7");
     assert_eq!(found.matches[0].byte_offset, size - 3);
 }
+
+#[test]
+fn private_preview_requires_an_unambiguous_absolute_subdirectory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("unicode.txt"), "prefix λ target\n").unwrap();
+    let got = forma_search::search_absolute_nofollow(&root, "λ target").unwrap();
+    assert_eq!(
+        (
+            got.matches[0].line,
+            got.matches[0].column,
+            got.matches[0].byte_len
+        ),
+        (1, 8, 9)
+    );
+    assert!(forma_search::search_absolute_nofollow("relative", "λ").is_err());
+    assert!(forma_search::search_absolute_nofollow(root.ancestors().last().unwrap(), "λ").is_err());
+    assert!(forma_search::search_absolute_nofollow(root.join("child/.."), "λ").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_preview_refuses_selection_through_a_symlink_ancestor() {
+    let temp = tempfile::tempdir().unwrap();
+    let anchor = temp.path().canonicalize().unwrap();
+    let real = anchor.join("real");
+    std::fs::create_dir_all(real.join("child")).unwrap();
+    std::fs::write(real.join("child/file.txt"), "needle").unwrap();
+    let link = anchor.join("alias");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(
+        forma_search::search_absolute_nofollow(link.join("child"), "needle")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        forma_search::search_absolute_nofollow(&link, "needle")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        forma_search::search_absolute_nofollow(real.join("child"), "needle")
+            .unwrap()
+            .matches
+            .len(),
+        1
+    );
+}

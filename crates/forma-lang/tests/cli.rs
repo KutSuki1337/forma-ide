@@ -49,7 +49,12 @@ impl Drop for Tmp {
 fn user_commands_report_real_registry_symbols_and_lookup_results() {
     let langs = json(out(&["languages".as_ref()]));
     let entries = langs["languages"].as_array().unwrap();
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 4);
+    for language in ["javascript", "typescript"] {
+        let entry = entries.iter().find(|e| e["id"] == language).unwrap();
+        assert_eq!(entry["features"], serde_json::json!(["lexical-highlight"]));
+        assert!(entry["parser"].as_str().unwrap().starts_with("none"));
+    }
     for (file, qualified, short) in [
         ("outline.rs", "дом::Окно::рисуй", "рисуй"),
         ("outline.py", "Окно.рисуй", "рисуй"),
@@ -246,4 +251,151 @@ fn fold_worker_will_not_run_python_even_when_the_lexical_scan_is_partial() {
     assert_eq!(answer["ranges"].as_array().unwrap().len(), 1);
     assert!(!dir.0.join("must_not_exist").exists());
     assert_eq!(fs::read(&path).unwrap(), payload.as_bytes());
+}
+
+#[test]
+fn ecma_worker_matches_utf16_mixed_eol_file_without_executing_or_claiming_structure() {
+    let dir = Tmp::new();
+    for (name, lang, le) in [
+        ("看.mjs", "javascript", true),
+        ("看.cts", "typescript", false),
+    ] {
+        let file = dir.0.join(name);
+        let physical = "// 文\r\nimport('node:fs').then(fs => fs.writeFileSync('must-not-exist', 'unexpected'));\rconst π = `猫🙂 ${0xFFn}`;\n";
+        let mut raw = if le { vec![255, 254] } else { vec![254, 255] };
+        for w in physical.encode_utf16() {
+            raw.extend(if le { w.to_le_bytes() } else { w.to_be_bytes() });
+        }
+        fs::write(&file, &raw).unwrap();
+        let answer = json(
+            cmd()
+                .current_dir(&dir.0)
+                .arg("highlight")
+                .arg(&file)
+                .output()
+                .unwrap(),
+        );
+        let mut child = cmd()
+            .args(["highlight-stdin", lang])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let logical = physical.replace("\r\n", "\n").replace('\r', "\n");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(logical.as_bytes())
+            .unwrap();
+        assert_eq!(answer, json(child.wait_with_output().unwrap()));
+        assert_eq!(answer["language"], lang);
+        assert_eq!(answer["schema_version"], 1);
+        assert_eq!(answer["source_bytes"], logical.len());
+        assert_eq!(answer["complete"], true);
+        assert_eq!(
+            answer["coordinate_system"],
+            "normalized-utf8-bytes;half-open"
+        );
+        for word in ["symbols", "diagnostics", "folds"] {
+            let r = out(&[word.as_ref(), file.as_os_str()]);
+            assert!(!r.status.success());
+            assert!(r.stdout.is_empty());
+        }
+        for command in ["analyze-stdin", "folds-stdin"] {
+            let got = cmd().args([command, lang]).output().unwrap();
+            assert!(!got.status.success());
+            assert!(got.stdout.is_empty());
+        }
+        assert_eq!(fs::read(&file).unwrap(), raw);
+    }
+    assert!(!dir.0.join("must-not-exist").exists());
+    for name in ["view.jsx", "view.tsx"] {
+        let file = dir.0.join(name);
+        fs::write(&file, "const view = <Foo/>").unwrap();
+        let r = out(&["highlight".as_ref(), file.as_os_str()]);
+        assert!(!r.status.success());
+        assert!(r.stdout.is_empty());
+    }
+}
+
+#[test]
+fn ecma_legacy_codepages_need_explicit_decode_and_plain_fallback_has_no_spans() {
+    use forma_text::{Document, Encoding};
+    let t = Tmp::new();
+    struct Sample {
+        name: &'static str,
+        language: &'static str,
+        encoding: Encoding,
+        raw: &'static [u8],
+        expected: &'static str,
+        identifier: &'static str,
+    }
+    let cases = [
+        Sample {
+            name: "legacy.js",
+            language: "javascript",
+            encoding: Encoding::Windows1251,
+            raw: b"// \xf0\xf3\xf1\r\nconst \xe8\xec\xff = '\xb8\xe6';\r",
+            expected: "// рус\nconst имя = 'ёж';\n",
+            identifier: "имя",
+        },
+        Sample {
+            name: "legacy.ts",
+            language: "typescript",
+            encoding: Encoding::Windows1252,
+            raw: b"// \x80\rconst caf\xe9: string = '\xf1';\r\n",
+            expected: "// €\nconst café: string = 'ñ';\n",
+            identifier: "café",
+        },
+    ];
+    for Sample {
+        name,
+        language,
+        encoding,
+        raw,
+        expected,
+        identifier,
+    } in cases
+    {
+        let path = t.0.join(name);
+        fs::write(&path, raw).unwrap();
+        // A raw legacy buffer has no authority to make the worker guess ANSI.
+        // An explicitly decoded ordinary editor may send normalized UTF-8.
+        let unavailable = out(&["highlight".as_ref(), path.as_os_str()]);
+        assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
+        let logical = Document::open_with_encoding(&path, encoding)
+            .unwrap()
+            .text();
+        assert_eq!(logical, expected);
+        let mut job = cmd()
+            .args(["highlight-stdin", language])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        job.stdin
+            .take()
+            .unwrap()
+            .write_all(logical.as_bytes())
+            .unwrap();
+        let answer = json(job.wait_with_output().unwrap());
+        assert_eq!(answer["complete"], true);
+        let start = logical.find(identifier).unwrap();
+        assert!(answer["spans"].as_array().unwrap().iter().any(|span| {
+            span["kind"] == "identifier"
+                && span["start"] == start
+                && span["end"] == start + identifier.len()
+        }));
+        assert_eq!(fs::read(path).unwrap(), raw);
+    }
+    let unsupported = t.0.join("source.txt");
+    fs::write(&unsupported, "const txt = `no implicit JS election`;").unwrap();
+    let plain = out(&["highlight".as_ref(), unsupported.as_os_str()]);
+    assert!(!plain.status.success());
+    assert!(plain.stdout.is_empty());
+    for unknown in ["text", "jsx", "tsx"] {
+        let unsupported = cmd().args(["highlight-stdin", unknown]).output().unwrap();
+        assert!(!unsupported.status.success() && unsupported.stdout.is_empty());
+    }
 }

@@ -3,6 +3,7 @@
 use super::{active, Error, Language, MAX_SOURCE_BYTES, MAX_TOKENS};
 use serde::Serialize;
 use std::{ops::Range, sync::atomic::AtomicBool};
+mod ecma;
 mod python;
 mod rust;
 
@@ -157,6 +158,8 @@ pub fn highlight(
     match language {
         Language::Rust => rust::scan(&mut out)?,
         Language::Python => python::scan(&mut out)?,
+        Language::JavaScript => ecma::scan(&mut out, ecma::Dialect::JavaScript)?,
+        Language::TypeScript => ecma::scan(&mut out, ecma::Dialect::TypeScript)?,
     };
     if out.state.complete {
         out.state.complete_until = out.state.source_bytes;

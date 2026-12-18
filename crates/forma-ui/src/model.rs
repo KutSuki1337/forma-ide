@@ -103,6 +103,8 @@ pub enum Cmd {
     ByteGoto,
     BytePrev,
     ByteNext,
+    ProjectFind,
+    ProjectRow(usize),
     DatabaseOpen,
     DatabaseTable(usize),
     DatabaseColumn(usize),
@@ -231,6 +233,8 @@ impl Cmd {
                 "展开当前行",
             ),
             SymbolRow(_) | FoldRow(_) => "",
+            ProjectFind => l.t("Find in Project…", "Найти в проекте…", "在项目中查找…"),
+            ProjectRow(_) => "",
             DatabaseOpen => l.t("SQLite schema…", "Схема SQLite…", "SQLite 架构…"),
             DatabaseTable(_) | DatabaseColumn(_) => "",
             TerminalPanel => l.t("Terminal panel", "Панель терминала", "终端面板"),
@@ -291,6 +295,8 @@ impl Cmd {
             (Unfold, false) => "Ctrl+Shift+]",
             (Symbols, true) => "⇧ ⌘ O",
             (Symbols, false) => "Ctrl+Shift+O",
+            (ProjectFind, true) => "⇧ ⌘ F",
+            (ProjectFind, false) => "Ctrl+Shift+F",
             (DatabaseOpen, true) => "⇧ ⌘ D",
             (DatabaseOpen, false) => "Ctrl+Shift+D",
             (TerminalPanel, true) => "⇧ ⌘ J",
@@ -370,6 +376,7 @@ impl Menu {
                 KeepCaret,
                 ColumnGrid,
                 ColumnPad,
+                ProjectFind,
             ],
             Self::View => &[
                 Sidebar,
@@ -408,6 +415,7 @@ impl Menu {
                 TerminalPrepare,
                 TerminalStop,
                 DatabaseOpen,
+                ProjectFind,
                 TaskUp,
                 TaskDown,
                 ByteGoto,
@@ -432,6 +440,8 @@ pub enum Next {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Prompt {
+    ProjectFolder,
+    ProjectLiteral,
     DatabaseFile,
     TerminalProgram,
     TerminalDirectory,
@@ -499,6 +509,7 @@ impl Field {
     }
 }
 pub enum Overlay {
+    ProjectPreview,
     DatabaseSchema,
     Replace,
     Menu(Menu, usize),
@@ -719,7 +730,7 @@ impl Model {
                 .doc
                 .path()
                 .filter(|_| self.page.is_none())
-                .and_then(Language::for_path),
+                .and_then(Language::for_structure_path),
             source_bytes: self.doc.len_bytes(),
             source_rows: self.doc.line_count(),
         }
@@ -1086,6 +1097,7 @@ impl Model {
             | Cmd::New
             | Cmd::ReplacePanel
             | Cmd::DatabaseOpen
+            | Cmd::ProjectFind
             | Cmd::OpenFile(_) => !self.busy,
             _ => true,
         }

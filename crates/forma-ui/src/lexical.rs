@@ -14,15 +14,28 @@ const COORDINATES: &str = "normalized-utf8-bytes;half-open";
 pub enum Language {
     Rust,
     Python,
+    JavaScript,
+    TypeScript,
 }
 impl Language {
     pub fn arg(self) -> &'static str {
         match self {
             Self::Rust => "rust",
             Self::Python => "python",
+            Self::JavaScript => "javascript",
+            Self::TypeScript => "typescript",
         }
     }
 
+    pub fn supports_structure(self) -> bool {
+        matches!(self, Self::Rust | Self::Python)
+    }
+
+    pub fn for_structure_path(path: &Path) -> Option<Self> {
+        Self::for_path(path).filter(|language| language.supports_structure())
+    }
+
+    /// Detect only language modes that the lexical worker implements.
     pub fn for_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("rs") {
@@ -32,6 +45,16 @@ impl Language {
             .any(|supported| ext.eq_ignore_ascii_case(supported))
         {
             Some(Self::Python)
+        } else if ["js", "mjs", "cjs"]
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            Some(Self::JavaScript)
+        } else if ["ts", "mts", "cts"]
+            .iter()
+            .any(|supported| ext.eq_ignore_ascii_case(supported))
+        {
+            Some(Self::TypeScript)
         } else {
             None
         }
@@ -174,6 +197,8 @@ impl Lexical {
         let required_code = match language {
             Language::Rust => "RS-LEX",
             Language::Python => "PY-LEX",
+            Language::JavaScript => "JS-LEX",
+            Language::TypeScript => "TS-LEX",
         };
         for issue in &reply.diagnostics {
             if issue.start > issue.end
@@ -486,5 +511,81 @@ mod tests {
         }
         assert_eq!(Language::for_path(Path::new("name.rs.txt")), None);
         assert_eq!(Language::for_path(Path::new("extensionless")), None);
+    }
+
+    #[test]
+    fn ecma_extensions_elect_colors_but_never_structure() {
+        for (language, files) in [
+            (Language::JavaScript, ["code.JS", "code.mjs", "code.cjs"]),
+            (Language::TypeScript, ["code.ts", "code.MTS", "types.d.cts"]),
+        ] {
+            for name in files {
+                let path = Path::new(name);
+                assert_eq!(Language::for_path(path), Some(language));
+                assert_eq!(Language::for_structure_path(path), None);
+            }
+        }
+        for name in [
+            "view.jsx",
+            "view.tsx",
+            "source.txt",
+            "hidden.js.txt",
+            "module",
+        ] {
+            assert_eq!(Language::for_path(Path::new(name)), None);
+        }
+        assert_eq!(
+            Language::for_structure_path(Path::new("a.py")),
+            Some(Language::Python)
+        );
+        assert_eq!(
+            Language::for_structure_path(Path::new("a.rs")),
+            Some(Language::Rust)
+        );
+    }
+
+    #[test]
+    fn ecma_partial_frames_project_utf16_normalized_bytes_and_deny_wrong_codes() {
+        let disk = "// русский\r\nconst x = `α\r猫🙂e\u{301}尾 ${值";
+        let plain = disk.replace("\r\n", "\n").replace('\r', "\n");
+        let tokens = [
+            occurrence(&plain, "// русский", "comment"),
+            occurrence(&plain, "const", "keyword"),
+            occurrence(&plain, "`α\n猫🙂e\u{301}尾 ", "string"),
+            occurrence(&plain, "${", "punctuation"),
+            occurrence(&plain, "值", "identifier"),
+        ];
+        let from = plain.find("${").unwrap();
+        for (language, code, le) in [
+            (Language::JavaScript, "JS-LEX", true),
+            (Language::TypeScript, "TS-LEX", false),
+        ] {
+            let doc = Document::from_bytes(&utf16(disk, le)).unwrap();
+            assert_eq!(doc.text(), plain);
+            let mut answer = payload(language, &plain, &tokens);
+            answer["complete"] = json!(false);
+            answer["diagnostics"] = json!([{"start":from,"end":from+2,
+                "code":code,"message":"unterminated template substitution"}]);
+            let result = Lexical::parse_json(language, &plain, &encode(&answer)).unwrap();
+            assert!(!result.complete(), "partial can reach EOF");
+            assert_eq!(
+                view(&result, &doc, 2, 1, 4),
+                vec![("🙂e\u{301}尾".into(), Kind::String)]
+            );
+            let wrong_language = if le {
+                Language::TypeScript
+            } else {
+                Language::JavaScript
+            };
+            assert_eq!(
+                Lexical::parse_json(wrong_language, &plain, &encode(&answer)).unwrap_err(),
+                ProtocolError::Language
+            );
+            answer["diagnostics"][0]["code"] = json!("PY-LEX");
+            assert_eq!(
+                Lexical::parse_json(language, &plain, &encode(&answer)).unwrap_err(),
+                ProtocolError::Diagnostic
+            );
+        }
     }
 }

@@ -95,6 +95,9 @@ fn response(
     worker: &Path,
     current: impl Fn() -> bool,
 ) -> Option<(String, Vec<u8>)> {
+    if !matches!(mode, Query::Highlight) && !language.supports_structure() {
+        return None;
+    }
     if !current() || doc.len_bytes() > MAX_INPUT_BYTES as u64 {
         return None;
     }
@@ -411,5 +414,48 @@ mod tests {
             now
         ));
         assert_eq!(h.view(1, &m).state, State::Pending);
+    }
+
+    #[test]
+    fn ecma_model_only_enables_highlight_and_language_changes_retire_stale_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = Model::new();
+        let now = Instant::now();
+        let mut hub = Hub::new(|_| {});
+        let mut old = None;
+        for (name, language) in [
+            ("demo.js", Language::JavaScript),
+            ("demo.ts", Language::TypeScript),
+        ] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, b"const x = 1;\n").unwrap();
+            m.doc = Document::open(&file).unwrap();
+            hub.observe(1, &m, now);
+            let key = Key::model(1, &m).unwrap();
+            assert_eq!(key.language, language);
+            assert_eq!(m.fold_revision().language, None);
+            for query in [Query::Folds, Query::Symbols] {
+                assert!(response(query, &m.doc, language, &file, || panic!(
+                    "unsupported structural request passed its early guard"
+                ))
+                .is_none());
+            }
+            if let Some(reply) = old.take() {
+                assert!(!hub.apply(reply, 1, &m, now));
+            } else {
+                old = Some(Reply {
+                    key,
+                    epoch: hub.epoch,
+                    result: None,
+                });
+            }
+            assert_eq!(hub.view(1, &m).state, State::Pending);
+        }
+        let plain_file = dir.path().join("view.tsx");
+        std::fs::write(&plain_file, b"const x = <View />;").unwrap();
+        m.doc = Document::open(&plain_file).unwrap();
+        hub.observe(1, &m, now);
+        assert_eq!(hub.view(1, &m).state, State::None);
+        assert!(hub.view(1, &m).lexical.is_none());
     }
 }

@@ -4,11 +4,12 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use super::{
-    display_patch, preview_blame, preview_switch, BlamePreview, BlameRange, BranchHead, DiffSide,
-    GitRepo, HunkSide, SwitchIndex, SwitchStatus, SwitchTarget, Tracking, DEFAULT_BRANCH_LIMIT,
+    display_patch, preview_blame, preview_branch_create, preview_switch, BlamePreview, BlameRange,
+    BranchCreateReview, BranchHead, DiffSide, GitRepo, HunkSide, SwitchIndex, SwitchStatus,
+    SwitchTarget, Tracking, DEFAULT_BRANCH_LIMIT,
 };
 
-const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git branches REPO [--limit N]\n       forma-ide git switch-preview REPO --to LOCAL_BRANCH\n       forma-ide git log REPO [COUNT]\n       forma-ide git blame REPO --commit FULL_OID --lines FIRST LAST -- RELATIVE_FILE\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git hunk-preview REPO --stage|--unstage -- RELATIVE_FILE\n       forma-ide git hunk-apply REPO --stage|--unstage NUMBER --confirm TOKEN -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
+const USAGE: &str = "Usage: forma-ide git status REPO\n       forma-ide git branches REPO [--limit N]\n       forma-ide git switch-preview REPO --to LOCAL_BRANCH\n       forma-ide git branch-create-preview REPO --name NEW --commit FULL_OID\n       forma-ide git log REPO [COUNT]\n       forma-ide git blame REPO --commit FULL_OID --lines FIRST LAST -- RELATIVE_FILE\n       forma-ide git diff REPO --staged|--unstaged [--summary]\n       forma-ide git stage REPO -- RELATIVE_FILE\n       forma-ide git unstage REPO -- RELATIVE_FILE\n       forma-ide git hunk-preview REPO --stage|--unstage -- RELATIVE_FILE\n       forma-ide git hunk-apply REPO --stage|--unstage NUMBER --confirm TOKEN -- RELATIVE_FILE\n       forma-ide git commit-preview REPO\n       forma-ide git commit REPO --confirm TOKEN --message MESSAGE\n       forma-ide git commit REPO --confirm TOKEN --message-stdin\nRequires Git 2.36+ and a trusted ordinary local worktree. Commit is explicit, ordinary-branch only, never stages files and refuses active/configured hooks or suspicious staged content. No remote operations.";
 
 pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
     if matches!(args,[flag] if flag=="-h" || flag=="--help") {
@@ -88,6 +89,32 @@ pub fn cli(args: &[OsString]) -> io::Result<ExitCode> {
             if listing.more {
                 writeln!(out, "Limit reached; more local branches exist.")?;
             }
+        }
+        (Some("branch-create-preview"), [name_flag, name, commit_flag, oid])
+            if name_flag == "--name" && commit_flag == "--commit" =>
+        {
+            let (Some(name), Some(oid)) = (name.to_str(), oid.to_str()) else {
+                return usage();
+            };
+            let preview = preview_branch_create(Path::new(dir), name, oid)?;
+            let mut out = io::stdout().lock();
+            let code = match preview.review {
+                BranchCreateReview::Checkpoint { token } => {
+                    writeln!(out, "branch creation review: checkpoint")?;
+                    writeln!(out, "branch: {}", preview.name.display_branch())?;
+                    writeln!(out, "local commit: {}", preview.oid)?;
+                    writeln!(out, "review token: {token}")?;
+                    ExitCode::SUCCESS
+                }
+                BranchCreateReview::Refused(reason) => {
+                    writeln!(out, "branch creation review: refused")?;
+                    writeln!(out, "branch: {}", preview.name.display_branch())?;
+                    writeln!(out, "reason: {}", reason.code())?;
+                    ExitCode::FAILURE
+                }
+            };
+            writeln!(out, "Read-only checkpoint; no ref created. User/system policy and write permissions are not verified.")?;
+            return Ok(code);
         }
         (Some("switch-preview"), [flag, target]) if flag == "--to" => {
             let Some(target) = target.to_str() else {
