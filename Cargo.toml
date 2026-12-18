@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/forma-app", "crates/forma-ui", "crates/forma-text", "crates/forma-recovery", "crates/forma-tools", "crates/forma-data", "crates/forma-ext", "crates/forma-collab-core", "crates/forma-lang"]
+members = ["crates/forma-app", "crates/forma-ui", "crates/forma-text", "crates/forma-recovery", "crates/forma-tools", "crates/forma-data", "crates/forma-ext", "crates/forma-collab-core", "crates/forma-lang", "crates/forma-search"]
 resolver = "2"
 
 [workspace.package]

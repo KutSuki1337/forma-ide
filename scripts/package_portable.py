@@ -15,7 +15,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BINS = ("forma-ide", "forma-db", "forma-http", "forma-review", "forma-ext", "forma-lang", "forma-ask")
+BINS = ("forma-ide", "forma-db", "forma-http", "forma-review", "forma-ext", "forma-lang", "forma-ask", "forma-search")
 MACH = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
         b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf",
         b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca"}
@@ -142,10 +142,17 @@ def smoke(archive, executables, manifest, revision):
             raise ValueError("unexpected archive payload")
         if (manifest_file.parent / "SOURCE_COMMIT").read_text(encoding="utf-8").strip() != revision:
             raise ValueError("incorrect package revision")
-        ide, _, _, _, _, _, ask = (base / exe for exe in executables)
+        ide = base / executables[BINS.index("forma-ide")]
+        ask = base / executables[BINS.index("forma-ask")]
+        search = base / executables[BINS.index("forma-search")]
+        sample = base / "Sample project"
+        sample.mkdir()
+        (sample / "fixture.txt").write_text("α package-probe\n", encoding="utf-8")
         for command, marker in (([ide, "--version"], b"Forma IDE"),
                                 ([ide, "lang", "languages"], b"python"),
-                                ([ask, "--help"], b"forma-ask")):
+                                ([ask, "--help"], b"forma-ask"),
+                                ([search, sample, "package-probe"], b'"byte_offset":3'),
+                                ([ide, "search", sample, "package-probe"], b'"file":"fixture.txt"')):
             reply = subprocess.run(command, cwd=base, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, timeout=15, check=True)
             if marker not in reply.stdout:

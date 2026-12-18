@@ -9,6 +9,7 @@ default-run = "forma-ide"
 [dependencies]
 forma-ui = { path = "../forma-ui" }
 forma-text = { path = "../forma-text" }
+forma-search = { path = "../forma-search" }
 forma-tools = { path = "../forma-tools" }
 base64 = "0.22.1"
 getrandom = "0.4.4"

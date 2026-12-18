@@ -2,6 +2,8 @@
 //! No WebView, external editor component or widget toolkit is used.
 #![forbid(unsafe_code)]
 mod bytes;
+mod fold_jobs;
+mod folding;
 mod highlights;
 mod layout;
 mod lexical;

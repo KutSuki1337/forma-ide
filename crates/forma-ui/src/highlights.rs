@@ -112,6 +112,7 @@ fn installed() -> Option<PathBuf> {
 }
 #[derive(Clone, Copy)]
 enum Query {
+    Folds,
     Highlight,
     Symbols,
 }
@@ -132,6 +133,7 @@ fn response(
     let spec = CommandSpec::new(worker)
         .args([
             match mode {
+                Query::Folds => "folds-stdin",
                 Query::Highlight => "highlight-stdin",
                 Query::Symbols => "analyze-stdin",
             },
@@ -187,6 +189,18 @@ pub(super) fn analyze_symbols(
 ) -> Option<(String, Vec<u8>)> {
     let worker = installed()?;
     response(Query::Symbols, doc, language, &worker, current)
+}
+pub(super) fn analyze_folds(
+    doc: &Document,
+    language: Language,
+    current: impl Fn() -> bool,
+) -> Option<crate::folding::FoldMap> {
+    let worker = installed()?;
+    let (src, bytes) = response(Query::Folds, doc, language, &worker, &current)?;
+    if !current() {
+        return None;
+    }
+    crate::folding::FoldMap::parse_json(language, &src, &bytes).ok()
 }
 fn drive(shared: Arc<Shared>, notify: Notify) {
     let worker = installed();

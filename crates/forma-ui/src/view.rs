@@ -699,7 +699,7 @@ pub fn build(
     if let Some(page) = &m.page {
         byte_view(&mut f, t, m, page, i, dt);
     } else {
-        editor(&mut f, t, m, workspace.paint);
+        editor(&mut f, t, m, workspace.paint, i);
     }
     rect_rule(
         &mut f.scene,
@@ -851,7 +851,13 @@ fn tab_strip(
     }
     f.scene.full_clip();
 }
-fn editor(f: &mut Frame, t: &mut Text, m: &Model, paint: crate::highlights::Paint<'_>) {
+fn editor(
+    f: &mut Frame,
+    t: &mut Text,
+    m: &Model,
+    paint: crate::highlights::Paint<'_>,
+    i: &Interact,
+) {
     let l = f.layout;
     let s = f.scene.scale;
     let (row, col) = m.pos();
@@ -861,11 +867,11 @@ fn editor(f: &mut Frame, t: &mut Text, m: &Model, paint: crate::highlights::Pain
     let code_x = l.code_x();
     let max_col = (((l.editor.right() - code_x) / fs).ceil() as usize * 3 + 32).clamp(64, 2048);
     f.scene.clip(l.editor);
+    let folds = m.fold_view();
     for n in 0..l.rows(m.zoom) {
-        let num = m.first_row + n as u64;
-        if num >= m.doc.line_count() {
+        let Some(num) = folds.source_row(m.first_row + n as u64) else {
             break;
-        }
+        };
         let y = l.editor.y + n as f32 * row_h;
         let rect = Rect::new(l.editor.x, y, l.editor.w, row_h);
         let val = m
@@ -946,6 +952,51 @@ fn editor(f: &mut Frame, t: &mut Text, m: &Model, paint: crate::highlights::Pain
             }
         }
         f.scene.clip(l.editor);
+        if let Some(head) = folds.foldable_at(num) {
+            let cmd = Cmd::FoldRow(num);
+            let area = Rect::new(l.editor.x + 1., y + 1., 17., (row_h - 2.).max(1.));
+            if area.contains(i.pointer.0, i.pointer.1) || i.focus == Some(cmd) {
+                f.scene.border(area, 3., 1., EDGE, HOVER);
+            }
+            let cx = area.x + 8.5;
+            let cy = area.y + area.h * 0.5;
+            let (a, b, c, ink) = if head.collapsed {
+                ((cx - 2., cy - 4.), (cx + 2., cy), (cx - 2., cy + 4.), AMBER)
+            } else {
+                (
+                    (cx - 4., cy - 1.5),
+                    (cx, cy + 2.5),
+                    (cx + 4., cy - 1.5),
+                    MUTED,
+                )
+            };
+            f.scene.line(a.into(), b.into(), 1.35, ink);
+            f.scene.line(b.into(), c.into(), 1.35, ink);
+            f.hits.push(Hit {
+                rect: area,
+                cmd,
+                enabled: true,
+            });
+            if head.collapsed {
+                let badge = format!("… {}", head.range.last - head.range.header);
+                let r = t.shape(&badge, Face::Code, 11. * m.zoom, row_h, s);
+                let badge = Rect::new(
+                    code_x + run.width / s + 9.,
+                    y + 3.,
+                    r.width / s + 12.,
+                    (row_h - 6.).max(8.),
+                );
+                if badge.right() < l.editor.right() - 8. {
+                    f.scene.border(badge, 4., 1., EDGE, RAISED);
+                    t.draw(&mut f.scene, badge.x + 6., y, &r, AMBER, &[]);
+                    f.hits.push(Hit {
+                        rect: badge,
+                        cmd,
+                        enabled: true,
+                    });
+                }
+            }
+        }
         let number = (num + 1).to_string();
         let line = t.shape(&number, Face::Code, (fs - 1.).max(10.), row_h, s);
         t.draw(
@@ -965,7 +1016,7 @@ fn editor(f: &mut Frame, t: &mut Text, m: &Model, paint: crate::highlights::Pain
         });
     }
     let visible = (l.editor.h / row_h).max(1.);
-    let total = m.doc.line_count() as f32;
+    let total = folds.visible_rows() as f32;
     if total > visible {
         let hh = (l.editor.h * visible / total).clamp(18., l.editor.h.max(18.));
         let y = l.editor.y + (l.editor.h - hh) * m.first_row as f32 / (total - visible).max(1.);

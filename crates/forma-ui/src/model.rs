@@ -1,4 +1,6 @@
 use crate::bytes::Page;
+use crate::folding::{FoldState, FoldView, Revision, SourcePosition};
+use crate::lexical::Language;
 use crate::{layout::Layout, theme::LINE};
 use forma_recovery::Journal;
 use forma_text::Document;
@@ -49,6 +51,9 @@ impl Lang {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
+    Fold,
+    Unfold,
+    FoldRow(u64),
     Symbols,
     SymbolRow(usize),
     New,
@@ -145,7 +150,17 @@ impl Cmd {
                 "К объявлению в файле…",
                 "转到文档符号…",
             ),
-            SymbolRow(_) => "",
+            Fold => l.t(
+                "Fold from current line",
+                "Свернуть с текущей строки",
+                "折叠当前行",
+            ),
+            Unfold => l.t(
+                "Unfold current line",
+                "Развернуть текущую строку",
+                "展开当前行",
+            ),
+            SymbolRow(_) | FoldRow(_) => "",
             TaskPanel => l.t(
                 "Run & Tests panel",
                 "Панель запуска и тестов",
@@ -169,6 +184,10 @@ impl Cmd {
         use Cmd::*;
         let mac = cfg!(target_os = "macos");
         match (self, mac) {
+            (Fold, true) => "⇧ ⌘ [",
+            (Fold, false) => "Ctrl+Shift+[",
+            (Unfold, true) => "⇧ ⌘ ]",
+            (Unfold, false) => "Ctrl+Shift+]",
             (Symbols, true) => "⇧ ⌘ O",
             (Symbols, false) => "Ctrl+Shift+O",
             (TaskPanel, true) => "⇧ ⌘ R",
@@ -231,14 +250,14 @@ impl Menu {
         use Cmd::*;
         match self {
             Self::File => &[New, Open, Save, SaveAs, CloseCurrent, Close],
-            Self::Edit => &[Undo, Redo, Find, Symbols],
+            Self::Edit => &[Undo, Redo, Find, Symbols, Fold, Unfold],
             Self::View => &[
                 Sidebar, TaskPanel, ByteGoto, ZoomIn, ZoomOut, ZoomReset, Language, Motion,
             ],
             Self::All => &[
-                Open, New, Save, SaveAs, Find, Symbols, TaskPanel, RunTask, TestTask, StopTask,
-                CopyTask, ClearTask, TaskUp, TaskDown, ByteGoto, Undo, Redo, Sidebar, ZoomIn,
-                ZoomOut, ZoomReset, Language, Motion,
+                Open, New, Save, SaveAs, Find, Symbols, Fold, Unfold, TaskPanel, RunTask, TestTask,
+                StopTask, CopyTask, ClearTask, TaskUp, TaskDown, ByteGoto, Undo, Redo, Sidebar,
+                ZoomIn, ZoomOut, ZoomReset, Language, Motion,
             ],
         }
     }
@@ -413,6 +432,8 @@ pub fn load_file(path: &Path, recover: bool) -> Result<Loaded, String> {
     })
 }
 pub struct Model {
+    pub folds: FoldState,
+    pub fold_tab: u64,
     pub owns_recovery: bool,
     pub page: Option<Page>,
     pub doc: Document,
@@ -440,6 +461,8 @@ pub struct Model {
 impl Model {
     pub fn new() -> Self {
         Self {
+            folds: FoldState::default(),
+            fold_tab: 1,
             owns_recovery: false,
             doc: Document::untitled(),
             page: None,
@@ -511,6 +534,53 @@ impl Model {
             None
         }
     }
+    pub fn fold_revision(&self) -> Revision {
+        Revision {
+            tab: self.fold_tab,
+            generation: self.generation,
+            language: self
+                .doc
+                .path()
+                .filter(|_| self.page.is_none())
+                .and_then(Language::for_path),
+            source_bytes: self.doc.len_bytes(),
+            source_rows: self.doc.line_count(),
+        }
+    }
+    pub fn fold_view(&self) -> FoldView<'_> {
+        self.folds.view(self.fold_revision())
+    }
+    pub fn visible_rows(&self) -> u64 {
+        self.fold_view().visible_rows()
+    }
+    pub fn source_at_top(&self) -> u64 {
+        self.fold_view()
+            .source_row(self.first_row)
+            .unwrap_or(self.first_row)
+    }
+    pub fn display_for(&self, source: u64) -> u64 {
+        match self.fold_view().display_row(source) {
+            Some(SourcePosition::Visible(row)) => row,
+            Some(SourcePosition::Hidden { anchor_display, .. }) => anchor_display,
+            None => self.visible_rows().saturating_sub(1),
+        }
+    }
+    pub fn expose_selection(&mut self) {
+        let range = self.range();
+        let rev = self.fold_revision();
+        let top = self.source_at_top();
+        if self.folds.reveal_bytes(rev, &self.doc, range) > 0 {
+            self.first_row = self.display_for(top);
+        }
+    }
+    fn expose_caret(&mut self) {
+        let src = self.pos().0;
+        let rev = self.fold_revision();
+        let top = self.source_at_top();
+        if self.folds.reveal_source(rev, src) > 0 {
+            self.first_row = self.display_for(top);
+        }
+    }
     pub fn path(&self) -> Option<&Path> {
         self.page
             .as_ref()
@@ -549,8 +619,10 @@ impl Model {
     pub fn err(&mut self, msg: impl ToString) {
         self.notice = Some((msg.to_string(), true));
     }
-    fn edited(&mut self) {
+    fn edited(&mut self, top_source: u64) {
         self.generation += 1;
+        self.folds.observe(self.fold_revision());
+        self.first_row = top_source.min(self.doc.line_count().saturating_sub(1));
         self.preedit.clear();
         self.wanted_col = None;
         self.notice = None;
@@ -564,6 +636,7 @@ impl Model {
         if self.page.is_some() {
             return;
         }
+        let top_source = self.source_at_top();
         let before = self.selection();
         let r = self.range();
         // A whole-document replacement creates a new coordinate space. Do
@@ -584,7 +657,11 @@ impl Model {
                 }
                 self.undo.push((before, after));
                 self.redo.clear();
-                self.edited();
+                self.edited(if replaced_entire_buffer {
+                    0
+                } else {
+                    top_source
+                });
             }
             Err(e) => self.err(e),
         }
@@ -606,6 +683,7 @@ impl Model {
         if self.page.is_some() {
             return;
         }
+        let top_source = self.source_at_top();
         if undo && self.doc.undo() {
             if let Some((b, a)) = self.undo.pop() {
                 self.set_selection(b);
@@ -613,7 +691,7 @@ impl Model {
             } else {
                 self.set_selection(self.selection());
             }
-            self.edited();
+            self.edited(top_source);
         } else if !undo && self.doc.redo() {
             if let Some((b, a)) = self.redo.pop() {
                 self.set_selection(a);
@@ -621,7 +699,7 @@ impl Model {
             } else {
                 self.set_selection(self.selection());
             }
-            self.edited();
+            self.edited(top_source);
         }
     }
     pub fn move_h(&mut self, left: bool, extend: bool) {
@@ -634,15 +712,35 @@ impl Model {
             self.doc.next_offset(self.cursor)
         };
         if let Some(at) = next {
+            let hidden = self
+                .doc
+                .position(at)
+                .and_then(|(r, _)| self.fold_view().display_row(r));
+            let at = if let Some(SourcePosition::Hidden {
+                anchor_source,
+                anchor_display,
+            }) = hidden
+            {
+                if left {
+                    self.doc.offset_at(anchor_source, u64::MAX)
+                } else {
+                    self.fold_view()
+                        .source_row(anchor_display + 1)
+                        .and_then(|r| self.doc.offset_at(r, 0))
+                }
+                .unwrap_or(self.cursor)
+            } else {
+                at
+            };
             self.select_to(at, extend);
         }
     }
     pub fn move_v(&mut self, lines: i64, extend: bool) {
         let (row, col) = self.pos();
         let col = self.wanted_col.unwrap_or(col);
-        let row = row
-            .saturating_add_signed(lines)
-            .min(self.doc.line_count().saturating_sub(1));
+        let Some(row) = self.fold_view().move_visible(row, lines) else {
+            return;
+        };
         if let Some(at) = self.doc.offset_at(row, col) {
             self.select_to(at, extend);
             self.wanted_col = Some(col);
@@ -664,7 +762,9 @@ impl Model {
         self.select_to(at, extend);
     }
     pub fn reveal(&mut self, l: Layout) {
+        self.expose_caret();
         let (row, col) = self.pos();
+        let row = self.display_for(row);
         let rows = (l.editor.h / (LINE * self.zoom)).floor().max(1.) as u64;
         if row < self.first_row {
             self.first_row = row;
@@ -696,6 +796,7 @@ impl Model {
         {
             self.anchor = i as u64;
             self.cursor = (i + query.len()) as u64;
+            self.expose_selection();
             self.notice = None;
         } else {
             self.err(self.lang.t(

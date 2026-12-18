@@ -1,4 +1,6 @@
 use crate::bytes::{self, Grid, Page};
+use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
+use crate::folding::{SourcePosition, Status as FoldStatus};
 use crate::highlights::{self, Hub};
 use crate::symbols::{self, Picker};
 use crate::tabs::{Strip, TabId, Tabs};
@@ -44,6 +46,7 @@ struct Saved {
     warning: Option<String>,
 }
 enum Complete {
+    Folds(fold_jobs::Reply),
     Symbols(symbols::Reply),
     Highlight(highlights::Reply),
     Page(Result<Page, String>),
@@ -215,7 +218,11 @@ pub fn run(path: Option<PathBuf>) -> ResultBox<()> {
     let picker = Picker::new(move |result| {
         let _ = symbol_proxy.send_event(Complete::Symbols(result));
     });
-    let mut app = Shell::new(tx, path, highlighter, picker);
+    let fold_proxy = events.create_proxy();
+    let fold_jobs = fold_jobs::Jobs::new(move |result| {
+        let _ = fold_proxy.send_event(Complete::Folds(result));
+    });
+    let mut app = Shell::new(tx, path, highlighter, picker, fold_jobs);
     let result = events.run_app(&mut app);
     let error = app.fatal.take();
     drop(app);
@@ -241,6 +248,7 @@ struct Shell {
     tasks: Tasks,
     highlighter: Hub,
     picker: Picker,
+    fold_jobs: fold_jobs::Jobs,
     journal_pending: bool,
     page_pending: bool,
     copy_after_page: bool,
@@ -259,6 +267,7 @@ impl Shell {
         path: Option<PathBuf>,
         highlighter: Hub,
         picker: Picker,
+        fold_jobs: fold_jobs::Jobs,
     ) -> Self {
         Self {
             m: Model::new(),
@@ -273,6 +282,7 @@ impl Shell {
             tasks: Tasks::default(),
             highlighter,
             picker,
+            fold_jobs,
             journal_pending: false,
             page_pending: false,
             copy_after_page: false,
@@ -337,6 +347,13 @@ impl Shell {
     }
     fn switched(&mut self) {
         self.picker.close();
+        self.fold_jobs.cancel();
+        self.m.fold_tab = self.tabs.active();
+        let rev = self.m.fold_revision();
+        self.m.folds.observe(rev);
+        if self.m.folds.cancel_pending(rev) {
+            self.m.notice = None;
+        }
         self.highlighter
             .observe(self.tabs.active(), &self.m, Instant::now());
         self.interaction.focus = None;
@@ -578,12 +595,135 @@ impl Shell {
             self.picker.close();
             self.interaction.focus = None;
             let lay = self.layout();
+            self.m.expose_selection();
             let (row, _) = self.m.pos();
-            self.m.first_row = row.saturating_sub((lay.rows(self.m.zoom) / 3) as u64);
+            self.m.first_row = self
+                .m
+                .display_for(row)
+                .saturating_sub((lay.rows(self.m.zoom) / 3) as u64);
             self.m.first_col = 0;
             self.m.reveal(lay);
             self.notify();
         }
+    }
+    fn sync_folding(&mut self) {
+        self.m.fold_tab = self.tabs.active();
+        let rev = self.m.fold_revision();
+        self.m.folds.observe(rev);
+        self.fold_jobs.observe(rev);
+    }
+    fn fold_note(&mut self, en: &'static str, ru: &'static str, zh: &'static str) {
+        self.m.notice = Some((self.m.lang.t(en, ru, zh).into(), false));
+    }
+    fn folding(&mut self, row: u64, action: FoldAction) {
+        self.sync_folding();
+        let rev = self.m.fold_revision();
+        let intent = FoldIntent {
+            action,
+            row,
+            cursor: self.m.cursor,
+            anchor: self.m.anchor,
+        };
+        if matches!(
+            self.m.fold_view().status(),
+            FoldStatus::Ready | FoldStatus::Partial
+        ) {
+            self.fold_action(intent);
+            return;
+        }
+        let Some(ticket) = self.m.folds.begin(rev) else {
+            self.fold_note(
+                "Folding supports Rust and Python files up to 1 MiB",
+                "Сворачивание: Rust и Python, не более 1 МиБ",
+                "支持最大 1 MiB 的 Rust 和 Python 文件折叠",
+            );
+            return;
+        };
+        self.fold_note(
+            "Finding foldable regions…",
+            "Поиск сворачиваемых областей…",
+            "正在查找可折叠区域…",
+        );
+        self.fold_jobs
+            .request(rev, ticket, self.m.doc.clone(), intent);
+    }
+    fn fold_action(&mut self, intent: FoldIntent) {
+        let Some(header) = self.m.fold_view().foldable_at(intent.row) else {
+            if self.m.fold_view().status() == FoldStatus::Partial {
+                self.fold_note(
+                    "Partial index: no fold begins on this line",
+                    "Неполный индекс: на строке нет начала блока",
+                    "部分索引：此行没有可折叠区域",
+                );
+            } else {
+                self.fold_note(
+                    "No fold begins on this line",
+                    "На этой строке нет сворачиваемого блока",
+                    "此行没有可折叠区域",
+                );
+            }
+            return;
+        };
+        if (header.collapsed && intent.action == FoldAction::Fold)
+            || (!header.collapsed && intent.action == FoldAction::Unfold)
+        {
+            self.fold_note(
+                "Region already has this state",
+                "Блок уже в этом состоянии",
+                "区域已处于该状态",
+            );
+            return;
+        }
+        let hidden_count = u64::from(header.range.last - header.range.header);
+        let top = self.m.source_at_top();
+        let rev = self.m.fold_revision();
+        let (caret, col) = self.m.pos();
+        let anchor = self.m.doc.position(self.m.anchor).map_or(caret, |p| p.0);
+        let Some(collapsed) = self.m.folds.toggle_source(rev, intent.row) else {
+            return;
+        };
+        let moved_to = match self.m.fold_view().display_row(caret) {
+            Some(SourcePosition::Hidden { anchor_source, .. }) => Some(anchor_source),
+            _ => None,
+        };
+        if let Some(src) = moved_to {
+            if let Some(at) = self.m.doc.offset_at(src, col) {
+                self.m.select_to(at, false);
+            }
+        } else if matches!(
+            self.m.fold_view().display_row(anchor),
+            Some(SourcePosition::Hidden { .. })
+        ) {
+            self.m.select_to(self.m.cursor, false);
+        }
+        self.m.first_row = self.m.display_for(top);
+        let lay = self.layout();
+        let max = self
+            .m
+            .visible_rows()
+            .saturating_sub(lay.rows(self.m.zoom) as u64);
+        self.m.first_row = self.m.first_row.min(max);
+        if moved_to.is_some() {
+            self.m.reveal(lay);
+        }
+        let msg = if collapsed {
+            self.m.lang.t("Hidden rows", "Скрыто строк", "已隐藏行数")
+        } else {
+            self.m
+                .lang
+                .t("Region expanded", "Блок развёрнут", "已展开区域")
+        };
+        self.m.notice = Some((
+            if collapsed {
+                format!("{msg}: {hidden_count}")
+            } else {
+                msg.to_owned()
+            },
+            false,
+        ));
+        self.frame = None;
+        self.interaction.focus = None;
+        self.notify();
     }
     fn command(&mut self, c: Cmd, el: &ActiveEventLoop) {
         if !self.m.can(c) || !self.tasks.can(c) {
@@ -591,6 +731,15 @@ impl Shell {
         }
         use Cmd::*;
         match c {
+            Fold | Unfold => self.folding(
+                self.m.pos().0,
+                if c == Fold {
+                    FoldAction::Fold
+                } else {
+                    FoldAction::Unfold
+                },
+            ),
+            FoldRow(row) => self.folding(row, FoldAction::Toggle),
             Symbols => {
                 self.prompt(Prompt::Symbols);
                 self.picker.open(self.tabs.active(), &self.m);
@@ -718,6 +867,10 @@ impl Shell {
                 }
             }
             Cancel => {
+                if self.m.folds.cancel_pending(self.m.fold_revision()) {
+                    self.fold_jobs.cancel();
+                    self.fold_note("Folding cancelled", "Сворачивание отменено", "已取消折叠");
+                }
                 self.picker.close();
                 self.tasks.quiet_draft();
                 self.m.overlay = None;
@@ -943,6 +1096,21 @@ impl Shell {
             return;
         }
         if self.m.overlay.is_none() {
+            if cmd && shift {
+                let bracket = match e.physical_key {
+                    winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::BracketLeft) => {
+                        Some(Cmd::Fold)
+                    }
+                    winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::BracketRight) => {
+                        Some(Cmd::Unfold)
+                    }
+                    _ => None,
+                };
+                if let Some(c) = bracket {
+                    self.command(c, el);
+                    return;
+                }
+            }
             if k == Key::Named(NamedKey::F5) && (shift || self.mods.control_key()) {
                 self.command(if shift { Cmd::StopTask } else { Cmd::RunTask }, el);
                 return;
@@ -1162,7 +1330,7 @@ impl Shell {
     }
     fn scroll_to(&mut self, y: f32) {
         let l = self.layout();
-        let max = self.m.doc.line_count().saturating_sub(
+        let max = self.m.visible_rows().saturating_sub(
             (l.editor.h / (crate::theme::LINE * self.m.zoom))
                 .floor()
                 .max(1.) as u64,
@@ -1190,7 +1358,7 @@ impl Shell {
                 let l = self.layout();
                 if l.editor.contains(p.0, p.1)
                     && p.0 >= l.editor.right() - 11.
-                    && self.m.doc.line_count() > l.rows(self.m.zoom) as u64
+                    && self.m.visible_rows() > l.rows(self.m.zoom) as u64
                 {
                     self.scroll_drag = true;
                     self.scroll_to(p.1);
@@ -1216,6 +1384,7 @@ impl Shell {
     }
     fn redraw(&mut self, el: &ActiveEventLoop) {
         self.sync_picker();
+        self.sync_folding();
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -1379,6 +1548,34 @@ impl ApplicationHandler<Complete> for Shell {
                 }
                 self.copy_after_page = false;
             }
+            Complete::Folds(reply) => {
+                self.sync_folding();
+                let rev = self.m.fold_revision();
+                if let Some(r) = self.fold_jobs.accept(reply, rev) {
+                    if self.m.folds.apply(r.ticket, rev, r.map) {
+                        match self.m.fold_view().status() {
+                            FoldStatus::Ready | FoldStatus::Partial
+                                if self.m.anchor == r.intent.anchor
+                                    && self.m.cursor == r.intent.cursor =>
+                            {
+                                self.fold_action(r.intent)
+                            }
+                            FoldStatus::Ready | FoldStatus::Partial => self.fold_note(
+                                "Fold points ready",
+                                "Точки сворачивания готовы",
+                                "折叠点已就绪",
+                            ),
+                            _ => self.fold_note(
+                                "Folding unavailable: worker or result limit",
+                                "Сворачивание недоступно: анализатор или лимит",
+                                "折叠不可用：工作进程不可用或超出限制",
+                            ),
+                        }
+                    }
+                }
+                self.frame = None;
+                self.notify();
+            }
             Complete::Symbols(reply) => {
                 self.sync_picker();
                 self.picker.accept(reply, self.tabs.active(), &self.m);
@@ -1507,7 +1704,7 @@ impl ApplicationHandler<Complete> for Shell {
                     return;
                 }
                 let l = self.layout();
-                let max = self.m.doc.line_count().saturating_sub(
+                let max = self.m.visible_rows().saturating_sub(
                     (l.editor.h / (crate::theme::LINE * self.m.zoom))
                         .floor()
                         .max(1.) as u64,
@@ -1530,6 +1727,7 @@ impl ApplicationHandler<Complete> for Shell {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
         self.sync_picker();
+        self.sync_folding();
         if self.highlighter.tick(self.tabs.active(), &self.m, now) {
             self.notify();
         }
