@@ -1436,7 +1436,8 @@ impl Shell {
             Sidebar => self.m.sidebar = !self.m.sidebar,
             ToggleMinimap => {}
             DesignForm => self.form_start(),
-            FormMode | FormUndo | FormRedo | FormExport | FormClose | FormBack | FormDiscard => {
+            FormMode | FormUndo | FormRedo | FormExport | FormCreateHtml | FormClose | FormBack
+            | FormDiscard => {
                 self.form_command(c, el);
             }
             ToggleStickyScroll => {

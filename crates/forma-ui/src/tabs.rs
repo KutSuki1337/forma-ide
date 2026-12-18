@@ -141,6 +141,20 @@ impl Tabs {
         self.next += 1;
         true
     }
+    /// Reserve an unsaved output without changing focus or touching the active
+    /// model. In particular this does not dismiss an active designer overlay.
+    pub(crate) fn add_parked(&mut self, active: &Model, mut model: Model) -> bool {
+        if self.slots.len() >= LIMIT {
+            return false;
+        }
+        model.copy_preferences(active);
+        self.slots.push(Slot {
+            id: self.next,
+            parked: Some(model),
+        });
+        self.next += 1;
+        true
+    }
     pub fn remove(&mut self, active: &mut Model, id: TabId) {
         let Some(index) = self.slots.iter().position(|s| s.id == id) else {
             return;
@@ -203,6 +217,46 @@ mod tests {
         assert_ne!(t.active(), second);
         assert!(!m.doc.is_dirty());
     }
+    #[test]
+    fn parked_output_does_not_replace_active_editor_and_respects_the_cap() {
+        use crate::model::Overlay;
+        let mut active = Model::new();
+        let mut tabs = Tabs::new();
+        let source = tabs.active();
+        active.insert("source document");
+        active.select_to(1, false);
+        active.select_to(6, true);
+        active.overlay = Some(Overlay::FormDesigner);
+        let mut output = Model::new();
+        output.insert("<!doctype html>\n");
+        assert!(tabs.add_parked(&active, output));
+        let strip = tabs.strip(&active);
+        let parked = strip.entries[1].id;
+        assert_eq!(strip.active, source);
+        assert_ne!(parked, source);
+        assert!(strip.entries[1].dirty && strip.entries[1].path.is_none());
+        assert_eq!(active.doc.text(), "source document");
+        assert_eq!(active.range(), 1..6);
+        assert!(matches!(active.overlay, Some(Overlay::FormDesigner)));
+        while tabs.slots.len() < LIMIT {
+            assert!(tabs.add_parked(&active, Model::new()));
+        }
+        let unallocated = tabs.next;
+        assert!(!tabs.add_parked(&active, Model::new()));
+        assert_eq!(tabs.slots.len(), LIMIT);
+        assert_eq!(tabs.next, unallocated);
+        assert_eq!(tabs.active(), source);
+        assert_eq!(active.range(), 1..6);
+        assert!(matches!(active.overlay, Some(Overlay::FormDesigner)));
+        assert!(tabs.select(&mut active, parked));
+        assert_eq!(active.doc.text(), "<!doctype html>\n");
+        assert!(tabs.select(&mut active, source));
+        assert_eq!(active.doc.text(), "source document");
+        assert_eq!(active.range(), 1..6);
+        active.history(true);
+        assert_eq!(active.doc.text(), "");
+    }
+
     #[test]
     fn never_overwrites_dirty_scratch_or_parks_over_cap() {
         let mut m = Model::new();

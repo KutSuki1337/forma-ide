@@ -4,6 +4,7 @@ use crate::layout::Rect;
 use serde::de::{value::MapAccessDeserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::VecDeque, fmt, marker::PhantomData, path::Path};
+mod html;
 mod stack;
 pub(crate) use stack::Direction;
 use stack::Stack;
@@ -170,6 +171,13 @@ enum Baseline {
     Stack { point: (u16, u16), order: Vec<u16> },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ExportNote {
+    TabLimit,
+    HtmlCreated,
+    HtmlFailed,
+}
+
 pub(crate) struct Panel {
     nodes: Vec<Node>, // paint order, back to front
     stack: Option<Stack>,
@@ -178,7 +186,7 @@ pub(crate) struct Panel {
     pub(crate) preview: bool,
     // Some(exit_application) while asking to discard this copy.
     pub(crate) confirm: Option<bool>,
-    pub(crate) no_tab: bool,
+    pub(crate) export_note: Option<ExportNote>,
     drag: Option<Drag>,
     undo: VecDeque<Edit>,
     redo: Vec<Edit>,
@@ -244,7 +252,7 @@ impl Panel {
             selection,
             preview: false,
             confirm: None,
-            no_tab: false,
+            export_note: None,
             drag: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -271,6 +279,14 @@ impl Panel {
             return Err(Error::Size);
         }
         Ok(json)
+    }
+
+    pub(crate) fn supports_html(&self) -> bool {
+        self.stack.is_some()
+    }
+
+    pub(crate) fn export_html(&self) -> Result<String, Error> {
+        html::render(self.stack.ok_or(Error::Version)?, &self.nodes)
     }
 
     pub(crate) fn nodes(&self) -> &[Node] {
@@ -527,7 +543,7 @@ impl Panel {
         }
         self.undo.push_back(action);
         self.redo.clear();
-        self.no_tab = false;
+        self.export_note = None;
     }
     pub(crate) fn undo(&mut self) {
         self.cancel_drag();
@@ -568,10 +584,7 @@ impl Geometry {
         let w = (bounds.w - 24.).clamp(1., 800.);
         let h = (bounds.h - 24.).clamp(1., 570.);
         let p = Rect::new((bounds.w - w) * 0.5, (bounds.h - h) * 0.5, w, h);
-        let tools = std::array::from_fn(|i| {
-            let width = ((p.w - 24. - 18.) / 4.).clamp(1., 124.);
-            Rect::new(p.x + 12. + i as f32 * (width + 6.), p.y + 43., width, 27.)
-        });
+        let tools = form_tools(p);
         let space = Rect::new(p.x + 12., p.y + 80., p.w - 24., p.h - 110.);
         let fit = (space.w / f32::from(WIDTH))
             .min(space.h / f32::from(HEIGHT))
@@ -590,6 +603,9 @@ impl Geometry {
             close: Rect::new(p.right() - 65., p.y + 8., 55., 27.),
             fit,
         }
+    }
+    pub(crate) fn html_tools(self) -> [Rect; 5] {
+        form_tools(self.panel)
     }
     pub(crate) fn form_point(self, point: (f32, f32)) -> Option<(f32, f32)> {
         (self.fit > 0.).then(|| {
@@ -615,6 +631,14 @@ impl Geometry {
     }
 }
 
+fn form_tools<const N: usize>(p: Rect) -> [Rect; N] {
+    let n = N as f32;
+    let width = ((p.w - 24. - (n - 1.) * 6.) / n).clamp(1., 124.);
+    std::array::from_fn(|i| Rect::new(p.x + 12. + i as f32 * (width + 6.), p.y + 43., width, 27.))
+}
+
+#[cfg(test)]
+mod html_tests;
 #[cfg(test)]
 mod stack_tests;
 #[cfg(test)]

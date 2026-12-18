@@ -2,7 +2,7 @@
 //! There are controls for the designer, not for executing form events.
 use super::{label, Cmd, Face, Frame, Hit, Interact, Lang, Rect, Text};
 use crate::{
-    form_design::{Direction, Geometry, Kind, Panel},
+    form_design::{Direction, ExportNote, Geometry, Kind, Panel},
     theme::*,
 };
 
@@ -131,7 +131,12 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
     } else {
         Cmd::FormMode.label(lang)
     };
-    let export = if g.tools[3].w < 82. {
+    let html_tools = panel.supports_html().then(|| g.html_tools());
+    let tools: &[Rect] = match &html_tools {
+        Some(rects) => rects,
+        None => &g.tools,
+    };
+    let export = if tools[3].w < 82. {
         "JSON"
     } else {
         Cmd::FormExport.label(lang)
@@ -165,7 +170,12 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
     .into_iter()
     .enumerate()
     {
-        control(f, t, i, g.tools[idx], cmd, name, enabled, active);
+        control(f, t, i, tools[idx], cmd, name, enabled, active);
+    }
+    if let Some(&r) = tools.get(4) {
+        let cmd = Cmd::FormCreateHtml;
+        let name = if r.w < 112. { "HTML" } else { cmd.label(lang) };
+        control(f, t, i, r, cmd, name, !panel.dragging(), false);
     }
 
     f.scene.clip(g.board);
@@ -233,12 +243,24 @@ pub(super) fn draw(f: &mut Frame, t: &mut Text, lang: Lang, panel: &Panel, i: &I
     }
     f.scene.clip(p);
     outline(f, g.board, BORDER);
-    let foot = if panel.no_tab {
-        lang.t(
-            "Export needs a free editor tab. The form copy is still open.",
-            "Для экспорта нужна свободная вкладка. Копия не закрыта.",
-            "导出需要空余编辑器标签页。副本仍然打开。",
-        )
+    let foot = if let Some(note) = panel.export_note {
+        match note {
+            ExportNote::TabLimit => lang.t(
+                "Export needs a free editor tab. The form copy is still open.",
+                "Для экспорта нужна свободная вкладка. Копия не закрыта.",
+                "导出需要空余编辑器标签页。副本仍然打开。",
+            ),
+            ExportNote::HtmlCreated => lang.t(
+                "HTML tab ready · Close the designer to view it",
+                "Вкладка HTML готова · Закройте конструктор, чтобы её открыть",
+                "HTML 标签页已创建 · 关闭设计器后可查看",
+            ),
+            ExportNote::HtmlFailed => lang.t(
+                "Could not create the HTML tab. The form copy is still open.",
+                "Не удалось создать вкладку HTML. Копия формы не закрыта.",
+                "无法创建 HTML 标签页。表单副本仍然打开。",
+            ),
+        }
     } else if panel.preview {
         lang.t(
             "Visual preview only · No actions",

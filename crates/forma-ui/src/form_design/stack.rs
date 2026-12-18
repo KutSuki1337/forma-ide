@@ -191,6 +191,9 @@ impl Stack {
     pub(super) fn movement_axis(self, dx: i16, dy: i16) -> i16 {
         self.axes(dx, dy).0
     }
+    pub(super) fn insets(self) -> (u16, u16) {
+        (self.padding, self.gap)
+    }
     pub(super) fn point(self) -> (u16, u16) {
         (self.x, self.y)
     }

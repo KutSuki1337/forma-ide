@@ -1,7 +1,7 @@
 //! A modal editor of a bounded copy, isolated from editor, terminal and disk
 //! actions. An explicit export publishes only an unsaved *new* editor tab.
 use super::*;
-use crate::form_design::{self, Geometry, Panel};
+use crate::form_design::{self, ExportNote, Geometry, Panel};
 
 impl Shell {
     pub(super) fn in_form(&self) -> bool {
@@ -123,8 +123,32 @@ impl Shell {
             self.switched();
         } else {
             // No destructive fallback: keep the complete moved copy on screen.
-            p.no_tab = true;
+            p.export_note = Some(ExportNote::TabLimit);
         }
+    }
+
+    fn form_create_html(&mut self) {
+        let Some(p) = &mut self.form else { return };
+        if !p.supports_html() || p.confirm.is_some() || p.dragging() {
+            return;
+        }
+        let Ok(html) = p.export_html() else {
+            p.export_note = Some(ExportNote::HtmlFailed);
+            return;
+        };
+        let mut next = Model::new();
+        next.insert(&html);
+        if !next.doc.is_dirty() || next.doc.len_bytes() != html.len() as u64 {
+            p.export_note = Some(ExportNote::HtmlFailed);
+            return;
+        }
+        // Unlike JSON export, creating a one-way snapshot must not dismiss
+        // the designer and lose its still-editable copy or history.
+        p.export_note = Some(if self.tabs.add_parked(&self.m, next) {
+            ExportNote::HtmlCreated
+        } else {
+            ExportNote::TabLimit
+        });
     }
 
     pub(super) fn form_command(&mut self, c: Cmd, el: &ActiveEventLoop) {
@@ -154,6 +178,7 @@ impl Shell {
                 Cmd::FormUndo => p.undo(),
                 Cmd::FormRedo => p.redo(),
                 Cmd::FormExport => self.form_export(),
+                Cmd::FormCreateHtml => self.form_create_html(),
                 _ => {}
             }
         }
