@@ -295,6 +295,12 @@ struct Directory {
     dir: Dir,
 }
 
+#[derive(Clone, Copy)]
+enum DirectoryRole {
+    TraversalAncestor,
+    Inspected,
+}
+
 struct Child {
     path: PathBuf,
     meta: Metadata,
@@ -337,11 +343,18 @@ impl Probe {
                 .map_err(|_| Problem::PathUnverified)?,
             path: prefix,
         };
-        for part in parts {
+        while let Some(part) = parts.next() {
             let Component::Normal(name) = part else {
                 return Err(Problem::PathUnverified);
             };
-            at = self.directory(&at, name)?.ok_or(Problem::Changed)?;
+            let role = if parts.peek().is_some() {
+                DirectoryRole::TraversalAncestor
+            } else {
+                DirectoryRole::Inspected
+            };
+            at = self
+                .open_directory(&at, name, role)?
+                .ok_or(Problem::Changed)?;
         }
         // Unrelated changes in ancestors (e.g. /tmp) need not invalidate the
         // toolchain. Root and all metadata below it are checked twice.
@@ -377,6 +390,15 @@ impl Probe {
     }
 
     fn directory(&mut self, parent: &Directory, name: &OsStr) -> Check<Option<Directory>> {
+        self.open_directory(parent, name, DirectoryRole::Inspected)
+    }
+
+    fn open_directory(
+        &mut self,
+        parent: &Directory,
+        name: &OsStr,
+        role: DirectoryRole,
+    ) -> Check<Option<Directory>> {
         let Some(child) = self.child(parent, name)? else {
             return Ok(None);
         };
@@ -388,7 +410,10 @@ impl Probe {
             .open_dir_nofollow(name)
             .map_err(|_| Problem::Changed)?;
         let actual = dir.dir_metadata().map_err(|_| Problem::Changed)?;
-        if !actual.is_dir() || reparse(&actual) || Stamp::new(&actual)? != child.stamp {
+        if !actual.is_dir()
+            || reparse(&actual)
+            || !child.stamp.matches_directory(Stamp::new(&actual)?, role)
+        {
             return Err(Problem::Changed);
         }
         Ok(Some(Directory {
@@ -476,6 +501,21 @@ struct Stamp {
 }
 
 impl Stamp {
+    fn matches_directory(self, opened: Self, role: DirectoryRole) -> bool {
+        // Sibling entries outside the observed toolchain can change an
+        // ancestor's size/mtime/ctime between lookup and no-follow open.
+        // On Unix, prove that the opened directory is still the same device
+        // and inode. Keep full stamps for the selected root and its subtree.
+        #[cfg(unix)]
+        if matches!(role, DirectoryRole::TraversalAncestor) {
+            return self.locator == opened.locator;
+        }
+        // Do not relax equality where locator is a metadata fallback.
+        #[cfg(not(unix))]
+        let _ = role;
+        self == opened
+    }
+
     fn new(meta: &Metadata) -> Check<Self> {
         #[cfg(any(unix, windows))]
         use cap_std::fs::MetadataExt;
@@ -512,6 +552,37 @@ fn reparse(_: &Metadata) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_stable_traversal_ancestor_can_ignore_sibling_entry_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let anchor = temp.path().join("ancestor");
+        fs::create_dir(&anchor).unwrap();
+        fs::create_dir(anchor.join("selected")).unwrap();
+        fs::File::open(&anchor)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(60)),
+            )
+            .unwrap();
+        let parent = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let before = Stamp::new(&parent.symlink_metadata("ancestor").unwrap()).unwrap();
+
+        // Deterministically place an unrelated sibling change between the
+        // initial directory metadata and the capability-relative open.
+        fs::create_dir(anchor.join("unrelated")).unwrap();
+        let opened = parent.open_dir_nofollow("ancestor").unwrap();
+        let after = Stamp::new(&opened.dir_metadata().unwrap()).unwrap();
+        assert_ne!(before.modified, after.modified);
+        assert!(before.matches_directory(after, DirectoryRole::TraversalAncestor));
+        assert!(!before.matches_directory(after, DirectoryRole::Inspected));
+
+        fs::create_dir(temp.path().join("different")).unwrap();
+        let different = parent.open_dir_nofollow("different").unwrap();
+        let different = Stamp::new(&different.dir_metadata().unwrap()).unwrap();
+        assert!(!before.matches_directory(different, DirectoryRole::TraversalAncestor));
+    }
 
     #[test]
     fn refuses_changed_evidence_even_when_present_rows_would_match() {
