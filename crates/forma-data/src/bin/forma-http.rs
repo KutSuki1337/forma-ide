@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
 use forma_data::local_http::{get_local, sse_stream, HttpError, Limits, Media};
-use forma_data::{openapi_fixture, sse_fixture};
+use forma_data::{openapi_fixture, postman_fixture, sse_fixture};
 use std::{
     env,
     io::{self, Write},
     process::ExitCode,
 };
 
-const USAGE: &str="forma-http get http://127.0.0.1:PORT/path [--timeout-ms 1..30000] [--max-bytes 1..2097152] [--json]\nforma-http inspect-sse FIXTURE.sse\nforma-http inspect-openapi DOCUMENT.json\nforma-http stream-sse http://127.0.0.1:PORT/path\n\nOne HTTP/1.1 GET to a numeric loopback address. No redirects, retries, credentials, proxy, history or automatic header display. Ctrl+C cancels the request. Default: 5 s, 256 KiB.\n--json  Show a local JSON preview with common credential fields redacted. Free-form text may still be sensitive.\ninspect-sse  Offline, bounded metadata-only preview of an explicitly selected UTF-8 SSE fixture; no URLs, sockets or payload output.\ninspect-openapi  Offline metadata-only inventory of one local JSON OpenAPI 3.0/3.1 document. No reference resolution, validation or collection import.\nstream-sse  One explicit loopback SSE GET (127.0.0.1 or [::1]) without redirects, reconnects or authentication. Flushes metadata records as events complete; 5 s total and 256 KiB, Ctrl+C cancels.";
+const USAGE: &str="forma-http get http://127.0.0.1:PORT/path [--timeout-ms 1..30000] [--max-bytes 1..2097152] [--json]\nforma-http inspect-sse FIXTURE.sse\nforma-http inspect-openapi DOCUMENT.json\nforma-http inspect-postman COLLECTION.json\nforma-http stream-sse http://127.0.0.1:PORT/path\n\nOne HTTP/1.1 GET to a numeric loopback address. No redirects, retries, credentials, proxy, history or automatic header display. Ctrl+C cancels the request. Default: 5 s, 256 KiB.\n--json  Show a local JSON preview with common credential fields redacted. Free-form text may still be sensitive.\ninspect-sse  Offline, bounded metadata-only preview of an explicitly selected UTF-8 SSE fixture; no URLs, sockets or payload output.\ninspect-openapi  Offline metadata-only inventory of one local JSON OpenAPI 3.0/3.1 document. No reference resolution, validation or collection import.\ninspect-postman  Offline folder, request and method counts from one local Postman Collection v2.1 JSON file. No reference resolution, validation, import or execution.\nstream-sse  One explicit loopback SSE GET (127.0.0.1 or [::1]) without redirects, reconnects or authentication. Flushes metadata records as events complete; 5 s total and 256 KiB, Ctrl+C cancels.";
 
 fn main() -> ExitCode {
     match run() {
@@ -67,6 +67,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         stdout.flush()?;
         return Ok(());
     }
+    if op == "inspect-postman" {
+        let fixture = args
+            .next()
+            .ok_or("expected one Postman Collection JSON file")?;
+        if args.next().is_some() {
+            return Err("expected one Postman Collection JSON file without options".into());
+        }
+        let inspected = postman_fixture::inspect_file(fixture)?;
+        stdout.write_all(&inspected.to_json()?)?;
+        writeln!(stdout)?;
+        stdout.flush()?;
+        return Ok(());
+    }
     if op == "stream-sse" {
         let raw = args
             .next()
@@ -79,7 +92,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return stream_sse(&raw, &mut stdout);
     }
     if op != "get" {
-        return Err("expected get, inspect-sse, inspect-openapi or stream-sse (see --help)".into());
+        return Err("expected get, inspect-sse, inspect-openapi, inspect-postman or stream-sse (see --help)".into());
     }
     let raw = args
         .next()

@@ -2,16 +2,16 @@
 //! or link resolver. Only direct paths and recognized inline method slots are
 //! counted; arbitrary input strings are never included in the report.
 use crate::fixture_input::{self, Fixture};
+use crate::fixture_json;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
 pub const MAX_DOCUMENT_BYTES: usize = 512 * 1024;
-pub const MAX_JSON_DEPTH: usize = 32;
+pub const MAX_JSON_DEPTH: usize = fixture_json::MAX_JSON_DEPTH;
 /// JSON container/leaf values plus object member names, including ignored sections.
-pub const MAX_JSON_NODES: usize = 16_384;
+pub const MAX_JSON_NODES: usize = fixture_json::MAX_JSON_NODES;
 pub const MAX_PATH_ITEMS: usize = 256;
 pub const MAX_OPERATION_SLOTS: usize = 512;
 pub const MAX_REPORT_BYTES: usize = 8 * 1024;
@@ -71,6 +71,18 @@ impl From<fixture_input::Error> for Error {
             fixture_input::Error::InputChanged => Self::InputChanged,
             fixture_input::Error::ReadFailed => Self::ReadFailed,
             fixture_input::Error::TooLarge => Self::DocumentLimit,
+        }
+    }
+}
+
+impl From<fixture_json::Error> for Error {
+    fn from(error: fixture_json::Error) -> Self {
+        match error {
+            fixture_json::Error::InvalidUtf8 => Self::InvalidUtf8,
+            fixture_json::Error::InvalidJson => Self::InvalidJson,
+            fixture_json::Error::DuplicateKey => Self::DuplicateKey,
+            fixture_json::Error::DepthLimit => Self::DepthLimit,
+            fixture_json::Error::NodeLimit => Self::NodeLimit,
         }
     }
 }
@@ -140,9 +152,7 @@ fn inspect(bytes: &[u8]) -> Result<Inspection, Error> {
     if bytes.len() > MAX_DOCUMENT_BYTES {
         return Err(Error::DocumentLimit);
     }
-    let _ = std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?;
-    let literal_ref_keys = preflight_json(bytes)?;
-    let parsed: Value = serde_json::from_slice(bytes).map_err(|_| Error::InvalidJson)?;
+    let (parsed, literal_ref_keys) = fixture_json::parse(bytes)?;
     let doc = parsed.as_object().ok_or(Error::InvalidShape)?;
     let family = version_family(doc.get("openapi").and_then(Value::as_str))?;
     let info = doc
@@ -239,108 +249,15 @@ fn has_reference_field(object: &Map<String, Value>) -> Result<bool, Error> {
     }
 }
 
-/// A structural/token budget pass, not an alternative JSON parser. Actual
-/// token, separator, literal, number, Unicode escape and complete-document
-/// semantics remain serde_json's. This pass detects escaped duplicate member
-/// names before serde_json's object map would collapse them, including in
-/// ignored structures. Counts literal `$ref` keys, even in examples or
-/// extensions; this metric is not a count of semantically valid references.
-fn preflight_json(input: &[u8]) -> Result<usize, Error> {
-    enum Container {
-        Object(BTreeSet<String>),
-        Array,
-    }
-    let mut containers = Vec::new();
-    let mut offset = 0;
-    let mut nodes = 0;
-    let mut refs = 0;
-    while let Some(&byte) = input.get(offset) {
-        if is_json_space(byte) || matches!(byte, b':' | b',') {
-            offset += 1;
-            continue;
-        }
-        match byte {
-            b'{' | b'[' => {
-                if containers.len() == MAX_JSON_DEPTH {
-                    return Err(Error::DepthLimit);
-                }
-                containers.push(if byte == b'{' {
-                    Container::Object(BTreeSet::new())
-                } else {
-                    Container::Array
-                });
-                offset += 1;
-            }
-            b'}' | b']' => {
-                let closed = containers.pop();
-                if !matches!(
-                    (byte, closed),
-                    (b'}', Some(Container::Object(_))) | (b']', Some(Container::Array))
-                ) {
-                    return Err(Error::InvalidJson);
-                }
-                offset += 1;
-                continue;
-            }
-            b'"' => {
-                let end = string_end(input, offset)?;
-                let next = input[end..].iter().copied().find(|&b| !is_json_space(b));
-                if next == Some(b':') {
-                    let Some(Container::Object(seen)) = containers.last_mut() else {
-                        return Err(Error::InvalidJson);
-                    };
-                    let name: String = serde_json::from_slice(&input[offset..end])
-                        .map_err(|_| Error::InvalidJson)?;
-                    refs += usize::from(name == "$ref");
-                    if !seen.insert(name) {
-                        return Err(Error::DuplicateKey);
-                    }
-                }
-                offset = end;
-            }
-            b'n' | b't' | b'f' | b'-' | b'0'..=b'9' => {
-                offset += 1;
-                while input.get(offset).is_some_and(|&b| {
-                    !is_json_space(b)
-                        && !matches!(b, b'{' | b'}' | b'[' | b']' | b'"' | b',' | b':')
-                }) {
-                    offset += 1;
-                }
-            }
-            _ => return Err(Error::InvalidJson),
-        }
-        nodes += 1;
-        if nodes > MAX_JSON_NODES {
-            return Err(Error::NodeLimit);
-        }
-    }
-    if !containers.is_empty() {
-        return Err(Error::InvalidJson);
-    }
-    Ok(refs)
-}
-
-fn string_end(input: &[u8], start: usize) -> Result<usize, Error> {
-    let mut i = start + 1;
-    while let Some(&b) = input.get(i) {
-        match b {
-            b'"' => return Ok(i + 1),
-            // Escape contents (including Unicode/surrogate validity) are
-            // checked by serde_json, not interpreted by this structural pass.
-            b'\\' => i += 2,
-            _ => i += 1,
-        }
-    }
-    Err(Error::InvalidJson)
-}
-
-fn is_json_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\r' | b'\n' | b'\t')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn strict_json_refs(bytes: &[u8]) -> Result<usize, Error> {
+        fixture_json::parse(bytes)
+            .map(|(_, count)| count)
+            .map_err(Error::from)
+    }
 
     #[test]
     fn direct_inline_methods_only_and_reference_omissions_are_separate() {
@@ -426,7 +343,7 @@ mod tests {
         assert_eq!(inspect(br#"{"a":8,}"#), Err(Error::InvalidJson));
         assert_eq!(inspect(b"{\"a\":\"\xff\"}"), Err(Error::InvalidUtf8));
         assert_eq!(
-            preflight_json(
+            strict_json_refs(
                 br#"{"$ref":null,"\"literal\"":"{$ref:stub:}","nested":{"\u0024ref":null}}"#
             ),
             Ok(2)
@@ -436,15 +353,18 @@ mod tests {
     #[test]
     fn depth_nodes_paths_slots_and_bytes_fail_closed_at_the_boundaries() {
         let arrays = |n: usize| format!("{}null{}", "[".repeat(n), "]".repeat(n));
-        assert_eq!(preflight_json(arrays(MAX_JSON_DEPTH).as_bytes()), Ok(0));
+        assert_eq!(strict_json_refs(arrays(MAX_JSON_DEPTH).as_bytes()), Ok(0));
         assert_eq!(
-            preflight_json(arrays(MAX_JSON_DEPTH + 1).as_bytes()),
+            strict_json_refs(arrays(MAX_JSON_DEPTH + 1).as_bytes()),
             Err(Error::DepthLimit)
         );
         let nodes = |count: usize| format!("[{}]", vec!["null"; count].join(","));
-        assert_eq!(preflight_json(nodes(MAX_JSON_NODES - 1).as_bytes()), Ok(0));
         assert_eq!(
-            preflight_json(nodes(MAX_JSON_NODES).as_bytes()),
+            strict_json_refs(nodes(MAX_JSON_NODES - 1).as_bytes()),
+            Ok(0)
+        );
+        assert_eq!(
+            strict_json_refs(nodes(MAX_JSON_NODES).as_bytes()),
             Err(Error::NodeLimit)
         );
         assert_eq!(
