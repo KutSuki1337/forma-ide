@@ -23,10 +23,10 @@ unicode-width = { version = "=0.2.3", default-features = false }
 # match cancellation and a shared work budget, rather than a second parser.
 regex-automata = { version = "=0.4.14", default-features = false, features = ["nfa-pikevm"] }
 
-# Safe SEEK_DATA / SEEK_HOLE on supported kernels; portable fallback uses
-# bounded positional reads. No additional application-level unsafe code.
+# Safe SEEK_DATA / SEEK_HOLE, plus destination-owner checks for the Linux
+# bounded export. No additional application-level unsafe code.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 # Stable NTFS volume/file numbers from a live ordinary file handle. Creation
 # times are not file identities and can be tunneled by Windows on replacement.

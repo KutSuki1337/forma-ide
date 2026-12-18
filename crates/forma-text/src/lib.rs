@@ -9,7 +9,10 @@
 mod encoding;
 mod file_io;
 mod paged;
-pub use paged::{PagedDocument, SparseLineIndex, TextWindow, MAX_WINDOW_BYTES};
+pub use paged::{
+    BoundedExportDurability, BoundedExportPath, BoundedExportReceipt, PagedDocument,
+    SparseLineIndex, StagedByteEdit, TextWindow, MAX_BOUNDED_EXPORT_BYTES, MAX_WINDOW_BYTES,
+};
 mod batch;
 mod rectangle;
 pub use rectangle::{

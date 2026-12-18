@@ -7,9 +7,15 @@
 //! UTF-8 windows are strict. Byte search is exact (binary, not a regex), uses
 //! bounded KMP state, and spans both read buffers and edit boundaries. Known
 //! filesystem holes represent real zero bytes: searches cannot skip a seam.
+mod bounded_export;
 mod index;
+mod staged;
 use crate::{file_io, Encoding, Error};
+pub use bounded_export::{
+    BoundedExportDurability, BoundedExportPath, BoundedExportReceipt, MAX_BOUNDED_EXPORT_BYTES,
+};
 pub use index::SparseLineIndex;
+pub use staged::StagedByteEdit;
 use std::collections::VecDeque;
 #[cfg(not(windows))]
 use std::fs::Metadata;
@@ -636,36 +642,43 @@ impl PagedDocument {
             dst,
             replace,
             self.len_bytes(),
-            |out| {
-                let mut at = 0u64;
-                self.visit_blocks(0..self.len_bytes(), cancel, |event| {
-                    match event {
-                        Block::Zeros(n) => {
-                            at += n;
-                            out.seek(SeekFrom::Start(at))?;
-                        }
-                        Block::Bytes(b) => {
-                            at += b.len() as u64;
-                            // Portable sparse fallback when no kernel extent
-                            // query is available or the source stores zeros.
-                            if b.len() >= 4096 && b.iter().all(|v| *v == 0) {
-                                out.seek(SeekFrom::Start(at))?;
-                            } else {
-                                out.write_all(b)?;
-                            }
-                        }
-                    }
-                    progress(at, self.len_bytes());
-                    Ok(true)
-                })?;
-                out.set_len(self.len_bytes())?;
-                Ok(())
-            },
+            |out| self.stream_to(out, cancel, &mut progress),
             || {
                 check_cancel(cancel)?;
                 self.verify()
             },
         )
+    }
+
+    fn stream_to(
+        &self,
+        out: &mut File,
+        cancel: &AtomicBool,
+        progress: &mut impl FnMut(u64, u64),
+    ) -> Result<(), Error> {
+        let mut at = 0u64;
+        self.visit_blocks(0..self.len_bytes(), cancel, |event| {
+            match event {
+                Block::Zeros(n) => {
+                    at += n;
+                    out.seek(SeekFrom::Start(at))?;
+                }
+                Block::Bytes(b) => {
+                    at += b.len() as u64;
+                    // Portable sparse fallback when no kernel extent
+                    // query is available or the source stores zeros.
+                    if b.len() >= 4096 && b.iter().all(|v| *v == 0) {
+                        out.seek(SeekFrom::Start(at))?;
+                    } else {
+                        out.write_all(b)?;
+                    }
+                }
+            }
+            progress(at, self.len_bytes());
+            Ok(true)
+        })?;
+        out.set_len(self.len_bytes())?;
+        Ok(())
     }
 
     /// Stream to a brand-new name. Never overwrites or rebinds the source;
