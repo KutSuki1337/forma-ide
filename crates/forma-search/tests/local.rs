@@ -86,7 +86,19 @@ fn private_preview_requires_an_unambiguous_absolute_subdirectory() {
     );
     assert!(forma_search::search_absolute_nofollow("relative", "λ").is_err());
     assert!(forma_search::search_absolute_nofollow(root.ancestors().last().unwrap(), "λ").is_err());
-    assert!(forma_search::search_absolute_nofollow(root.join("child/.."), "λ").is_err());
+    // Append raw native segments: PathBuf::join can remove dot segments
+    // from a verbatim Windows base before the validation is even called.
+    let mut explicit_parent = root.as_os_str().to_os_string();
+    for segment in ["child", ".."] {
+        explicit_parent.push(std::path::MAIN_SEPARATOR_STR);
+        explicit_parent.push(segment);
+    }
+    assert_eq!(
+        forma_search::search_absolute_nofollow(std::path::Path::new(&explicit_parent), "λ")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 #[cfg(unix)]

@@ -7,6 +7,7 @@ use cap_std::{
     fs::{Dir, DirEntry, File, OpenOptions},
 };
 use serde::Serialize;
+use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -240,9 +241,18 @@ fn find(dir: &Dir, needle: &str) -> io::Result<Search> {
     Ok(scan.result)
 }
 
+fn private_root_name(component: Component<'_>) -> Option<&OsStr> {
+    match component {
+        // Verbatim paths may retain navigation spellings as normal names.
+        // Never pass these to the directory opener as ordinary child names.
+        Component::Normal(name) if name != "." && name != ".." => Some(name),
+        _ => None,
+    }
+}
+
 /// Private literal mode: take a stable capability to the explicitly selected
 /// absolute local directory. Reject symlinks in the selection itself (including
-/// ancestors), UNC/device paths, a whole filesystem, and ambiguous `..`.
+/// ancestors), UNC/device paths, a whole filesystem, and ambiguous navigation.
 /// No result in this preview grants authority to open a matching file later.
 pub fn search_absolute_nofollow(root: impl AsRef<Path>, needle: &str) -> io::Result<Search> {
     check_literal(needle)?;
@@ -267,7 +277,9 @@ pub fn search_absolute_nofollow(root: impl AsRef<Path>, needle: &str) -> io::Res
             Component::Prefix(_) | Component::RootDir if relative.is_empty() => {
                 anchor.push(component.as_os_str());
             }
-            Component::Normal(name) if relative.len() < MAX_ROOT_COMPONENTS => relative.push(name),
+            part if relative.len() < MAX_ROOT_COMPONENTS => {
+                relative.push(private_root_name(part).ok_or_else(invalid)?);
+            }
             _ => return Err(invalid()),
         }
     }
@@ -304,4 +316,25 @@ pub fn search(root: impl AsRef<Path>, needle: &str) -> io::Result<Search> {
         _ => Dir::open_ambient_dir(root, ambient_authority())?,
     };
     find(&dir, needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_root_rejects_navigation_even_when_it_is_a_normal_component() {
+        for component in [
+            Component::CurDir,
+            Component::ParentDir,
+            Component::Normal(OsStr::new(".")),
+            Component::Normal(OsStr::new("..")),
+        ] {
+            assert!(private_root_name(component).is_none());
+        }
+        for name in ["project", "project.with.dots", "project..backup", "проект"] {
+            let name = OsStr::new(name);
+            assert_eq!(private_root_name(Component::Normal(name)), Some(name));
+        }
+    }
 }
