@@ -151,3 +151,126 @@ fn logical_layout_projects_onto_same_artboard_at_different_scales_and_sizes() {
         }
     }
 }
+
+#[test]
+fn starter_is_canonical_v2_and_designable_without_a_path() {
+    use crate::model::{Cmd, Model};
+
+    let draft = Model::new_form_starter().unwrap();
+    let source = draft.doc.text();
+    assert!(draft.path().is_none() && draft.unsaved());
+    assert!(draft.doc.saved_bytes().unwrap().is_empty());
+    assert_eq!(draft.doc.encoding(), forma_text::Encoding::Utf8);
+    assert!(!draft.doc.has_bom());
+    assert!(draft.can(Cmd::DesignForm));
+    let v: serde_json::Value = serde_json::from_str(&source).unwrap();
+    assert_eq!(v["format"], "forma-native-form");
+    assert_eq!(v["version"], 2);
+    assert_eq!(v["canvas"], serde_json::json!({"width":480,"height":320}));
+
+    let mut panel = Panel::parse(&source).unwrap();
+    assert_eq!(panel.export().unwrap(), source);
+    assert_eq!(panel.nodes().len(), 2);
+    assert_eq!(panel.nodes()[0].text, "Sample label");
+    assert_eq!(panel.nodes()[1].text, "Sample button");
+    assert_eq!(panel.displayed(&panel.nodes()[1]), (172, 60));
+    panel.begin_drag((49., 49.));
+    panel.drag_to((73., 65.));
+    panel.finish_drag();
+    assert_eq!(panel.displayed(&panel.nodes()[1]), (196, 76));
+    assert_ne!(panel.export().unwrap(), source);
+    assert_eq!(draft.doc.text(), source); // the designer edits its isolated copy.
+    panel.undo();
+    assert_eq!(panel.export().unwrap(), source);
+    assert!(panel.supports_html());
+}
+
+#[test]
+fn starter_opt_in_stays_with_its_complete_tab_not_preferences_or_matching_text() {
+    use crate::{
+        model::{Cmd, Model},
+        tabs::Tabs,
+    };
+
+    let mut ordinary = Model::new();
+    let mut tabs = Tabs::new();
+    let original = tabs.active();
+    let template = starter_json().unwrap();
+    ordinary.insert(&template);
+    ordinary.select_to(1, false);
+    ordinary.select_to(10, true);
+    let seeded = Model::new_form_starter().unwrap();
+    ordinary.copy_preferences(&seeded);
+    assert!(!ordinary.can(Cmd::DesignForm)); // exact same bytes, no opt-in.
+    assert!(tabs.add(&mut ordinary, seeded, false));
+    let starter = tabs.active();
+    assert_ne!(starter, original);
+    assert!(ordinary.can(Cmd::DesignForm));
+    ordinary.history(true);
+    assert!(ordinary.doc.text().is_empty() && !ordinary.unsaved());
+    assert!(!ordinary.can(Cmd::DesignForm));
+
+    assert!(tabs.select(&mut ordinary, original));
+    assert!(!ordinary.can(Cmd::DesignForm));
+    assert_eq!(ordinary.doc.text(), template);
+    assert_eq!(ordinary.range(), 1..10);
+    assert!(tabs.select(&mut ordinary, starter));
+    assert!(!ordinary.can(Cmd::DesignForm));
+    ordinary.history(false);
+    assert!(ordinary.can(Cmd::DesignForm));
+    assert_eq!(ordinary.doc.text(), template);
+    assert!(tabs.select(&mut ordinary, original));
+    ordinary.history(true);
+    assert!(ordinary.doc.text().is_empty() && !ordinary.can(Cmd::DesignForm));
+}
+
+#[test]
+fn ordinary_fork_after_undo_and_load_do_not_inherit_the_pathless_opt_in() {
+    use crate::model::{Cmd, Loaded, Model};
+    use forma_text::Document;
+    use std::sync::Arc;
+
+    let template = starter_json().unwrap();
+    let mut fork = Model::new_form_starter().unwrap();
+    fork.history(true);
+    fork.insert(&template); // a new user edit can look identical to the starter.
+    assert_eq!(fork.doc.text(), template);
+    assert!(!fork.can(Cmd::DesignForm));
+    fork.history(true);
+    fork.history(false);
+    assert!(!fork.can(Cmd::DesignForm));
+
+    let mut reloaded = Model::new_form_starter().unwrap();
+    reloaded.load(Loaded {
+        page: None,
+        doc: Document::from_bytes(template.as_bytes()).unwrap(),
+        base: Arc::from(template.as_bytes()),
+        files: Vec::new(),
+        warning: None,
+        journal_ok: false,
+        recovered: false,
+    });
+    assert!(reloaded.path().is_none());
+    assert_eq!(reloaded.doc.text(), template);
+    assert!(!reloaded.can(Cmd::DesignForm));
+}
+
+#[test]
+fn starter_appends_to_menus_without_moving_existing_form_commands() {
+    use crate::model::{Cmd, Menu};
+
+    let view = Menu::View.commands();
+    assert_eq!(view[3], Cmd::DesignForm);
+    assert_eq!(view[4], Cmd::ImportGeneratedHtml);
+    for menu in [Menu::View, Menu::All] {
+        let commands = menu.commands();
+        assert_eq!(commands.last(), Some(&Cmd::NewFormStarter));
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|&&cmd| cmd == Cmd::NewFormStarter)
+                .count(),
+            1
+        );
+    }
+}

@@ -27,6 +27,23 @@ pub(crate) fn supports_path(path: Option<&Path>) -> bool {
         .is_some_and(|name| name.ends_with(".forma-form.json"))
 }
 
+// Build the first document from the same strict v2 codec as ordinary files.
+// A real stack with two inert children is editable without inventing a path
+// or relying on a component library or an external sample file.
+pub(crate) fn starter_json() -> Result<String, Error> {
+    const STARTER: &str = r#"{
+      "format": "forma-native-form", "version": 2,
+      "canvas": {"width":480, "height":320},
+      "stack": {"id":1,"x":48,"y":48,"width":288,"height":132,"direction":"row","padding":12,"gap":8,
+        "children": [
+          {"id":2,"kind":"label","width":104,"height":28,"text":"Sample label"},
+          {"id":3,"kind":"button","width":96,"height":36,"text":"Sample button"}
+        ]
+      }
+    }"#;
+    Panel::parse(STARTER)?.export()
+}
+
 // serde struct visitors can also accept positional sequences. Require an
 // object explicitly at each level, then let its typed visitor reject duplicate,
 // missing and unknown fields. Do not round-trip via a Value/map that loses keys.

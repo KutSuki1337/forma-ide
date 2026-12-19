@@ -27,6 +27,13 @@ use crate::{run, CommandSpec, RunResult};
 #[cfg(unix)]
 pub(super) use paths::prepare_exact_unix_exec;
 
+/// Check a direct absolute local path before later capability-relative I/O.
+/// Refuses symbolic links, reparse points and remote mounts. This is a path
+/// preflight, not a held file or permission to follow a later replacement.
+pub fn direct_local_path(path: &Path) -> io::Result<PathBuf> {
+    paths::LocalPaths::new()?.direct_local(path)
+}
+
 const MAX_DIRECTORIES: usize = 96;
 const MAX_INSTALLED: usize = 48;
 const MAX_CANDIDATES: usize = 192;

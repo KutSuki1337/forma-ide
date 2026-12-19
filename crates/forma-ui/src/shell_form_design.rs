@@ -23,6 +23,36 @@ impl Shell {
         matches!(self.m.overlay, Some(Overlay::FormDesigner))
     }
 
+    pub(super) fn form_new_starter(&mut self) {
+        if self.m.overlay.is_some() || !self.m.can(Cmd::NewFormStarter) {
+            return;
+        }
+        let l = self.m.lang;
+        let Ok(next) = Model::new_form_starter() else {
+            self.m.err(l.t(
+                "Could not create the new Forma form tab",
+                "Не удалось создать вкладку новой формы Forma",
+                "无法新建 Forma 表单标签页",
+            ));
+            return;
+        };
+        // Never reuse a blank original or attach a suggested name as a path.
+        if self.tabs.add(&mut self.m, next, false) {
+            self.switched();
+            self.m.notice = Some((
+                l.t(
+                    "New v2 form · Open Design Forma form in View · Save as .forma-form.json",
+                    "Новая форма v2 · Откройте конструктор в меню «Вид» · Сохраните как .forma-form.json",
+                    "新建 v2 表单 · 从视图打开设计器 · 另存为 .forma-form.json",
+                )
+                .into(),
+                false,
+            ));
+        } else {
+            self.tabs_full();
+        }
+    }
+
     pub(super) fn form_start(&mut self) {
         if self.m.overlay.is_some() || !self.m.can(Cmd::DesignForm) {
             return;

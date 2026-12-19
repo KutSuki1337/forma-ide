@@ -92,6 +92,7 @@ pub enum Cmd {
     ToggleStickyScroll,
     DesignForm,
     ImportGeneratedHtml,
+    NewFormStarter,
     FormMode,
     FormUndo,
     FormRedo,
@@ -226,6 +227,11 @@ impl Cmd {
                 "Import generated HTML…",
                 "Импорт HTML Forma…",
                 "导入 Forma 生成的 HTML…",
+            ),
+            NewFormStarter => l.t(
+                "New Forma form (v2)",
+                "Новая форма Forma (v2)",
+                "新建 Forma 表单（v2）",
             ),
             FormMode => l.t("Preview", "Предпросмотр", "预览"),
             FormUndo => l.t("Undo", "Отменить", "撤销"),
@@ -473,6 +479,7 @@ impl Menu {
                 ZoomReset,
                 Language,
                 Motion,
+                NewFormStarter,
             ],
             Self::All => &[
                 Open,
@@ -520,6 +527,7 @@ impl Menu {
                 ZoomReset,
                 Language,
                 Motion,
+                NewFormStarter,
             ],
         }
     }
@@ -708,6 +716,13 @@ pub fn load_file(path: &Path, recover: bool) -> Result<Loaded, String> {
         recovered,
     })
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormStarter {
+    None,
+    Active,
+    InRedo,
+}
+
 pub struct Model {
     pub block: Option<column::Block>,
     pub extras: Vec<Caret>,
@@ -735,6 +750,9 @@ pub struct Model {
     pub generation: u64,
     pub busy: bool,
     pub preedit: String,
+    // Per-document opt-in for the explicitly created, still-pathless starter.
+    // Tab parking moves it with its Model; copying preferences never does.
+    form_starter: FormStarter,
     undo: Vec<(Selection, Selection)>,
     redo: Vec<(Selection, Selection)>,
     wanted_col: Option<u64>,
@@ -768,12 +786,25 @@ impl Model {
             generation: 0,
             busy: false,
             preedit: String::new(),
+            form_starter: FormStarter::None,
             undo: Vec::new(),
             redo: Vec::new(),
             wanted_col: None,
         }
     }
+    pub(crate) fn new_form_starter() -> Result<Self, crate::form_design::Error> {
+        let json = crate::form_design::starter_json()?;
+        let mut next = Self::new();
+        next.insert(&json);
+        if !next.doc.is_dirty() || next.doc.len_bytes() != json.len() as u64 {
+            return Err(crate::form_design::Error::Wire);
+        }
+        next.form_starter = FormStarter::Active;
+        next.select_to(0, false);
+        Ok(next)
+    }
     pub fn load(&mut self, v: Loaded) {
+        self.form_starter = FormStarter::None;
         self.block = None;
         self.extras.clear();
         self.page = v.page;
@@ -924,6 +955,12 @@ impl Model {
         self.notice = Some((msg.to_string(), true));
     }
     fn edited(&mut self, top_source: u64) {
+        // If a starter was undone back to its original blank tab, any branch
+        // that creates ordinary content retires that opt-in. The real Redo
+        // path can restore it only when this was still its retained seed.
+        if self.form_starter == FormStarter::InRedo {
+            self.form_starter = FormStarter::None;
+        }
         self.block = None;
         self.generation += 1;
         self.folds.observe(self.fold_revision());
@@ -1028,8 +1065,20 @@ impl Model {
             return;
         }
         let top_source = self.source_at_top();
+        let redo_starter = !undo
+            && self.form_starter == FormStarter::InRedo
+            && self.doc.path().is_none()
+            && self.doc.len_bytes() == 0
+            && !self.doc.is_dirty();
         if undo && self.doc.undo() {
             self.edited(top_source);
+            if self.form_starter == FormStarter::Active
+                && self.doc.path().is_none()
+                && self.doc.len_bytes() == 0
+                && !self.doc.is_dirty()
+            {
+                self.form_starter = FormStarter::InRedo;
+            }
             if let Some((b, a)) = self.undo.pop() {
                 self.set_selection(&b);
                 self.redo.push((b, a));
@@ -1038,6 +1087,9 @@ impl Model {
             }
         } else if !undo && self.doc.redo() {
             self.edited(top_source);
+            if redo_starter && self.doc.len_bytes() != 0 {
+                self.form_starter = FormStarter::Active;
+            }
             if let Some((b, a)) = self.redo.pop() {
                 self.set_selection(&a);
                 self.undo.push((b, a));
@@ -1224,9 +1276,14 @@ impl Model {
             Cmd::DesignForm => {
                 !self.busy
                     && self.page.is_none()
-                    && crate::form_design::supports_path(self.doc.path())
+                    && match self.doc.path() {
+                        Some(path) => crate::form_design::supports_path(Some(path)),
+                        None => {
+                            self.form_starter == FormStarter::Active && self.doc.len_bytes() != 0
+                        }
+                    }
             }
-            Cmd::ImportGeneratedHtml => !self.busy && self.page.is_none(),
+            Cmd::NewFormStarter | Cmd::ImportGeneratedHtml => !self.busy && self.page.is_none(),
             Cmd::MinimapFocus => self.show_minimap() && !self.busy,
             Cmd::ColumnGrid => self.page.is_none() && !self.busy,
             Cmd::ColumnPad => self.block.is_some(),
