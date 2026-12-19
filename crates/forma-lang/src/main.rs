@@ -2,8 +2,8 @@
 //! snapshot on stdin; never runs a compiler, interpreter, import or macro.
 #![forbid(unsafe_code)]
 use forma_lang::{
-    analyze, detect, folds::folds, highlight::highlight, python_local_definition, Language,
-    LANGUAGES, MAX_SOURCE_BYTES,
+    analyze, detect, folds::folds, highlight::highlight, python_local_definition,
+    rust_local_definition, Language, LANGUAGES, MAX_SOURCE_BYTES,
 };
 use forma_text::{Document, PagedDocument};
 use serde::Serialize;
@@ -18,7 +18,7 @@ use std::{
 };
 
 const COORDS: &str = "normalized-utf8-bytes;half-open;one-based-lines-and-scalar-columns";
-const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python|javascript|typescript|c|cpp | folds-stdin rust|python | definition-stdin python OFFSET";
+const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python|javascript|typescript|c|cpp | folds-stdin rust|python | definition-stdin python|rust OFFSET";
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     serde_json::to_writer(&mut out, value)?;
@@ -52,9 +52,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     let cancel = AtomicBool::new(false);
     if let [cmd, language, offset] = args.as_slice() {
         if cmd == "definition-stdin" {
-            if language != "python" {
-                return Err("only Python local definitions are supported".into());
-            }
+            let local_definition = if language == "python" {
+                python_local_definition
+            } else if language == "rust" {
+                rust_local_definition
+            } else {
+                return Err("only Python and explicit Rust local bindings are supported".into());
+            };
             let offset = offset
                 .to_str()
                 .filter(|s| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
@@ -62,7 +66,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .filter(|offset| *offset <= MAX_SOURCE_BYTES as u32)
                 .ok_or("offset must be a decimal byte within the bounded snapshot")?;
             let raw = read_snapshot()?;
-            return emit(&python_local_definition(
+            return emit(&local_definition(
                 std::str::from_utf8(&raw)?,
                 offset,
                 &cancel,

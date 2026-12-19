@@ -16,6 +16,7 @@ use crate::definition;
 use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
 use crate::folding::{SourcePosition, Status as FoldStatus};
 use crate::highlights::{self, Hub};
+use crate::lexical::Language as SourceLanguage;
 use crate::minimap;
 use crate::project_find;
 use crate::regex_find::{Direction as RxDirection, Finder as RxFinder};
@@ -1032,37 +1033,51 @@ impl Shell {
             self.definition.observe(key);
         }
     }
-    fn jump_to_definition(&mut self) {
+    fn jump_to_definition(&mut self, language: SourceLanguage) {
         if !self.definition_editor_active() {
             return;
         }
         if self.m.doc.len_bytes() > crate::lexical::MAX_INPUT_BYTES as u64 {
-            self.m.notice = Some((
-                self.m
-                    .lang
-                    .t(
-                        "Python local definition supports files up to 1 MiB",
-                        "Переход к определению Python доступен в файлах до 1 МиБ",
-                        "Python 本地定义支持最大 1 MiB 的文件",
-                    )
-                    .into(),
-                false,
-            ));
-        } else if let Some(key) = self.definition_key() {
+            let note = if language == SourceLanguage::Rust {
+                self.m.lang.t(
+                    "Rust local binding supports files up to 1 MiB",
+                    "Переход к локальной привязке Rust доступен в файлах до 1 МиБ",
+                    "Rust 本地绑定支持最大 1 MiB 的文件",
+                )
+            } else {
+                self.m.lang.t(
+                    "Python local definition supports files up to 1 MiB",
+                    "Переход к определению Python доступен в файлах до 1 МиБ",
+                    "Python 本地定义支持最大 1 MiB 的文件",
+                )
+            };
+            self.m.notice = Some((note.into(), false));
+        } else if let Some(key) = self
+            .definition_key()
+            .filter(|key| key.language() == language)
+        {
             self.m.notice = None;
             if !self.definition.start(key, self.m.doc.clone()) {
-                self.accept_definition_outcome(definition::Outcome::Unavailable);
+                self.accept_definition_outcome(language, definition::Outcome::Unavailable);
             }
         }
     }
-    fn accept_definition_outcome(&mut self, outcome: definition::Outcome) {
+    fn accept_definition_outcome(
+        &mut self,
+        language: SourceLanguage,
+        outcome: definition::Outcome,
+    ) {
         match outcome {
             definition::Outcome::Jump(range) => {
                 self.m.notice = None;
                 self.frame = None;
                 self.select_source_name(range);
             }
-            other => self.m.notice = other.note(self.m.lang).map(|note| (note.into(), false)),
+            other => {
+                self.m.notice = other
+                    .note(self.m.lang, language)
+                    .map(|note| (note.into(), false))
+            }
         }
         self.notify();
     }
@@ -1296,7 +1311,8 @@ impl Shell {
                 self.prompt(Prompt::Symbols);
                 self.picker.open(self.tabs.active(), &self.m);
             }
-            LocalDefinition => self.jump_to_definition(),
+            LocalDefinition => self.jump_to_definition(SourceLanguage::Python),
+            RustLocalDefinition => self.jump_to_definition(SourceLanguage::Rust),
             SymbolRow(i) => self.pick(i),
             ProjectFind => self.project_prompt(),
             ProjectRow(index) => {
@@ -2040,7 +2056,18 @@ impl Shell {
         if self.m.overlay.is_none() {
             if self.mods.is_empty() && k == Key::Named(NamedKey::F12) {
                 if !e.repeat {
-                    self.command(Cmd::LocalDefinition, el);
+                    let action = if self
+                        .m
+                        .doc
+                        .path()
+                        .and_then(SourceLanguage::for_structure_path)
+                        == Some(SourceLanguage::Rust)
+                    {
+                        Cmd::RustLocalDefinition
+                    } else {
+                        Cmd::LocalDefinition
+                    };
+                    self.command(action, el);
                 }
                 return;
             }
@@ -2785,8 +2812,8 @@ impl ApplicationHandler<Complete> for Shell {
             }
             Complete::Definition(reply) => {
                 let active = self.definition_key();
-                if let Some(outcome) = self.definition.accept(active, reply) {
-                    self.accept_definition_outcome(outcome);
+                if let Some((language, outcome)) = self.definition.accept(active, reply) {
+                    self.accept_definition_outcome(language, outcome);
                 }
                 return;
             }

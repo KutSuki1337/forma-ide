@@ -79,6 +79,7 @@ pub enum Cmd {
     FoldRow(u64),
     Symbols,
     LocalDefinition,
+    RustLocalDefinition,
     SymbolRow(usize),
     New,
     Open,
@@ -292,6 +293,11 @@ impl Cmd {
                 "К локальному определению Python",
                 "跳转到 Python 本地定义",
             ),
+            RustLocalDefinition => l.t(
+                "Go to explicit Rust local binding",
+                "К явной локальной привязке Rust",
+                "跳转到 Rust 显式本地绑定",
+            ),
             Fold => l.t(
                 "Fold from current line",
                 "Свернуть с текущей строки",
@@ -365,7 +371,7 @@ impl Cmd {
             (Unfold, false) => "Ctrl+Shift+]",
             (Symbols, true) => "⇧ ⌘ O",
             (Symbols, false) => "Ctrl+Shift+O",
-            (LocalDefinition, _) => "F12",
+            (LocalDefinition | RustLocalDefinition, _) => "F12",
             (ProjectFind, true) => "⇧ ⌘ F",
             (ProjectFind, false) => "Ctrl+Shift+F",
             (DatabaseOpen, true) => "⇧ ⌘ D",
@@ -463,6 +469,7 @@ impl Menu {
                 ColumnGrid,
                 ColumnPad,
                 ProjectFind,
+                RustLocalDefinition,
             ],
             Self::View => &[
                 Sidebar,
@@ -528,6 +535,7 @@ impl Menu {
                 Language,
                 Motion,
                 NewFormStarter,
+                RustLocalDefinition,
             ],
         }
     }
@@ -1287,14 +1295,18 @@ impl Model {
             Cmd::MinimapFocus => self.show_minimap() && !self.busy,
             Cmd::ColumnGrid => self.page.is_none() && !self.busy,
             Cmd::ColumnPad => self.block.is_some(),
-            Cmd::LocalDefinition => {
+            Cmd::LocalDefinition | Cmd::RustLocalDefinition => {
                 !self.busy
                     && self.page.is_none()
                     && self.preedit.is_empty()
                     && self.block.is_none()
                     && self.extras.is_empty()
                     && self.doc.path().and_then(Language::for_structure_path)
-                        == Some(Language::Python)
+                        == Some(if c == Cmd::LocalDefinition {
+                            Language::Python
+                        } else {
+                            Language::Rust
+                        })
             }
             Cmd::Fold | Cmd::Unfold | Cmd::FoldRow(_) if self.block.is_some() => false,
             Cmd::KeepCaret => !self.extras.is_empty(),

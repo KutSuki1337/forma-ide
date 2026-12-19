@@ -1,7 +1,50 @@
 use crate::{active, Error, Indexer, Kind, MAX_DEPTH, MAX_NAME, MAX_TOKENS};
 use proc_macro2::{Span, TokenStream, TokenTree};
-use std::str::FromStr;
+use std::{str::FromStr, sync::atomic::AtomicBool};
 use syn::{spanned::Spanned, visit::Visit, Fields, Ident, ImplItem, Item, TraitItem};
+
+pub(super) mod local_definition;
+
+fn parse_tokens(tokens: TokenStream, cancel: &AtomicBool) -> Result<syn::Result<syn::File>, Error> {
+    preflight(tokens.clone(), &mut 0, 0, cancel)?;
+    Ok(syn::parse2(tokens))
+}
+
+fn preflight(
+    t: TokenStream,
+    n: &mut usize,
+    depth: usize,
+    cancel: &AtomicBool,
+) -> Result<(), Error> {
+    if depth > MAX_DEPTH {
+        return Err(Error::Limit("превышена глубина вложения токенов Rust"));
+    }
+    let mut segment = 0usize;
+    for tt in t {
+        // Flat operator/type chains can nest the AST without delimiters.
+        // Limit each segment independently of aggregate token count.
+        segment += 1;
+        if segment > 384 {
+            return Err(Error::Limit("слишком сложное выражение Rust"));
+        }
+        if matches!(&tt,TokenTree::Punct(p) if matches!(p.as_char(),';' | ','))
+            || matches!(&tt,TokenTree::Group(g) if g.delimiter()==proc_macro2::Delimiter::Brace)
+        {
+            segment = 0;
+        }
+        *n += 1;
+        if *n > MAX_TOKENS {
+            return Err(Error::Limit("слишком много токенов Rust"));
+        }
+        if (*n).is_multiple_of(256) {
+            active(cancel)?;
+        }
+        if let TokenTree::Group(g) = tt {
+            preflight(g.stream(), n, depth + 1, cancel)?;
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn analyze(out: &mut Indexer<'_>) -> Result<(), Error> {
     // Match syn's shebang convention without shifting any later byte positions.
@@ -17,43 +60,7 @@ pub(super) fn analyze(out: &mut Indexer<'_>) -> Result<(), Error> {
         Ok(v) => v,
         Err(e) => return out.diagnose("RS-SYNTAX", &e.to_string(), e.span().byte_range()),
     };
-    fn preflight(
-        t: TokenStream,
-        n: &mut usize,
-        depth: usize,
-        out: &Indexer<'_>,
-    ) -> Result<(), Error> {
-        if depth > MAX_DEPTH {
-            return Err(Error::Limit("превышена глубина вложения токенов Rust"));
-        }
-        let mut segment = 0usize;
-        for tt in t {
-            // Flat operator/type chains can nest the AST without delimiters.
-            // Limit each segment independently of aggregate token count.
-            segment += 1;
-            if segment > 384 {
-                return Err(Error::Limit("слишком сложное выражение Rust"));
-            }
-            if matches!(&tt,TokenTree::Punct(p) if matches!(p.as_char(),';' | ','))
-                || matches!(&tt,TokenTree::Group(g) if g.delimiter()==proc_macro2::Delimiter::Brace)
-            {
-                segment = 0;
-            }
-            *n += 1;
-            if *n > MAX_TOKENS {
-                return Err(Error::Limit("слишком много токенов Rust"));
-            }
-            if (*n).is_multiple_of(256) {
-                active(out.cancel)?;
-            }
-            if let TokenTree::Group(g) = tt {
-                preflight(g.stream(), n, depth + 1, out)?;
-            }
-        }
-        Ok(())
-    }
-    preflight(tokens.clone(), &mut 0, 0, out)?;
-    let file = match syn::parse2::<syn::File>(tokens) {
+    let file = match parse_tokens(tokens, out.cancel)? {
         Ok(v) => v,
         Err(e) => {
             for one in e.into_iter().take(16) {

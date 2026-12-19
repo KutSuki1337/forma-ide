@@ -9,6 +9,7 @@ pub use python::local_definition::{
     python_local_definition, BindingKind, DefinitionError, DefinitionRange, DefinitionReply,
     DefinitionResult, NoDefinition,
 };
+pub use rust::local_definition::rust_local_definition;
 use serde::Serialize;
 use std::{
     fmt,

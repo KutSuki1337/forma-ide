@@ -98,7 +98,8 @@ fn response(
     current: impl Fn() -> bool,
 ) -> Option<(String, Vec<u8>)> {
     if (!matches!(mode, Query::Highlight) && !language.supports_structure())
-        || (matches!(mode, Query::Definition(_)) && language != Language::Python)
+        || (matches!(mode, Query::Definition(_))
+            && !matches!(language, Language::Python | Language::Rust))
     {
         return None;
     }
@@ -174,20 +175,18 @@ pub(super) fn analyze_symbols(
 }
 pub(super) fn local_definition(
     doc: &Document,
+    language: Language,
     at: u32,
     current: &impl Fn() -> bool,
 ) -> Option<(String, Vec<u8>)> {
-    if !current() || u64::from(at) > doc.len_bytes() {
+    if !current()
+        || u64::from(at) > doc.len_bytes()
+        || doc.path().and_then(Language::for_structure_path) != Some(language)
+    {
         return None;
     }
     let worker = Sidecar::Language.installed()?;
-    response(
-        Query::Definition(at),
-        doc,
-        Language::Python,
-        &worker,
-        current,
-    )
+    response(Query::Definition(at), doc, language, &worker, current)
 }
 pub(super) fn analyze_folds(
     doc: &Document,
@@ -387,10 +386,9 @@ impl Drop for Hub {
 mod tests {
     use super::*;
     #[test]
-    fn definition_transport_refuses_every_non_python_language_before_work() {
+    fn definition_transport_refuses_other_languages_before_work() {
         let doc = Document::from_bytes(b"def f(x): return x").unwrap();
         for language in [
-            Language::Rust,
             Language::JavaScript,
             Language::TypeScript,
             Language::C,

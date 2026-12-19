@@ -529,7 +529,11 @@ fn definition_stdin_refuses_untrusted_offsets_languages_encodings_and_inputs_wit
         &["definition-stdin", "python", "1048577"],
         &["definition-stdin", "python", "0x0"],
         &["definition-stdin", "python", "0", "looks_like_input.py"],
-        &["definition-stdin", "rust", "0"],
+        &["definition-stdin", "rust", "looks_like_input.py"],
+        &["definition-stdin", "rust", "0", "looks_like_input.py"],
+        &["definition-stdin", "rust", "+3"],
+        &["definition-stdin", "rust", "1048577"],
+        &["definition-stdin", "javascript", "0"],
         &["definition-stdin", "cpp", "0"],
     ] {
         let o = cmd().current_dir(&dir.0).args(args).output().unwrap();

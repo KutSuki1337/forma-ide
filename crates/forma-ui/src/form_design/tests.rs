@@ -262,9 +262,12 @@ fn starter_appends_to_menus_without_moving_existing_form_commands() {
     let view = Menu::View.commands();
     assert_eq!(view[3], Cmd::DesignForm);
     assert_eq!(view[4], Cmd::ImportGeneratedHtml);
+    assert_eq!(view.last(), Some(&Cmd::NewFormStarter));
+    assert!(Menu::All
+        .commands()
+        .ends_with(&[Cmd::NewFormStarter, Cmd::RustLocalDefinition]));
     for menu in [Menu::View, Menu::All] {
         let commands = menu.commands();
-        assert_eq!(commands.last(), Some(&Cmd::NewFormStarter));
         assert_eq!(
             commands
                 .iter()

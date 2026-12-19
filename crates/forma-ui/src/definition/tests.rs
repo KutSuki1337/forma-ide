@@ -16,6 +16,7 @@ fn key(text: &str, cursor: u32, anchor: u32) -> Key {
         bytes: text.len() as u32,
         cursor,
         anchor,
+        language: Language::Python,
     }
 }
 fn raw(frame: &Value) -> Vec<u8> {
@@ -24,7 +25,7 @@ fn raw(frame: &Value) -> Vec<u8> {
 fn snapshot(text: &str, key: Key, name: &str, binding: &str) -> Value {
     let (definition, reference) = index(text, name);
     json!({
-        "schema_version": 1, "language": "python", "coordinate_system": COORDS,
+        "schema_version": 1, "language": key.language.arg(), "coordinate_system": COORDS,
         "source_bytes": text.len(), "query_byte": key.query(),
         "result": {
             "status":"found", "binding": binding,
@@ -180,7 +181,7 @@ fn ignores_old_or_replayed_reply_and_only_consumes_the_latest_live_request() {
     assert!(jobs.pending());
     assert_eq!(
         jobs.accept(Some(k), reply(current)),
-        Some(Outcome::Jump(4..8))
+        Some((Language::Python, Outcome::Jump(4..8)))
     );
     assert!(jobs.accept(Some(k), reply(current)).is_none());
     assert!(!jobs.pending());
@@ -220,20 +221,30 @@ fn movement_edit_selection_tab_away_and_back_and_focus_loss_retire_request() {
 }
 
 #[test]
-fn model_schedules_only_python_normal_buffers_with_single_editor_selection() {
+fn model_schedules_only_rust_or_python_normal_buffers_with_single_editor_selection() {
     let dir = tempfile::tempdir().unwrap();
     let mut m = Model::new();
-    for (name, active) in [
-        ("fixture.PY", true),
-        ("fixture.pyi", true),
-        ("fixture.rs", false),
-        ("fixture.cpp", false),
-        ("fixture.txt", false),
+    for (name, language) in [
+        ("fixture.PY", Some(Language::Python)),
+        ("fixture.pyi", Some(Language::Python)),
+        ("fixture.rs", Some(Language::Rust)),
+        ("fixture.RS", Some(Language::Rust)),
+        ("fixture.cpp", None),
+        ("fixture.ts", None),
+        ("fixture.txt", None),
     ] {
         let p = dir.path().join(name);
         std::fs::write(&p, TEXT).unwrap();
         m.doc = Document::open(&p).unwrap();
-        assert_eq!(Key::model(1, &m).is_some(), active, "{name}");
+        assert_eq!(Key::model(1, &m).map(Key::language), language, "{name}");
+        assert_eq!(
+            m.can(Cmd::LocalDefinition),
+            language == Some(Language::Python)
+        );
+        assert_eq!(
+            m.can(Cmd::RustLocalDefinition),
+            language == Some(Language::Rust)
+        );
     }
     let p = dir.path().join("fixture.py");
     std::fs::write(&p, TEXT).unwrap();
@@ -251,4 +262,147 @@ fn model_schedules_only_python_normal_buffers_with_single_editor_selection() {
     std::fs::write(&p, vec![b' '; MAX_INPUT_BYTES + 1]).unwrap();
     m.doc = Document::open(&p).unwrap();
     assert!(Key::model(1, &m).is_none());
+}
+
+const RUST: &str =
+    "// Ж猫🙂\npub fn use_it(mut item: i32) -> i32 {\n    let _mark = \"雪🙂\";\n    item + 1\n}\n";
+
+fn rust_key(text: &str, cursor: u32, anchor: u32) -> Key {
+    Key {
+        language: Language::Rust,
+        ..key(text, cursor, anchor)
+    }
+}
+fn rust_frame(text: &str, key: Key) -> Value {
+    let mut value = snapshot(text, key, "item", "parameter");
+    value["result"]["scope"] = json!({
+        "start":text.find("fn ").unwrap(), "end":text.rfind('}').unwrap()+1
+    });
+    value
+}
+
+#[test]
+fn rust_wire_accepts_only_full_use_selection_and_exposes_a_valid_earlier_explicit_binding() {
+    let disk = RUST.replacen('\n', "\r\n", 1).replace("1\n", "1\r");
+    let mut utf16 = vec![254, 255];
+    for unit in disk.encode_utf16() {
+        utf16.extend(unit.to_be_bytes());
+    }
+    let doc = Document::from_bytes(&utf16).unwrap();
+    let text = doc.text();
+    assert_eq!(RUST, text);
+    let (_, at) = index(&text, "item");
+    for (cursor, anchor) in [(at + 2, at + 2), (at, at + 4), (at + 4, at)] {
+        let k = rust_key(&text, cursor, anchor);
+        assert_jump(&text, k, &rust_frame(&text, k), "item");
+    }
+    let partial = rust_key(&text, at, at + 3);
+    assert_eq!(
+        read(partial, &text, &raw(&rust_frame(&text, partial))),
+        Some(Outcome::Refused(Reason::NotAReference))
+    );
+    let after_use = rust_key(&text, at + 4, at + 4);
+    assert!(read(after_use, &text, &raw(&rust_frame(&text, after_use))).is_none());
+    assert_eq!(doc.to_bytes().unwrap(), utf16);
+
+    let cmp = "fn f(mut item: i32) -> bool { item!=0 }";
+    let (_, at) = index(cmp, "item");
+    let k = rust_key(cmp, at, at);
+    assert_jump(cmp, k, &rust_frame(cmp, k), "item");
+}
+
+#[test]
+fn rust_wire_mismatches_and_wrong_destination_spans_fail_closed() {
+    let (_, at) = index(RUST, "item");
+    let k = rust_key(RUST, at + 1, at + 1);
+    let good = rust_frame(RUST, k);
+    for (field, invalid) in [
+        ("/language", json!("python")),
+        ("/source_bytes", json!(RUST.len() - 1)),
+        ("/result/scope/start", json!(RUST.find("pub").unwrap())),
+        ("/result/scope/end", json!(RUST.len())),
+        (
+            "/result/definition/start",
+            json!(RUST.find('猫').unwrap() + 1),
+        ),
+        ("/result/definition/end", json!(at + 4)),
+        ("/result/reference/start", json!(at + 1)),
+        ("/result/reference/end", json!(at + 3)),
+    ] {
+        let mut frame = good.clone();
+        *frame.pointer_mut(field).unwrap() = invalid;
+        assert!(read(k, RUST, &raw(&frame)).is_none(), "{field}");
+    }
+    for text in [
+        "fn f(    item: i32) -> i32 { item }",
+        "fn f(mut item: i32) -> i32 { r#item }",
+        "fn f(mut item: i32) -> i32 { item::thing }",
+        "fn f(mut item: i32) -> i32 { obj.item }",
+        "fn f(mut item: i32) -> i32 { item!() }",
+        "notfn f(mut item: i32) -> i32 { item }",
+    ] {
+        // Construct ordinary invalid/unmatched frames, not a second parser.
+        let (_, at) = index(text, "item");
+        let k = rust_key(text, at, at);
+        assert!(
+            read(k, text, &raw(&rust_frame(text, k))).is_none(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn rust_generation_and_mode_changes_retire_same_byte_or_away_and_back_replies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("focus.rs");
+    std::fs::write(&path, RUST).unwrap();
+    let mut model = Model::new();
+    model.doc = Document::open(&path).unwrap();
+    let (a, b) = index(RUST, "item");
+    model.select_to(u64::from(b + 4), false);
+    model.select_to(u64::from(b), true);
+    let old = Key::model(1, &model).unwrap();
+    let mut jobs = Jobs::new(|_| panic!("this gate test starts no process"));
+    let pending = arm(&mut jobs, old);
+    let frame = rust_frame(RUST, old);
+    let outcome = read(old, RUST, &raw(&frame)).unwrap();
+    assert_eq!(outcome, Outcome::Jump(u64::from(a)..u64::from(a + 4)));
+    // A real same-size edit, then the original selection and caret. Length
+    // and position cannot stand in for the captured document generation.
+    model.insert("used");
+    model.select_to(u64::from(b + 4), false);
+    model.select_to(u64::from(b), true);
+    let edited = Key::model(1, &model).unwrap();
+    assert_ne!(old.generation, edited.generation);
+    assert_eq!(
+        old,
+        Key {
+            generation: old.generation,
+            ..edited
+        }
+    );
+    assert!(jobs
+        .accept(
+            Some(edited),
+            Reply {
+                ticket: pending,
+                outcome
+            }
+        )
+        .is_none());
+    // Restoring an identical source spelling or switching away and back
+    // does not revive an earlier serial.
+    let pending = arm(&mut jobs, edited);
+    jobs.observe(Some(Key {
+        language: Language::Python,
+        ..edited
+    }));
+    jobs.observe(Some(edited));
+    assert!(jobs.accept(Some(edited), reply(pending)).is_none());
+    let pending = arm(&mut jobs, edited);
+    assert_eq!(
+        jobs.accept(Some(edited), reply(pending)),
+        Some((Language::Rust, Outcome::Jump(4..8)))
+    );
+    assert!(jobs.accept(Some(edited), reply(pending)).is_none());
 }

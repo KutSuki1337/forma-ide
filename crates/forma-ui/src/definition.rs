@@ -1,8 +1,8 @@
-//! An explicit local-definition request against one immutable Python snapshot.
+//! An explicit local-definition request against one immutable text snapshot.
 //! Structural analysis stays in the already-installed language worker.
 use crate::{
     highlights,
-    lexical::MAX_INPUT_BYTES,
+    lexical::{Language, MAX_INPUT_BYTES},
     model::{Cmd, Lang, Model},
     tabs::TabId,
 };
@@ -27,14 +27,18 @@ pub(super) struct Key {
     cursor: u32,
     anchor: u32,
     bytes: u32,
+    language: Language,
 }
 impl Key {
     pub fn model(tab: TabId, m: &Model) -> Option<Self> {
         let bytes = m.doc.len_bytes();
-        if !m.can(Cmd::LocalDefinition)
-            || bytes > MAX_INPUT_BYTES as u64
-            || m.cursor > bytes
-            || m.anchor > bytes
+        let language = m.doc.path().and_then(Language::for_structure_path)?;
+        let command = match language {
+            Language::Python => Cmd::LocalDefinition,
+            Language::Rust => Cmd::RustLocalDefinition,
+            _ => return None,
+        };
+        if !m.can(command) || bytes > MAX_INPUT_BYTES as u64 || m.cursor > bytes || m.anchor > bytes
         {
             return None;
         }
@@ -44,7 +48,12 @@ impl Key {
             cursor: m.cursor as u32,
             anchor: m.anchor as u32,
             bytes: bytes as u32,
+            language,
         })
+    }
+
+    pub fn language(self) -> Language {
+        self.language
     }
 
     fn query(self) -> u32 {
@@ -121,6 +130,33 @@ impl Span {
         }
         Some(id)
     }
+
+    fn rust_identifier(self, source: &str) -> Option<&str> {
+        let name = self.whole_identifier(source)?;
+        let head = source[..self.start as usize].trim_end();
+        let tail = source[self.end as usize..].trim_start();
+        if !matches!(name.as_bytes()[0], b'a'..=b'z' | b'_')
+            || matches!(name, "_" | "gen" | "self" | "super" | "crate")
+            || head.ends_with(['#', '.', ':'])
+            || tail.starts_with("::")
+            || (tail.starts_with('!') && !tail.starts_with("!="))
+        {
+            return None;
+        }
+        Some(name)
+    }
+
+    fn has_explicit_mut(self, source: &str) -> bool {
+        let head = &source[..self.start as usize];
+        let before = head.trim_end_matches([' ', '\t', '\n']);
+        before.len() < head.len()
+            && before.strip_suffix("mut").is_some_and(|prefix| {
+                !prefix
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c == '#' || unicode_ident::is_xid_continue(c))
+            })
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -169,7 +205,45 @@ pub(super) enum Outcome {
     Unavailable,
 }
 impl Outcome {
-    pub fn note(&self, l: Lang) -> Option<&'static str> {
+    pub fn note(&self, l: Lang, language: Language) -> Option<&'static str> {
+        if language == Language::Rust {
+            return Some(match self {
+                Self::Jump(_) => return None,
+                Self::Refused(Reason::NotAReference) => l.t(
+                    "Place the caret in a Rust name use or select the whole name",
+                    "Поставьте курсор внутри используемого имени Rust или выделите имя целиком",
+                    "将光标置于 Rust 名称的使用处，或选中整个名称",
+                ),
+                Self::Refused(Reason::NoLocalBinding | Reason::BeforeBinding) => l.t(
+                    "No earlier explicit mut binding for this name",
+                    "Нет предшествующей явной mut-привязки с этим именем",
+                    "未找到同名的较早显式 mut 绑定",
+                ),
+                Self::Refused(Reason::AmbiguousBinding) => l.t(
+                    "More than one Rust binding for this name",
+                    "В Rust найдено несколько привязок с этим именем",
+                    "此名称有多个 Rust 绑定",
+                ),
+                Self::Refused(Reason::UnsupportedScope) => l.t(
+                    "Only explicit mut bindings in simple top-level Rust functions are supported",
+                    "Поддерживаются только явные mut-привязки в простых функциях верхнего уровня Rust",
+                    "仅支持简单 Rust 顶层函数中的显式 mut 绑定",
+                ),
+                Self::Refused(Reason::ParseError) => l.t(
+                    "Fix the Rust syntax before jumping to a local binding",
+                    "Исправьте синтаксис Rust перед переходом к локальной привязке",
+                    "跳转到本地绑定前，请修正 Rust 语法",
+                ),
+                Self::Unavailable => l.t(
+                    "Explicit Rust local binding unavailable",
+                    "Переход к явной локальной привязке Rust недоступен",
+                    "Rust 显式本地绑定不可用",
+                ),
+            });
+        }
+        if language != Language::Python {
+            return None;
+        }
         Some(match self {
             Self::Jump(_) => return None,
             Self::Refused(Reason::NotAReference) => l.t(
@@ -219,7 +293,7 @@ fn read(key: Key, normalized: &str, data: &[u8]) -> Option<Outcome> {
     }
     let wire: Frame<'_> = serde_json::from_slice(data).ok()?;
     if wire.schema_version != 1
-        || wire.language != "python"
+        || wire.language != key.language.arg()
         || wire.coordinate_system != COORDS
         || wire.source_bytes != key.bytes
         || wire.query_byte != key.query()
@@ -236,6 +310,8 @@ fn read(key: Key, normalized: &str, data: &[u8]) -> Option<Outcome> {
         } => (reference, definition, scope),
     };
     if !scope.valid(normalized)
+        || !reference.valid(normalized)
+        || !definition.valid(normalized)
         || !scope.contains(reference)
         || !scope.contains(definition)
         || reference.start > wire.query_byte
@@ -244,19 +320,40 @@ fn read(key: Key, normalized: &str, data: &[u8]) -> Option<Outcome> {
     {
         return None;
     }
-    let scope_prefix = normalized
-        .get(scope.start as usize..scope.end as usize)?
-        .strip_prefix("def")?;
-    if scope_prefix
-        .chars()
-        .next()
-        .is_none_or(unicode_ident::is_xid_continue)
-    {
-        return None;
-    }
-    let spelling = reference.whole_identifier(normalized)?;
-    if definition.whole_identifier(normalized)? != spelling {
-        return None;
+    let scope_text = normalized.get(scope.start as usize..scope.end as usize)?;
+    match key.language {
+        Language::Python => {
+            if scope_text
+                .strip_prefix("def")?
+                .chars()
+                .next()
+                .is_none_or(unicode_ident::is_xid_continue)
+            {
+                return None;
+            }
+            if definition.whole_identifier(normalized)? != reference.whole_identifier(normalized)? {
+                return None;
+            }
+        }
+        Language::Rust => {
+            if scope_text
+                .strip_prefix("fn")?
+                .chars()
+                .next()
+                .is_none_or(unicode_ident::is_xid_continue)
+                || normalized[..scope.start as usize]
+                    .chars()
+                    .next_back()
+                    .is_some_and(unicode_ident::is_xid_continue)
+                || !scope_text.ends_with('}')
+                || !definition.has_explicit_mut(normalized)
+                || definition.rust_identifier(normalized)?
+                    != reference.rust_identifier(normalized)?
+            {
+                return None;
+            }
+        }
+        _ => return None,
     }
     if key.cursor != key.anchor
         && (reference.start != key.query() || reference.end != key.cursor.max(key.anchor))
@@ -317,7 +414,7 @@ impl Jobs {
             };
             let shared = Arc::clone(&self.shared);
             let Ok(handle) = thread::Builder::new()
-                .name("forma-python-definition".into())
+                .name("forma-local-definition".into())
                 .spawn(move || drive(shared, notify))
             else {
                 return false;
@@ -352,13 +449,13 @@ impl Jobs {
         }
     }
 
-    pub fn accept(&mut self, active: Option<Key>, reply: Reply) -> Option<Outcome> {
+    pub fn accept(&mut self, active: Option<Key>, reply: Reply) -> Option<(Language, Outcome)> {
         self.observe(active);
         if !self.gate.consume(active, reply.ticket) {
             return None;
         }
         self.shared.active.store(0, Ordering::Release);
-        Some(reply.outcome)
+        Some((reply.ticket.key.language, reply.outcome))
     }
 }
 impl Drop for Jobs {
@@ -391,9 +488,10 @@ fn drive(shared: Arc<Shared>, notify: Notify) {
         };
         let t = request.ticket;
         let current = || t.serial == shared.active.load(Ordering::Acquire);
-        let outcome = highlights::local_definition(&request.doc, t.key.query(), &current)
-            .and_then(|(source, output)| read(t.key, &source, &output))
-            .unwrap_or(Outcome::Unavailable);
+        let outcome =
+            highlights::local_definition(&request.doc, t.key.language, t.key.query(), &current)
+                .and_then(|(source, output)| read(t.key, &source, &output))
+                .unwrap_or(Outcome::Unavailable);
         if current() {
             notify(Reply { ticket: t, outcome });
         }
