@@ -1,5 +1,6 @@
-//! Explicit strict standalone SQLite metadata viewer. One trusted child and
-//! at most one latest request; no DB handles, rows, DDL, or schema files in UI.
+//! Strict standalone SQLite snapshot viewer: schema first, optional bounded
+//! rows only on an explicit action. One trusted child and one latest request;
+//! no DB handles, DDL, row editing or persistent results in the UI.
 use crate::{bundled::Sidecar, model::Lang, tabs::TabId};
 use forma_tools::{CommandSpec, RunResult, TaskRunner};
 use serde::Deserialize;
@@ -14,6 +15,9 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+mod sample;
+pub use sample::Sample;
+
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_ERROR: usize = 1024;
 const MAX_TABLES: usize = 128;
@@ -39,6 +43,9 @@ pub enum Failure {
     Busy,
     SqliteError,
     InvalidArguments,
+    SelectionMismatch,
+    UnsupportedTable,
+    UnsupportedEncoding,
 }
 impl Failure {
     pub fn text(self, l: Lang) -> &'static str {
@@ -109,6 +116,52 @@ impl Failure {
                 "SQLite не смог прочитать этот каталог.",
                 "SQLite 无法读取此目录。",
             ),
+            SelectionMismatch => l.t(
+                "The table has changed. Choose the snapshot again.",
+                "Таблица изменилась. Выберите снимок заново.",
+                "表已更改。请重新选择快照。",
+            ),
+            UnsupportedTable => l.t(
+                "Only ordinary rowid tables with stored columns are supported.",
+                "Нужна обычная таблица с rowid и хранимыми столбцами.",
+                "仅支持包含存储列的普通 rowid 表。",
+            ),
+            UnsupportedEncoding => l.t(
+                "Row preview needs a UTF-8 snapshot.",
+                "Для просмотра строк нужен снимок в UTF-8.",
+                "行预览需要 UTF-8 快照。",
+            ),
+        }
+    }
+    pub fn sample_text(self, l: Lang) -> &'static str {
+        use Failure::*;
+        match self {
+            WorkerFailed => l.t(
+                "The SQLite row worker could not run.",
+                "Не удалось запустить просмотр строк SQLite.",
+                "SQLite 行预览助手未能运行。",
+            ),
+            Timeout => l.t(
+                "Row preview timed out. No records are shown.",
+                "Время просмотра истекло. Строки не показаны.",
+                "行预览超时，未显示记录。",
+            ),
+            SourceChanged => l.t(
+                "The snapshot changed during the read. No rows are shown.",
+                "Снимок изменился при чтении. Строки не показаны.",
+                "快照在读取时发生变化，未显示行。",
+            ),
+            LimitsExceeded => l.t(
+                "Row preview exceeded a limit. No partial result is shown.",
+                "Превышен лимит просмотра. Частичный результат скрыт.",
+                "行预览超出限制，不显示部分结果。",
+            ),
+            SqliteError => l.t(
+                "SQLite could not read rows from this snapshot.",
+                "SQLite не смог прочитать строки этого снимка.",
+                "SQLite 无法读取此快照中的行。",
+            ),
+            _ => self.text(l),
         }
     }
     pub fn journal_policy(self) -> bool {
@@ -119,17 +172,19 @@ impl Failure {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Column {
     pub name: String,
     pub declared_type: String,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Table {
     pub name: String,
     pub columns: Vec<Column>,
+    #[serde(skip)]
+    sampleable: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -192,7 +247,7 @@ fn frame(raw: &[u8], limit: usize) -> Result<&[u8], Failure> {
     Ok(body)
 }
 fn catalog(raw: &[u8]) -> Result<Vec<Table>, Failure> {
-    let b: Body =
+    let mut b: Body =
         serde_json::from_slice(frame(raw, MAX_FRAME)?).map_err(|_| Failure::InvalidReply)?;
     if b.version != 1 || b.format != "forma-sqlite-catalog" || b.schema != "main" {
         return Err(Failure::InvalidReply);
@@ -229,18 +284,25 @@ fn catalog(raw: &[u8]) -> Result<Vec<Table>, Failure> {
             }
         }
     }
+    for table in &mut b.tables {
+        table.sampleable = sample::write_draft(table, std::io::sink()).is_some();
+    }
     Ok(b.tables)
 }
-fn response(r: RunResult) -> Result<Vec<Table>, Failure> {
+fn run_state(r: &RunResult, stdin_bytes: usize) -> Result<(), Failure> {
     if r.timed_out {
         return Err(Failure::Timeout);
     }
     if r.stdout_truncated || r.stderr_truncated {
         return Err(Failure::LimitsExceeded);
     }
-    if r.cancelled || r.stdin_written != 0 || r.stdin_closed_early || r.signal.is_some() {
+    if r.cancelled || r.stdin_written != stdin_bytes || r.stdin_closed_early || r.signal.is_some() {
         return Err(Failure::WorkerFailed);
     }
+    Ok(())
+}
+fn response(r: RunResult) -> Result<Vec<Table>, Failure> {
+    run_state(&r, 0)?;
     match r.exit_code {
         Some(0) if r.stderr.is_empty() => catalog(&r.stdout),
         Some(1) if r.stdout.is_empty() => {
@@ -266,7 +328,7 @@ pub fn display(s: &str) -> String {
             break;
         }
         if c.is_control()
-            || matches!(c, '\\' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(c, '\\' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         {
             out.extend(c.escape_debug());
         } else {
@@ -276,7 +338,7 @@ pub fn display(s: &str) -> String {
     out
 }
 
-fn command(worker: &Path, snapshot: &Path) -> Option<CommandSpec> {
+fn catalog_command(worker: &Path, snapshot: &Path) -> Option<CommandSpec> {
     Some(
         CommandSpec::new(worker)
             .args([
@@ -291,11 +353,10 @@ fn command(worker: &Path, snapshot: &Path) -> Option<CommandSpec> {
     )
 }
 
-fn execute(path: &Path, worker: &Path, current: impl Fn() -> bool) -> Result<Vec<Table>, Failure> {
+fn execute(spec: CommandSpec, current: impl Fn() -> bool) -> Result<RunResult, Failure> {
     if !current() {
         return Err(Failure::WorkerFailed);
     }
-    let spec = command(worker, path).ok_or(Failure::HelperMissing)?;
     let h = TaskRunner::new(1)
         .start(spec)
         .map_err(|_| Failure::WorkerFailed)?;
@@ -306,7 +367,7 @@ fn execute(path: &Path, worker: &Path, current: impl Fn() -> bool) -> Result<Vec
             return Err(Failure::WorkerFailed);
         }
         if let Some(r) = h.try_result().map_err(|_| Failure::WorkerFailed)? {
-            return response(r);
+            return Ok(r);
         }
         // No streaming of raw output: render only the validated full frame.
         for _ in 0..8 {
@@ -319,17 +380,34 @@ fn execute(path: &Path, worker: &Path, current: impl Fn() -> bool) -> Result<Vec
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Target {
+    Catalog,
+    Rows(usize),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Key {
     tab: TabId,
+    catalog: u64,
     epoch: u64,
+    target: Target,
+}
+struct Snapshot {
+    tab: TabId,
+    catalog: u64,
+    path: PathBuf,
 }
 struct Request {
     key: Key,
     path: PathBuf,
+    sample: Option<sample::Request>,
+}
+enum Data {
+    Catalog(Vec<Table>),
+    Rows(Sample),
 }
 pub struct Reply {
     key: Key,
-    data: Result<Vec<Table>, Failure>,
+    data: Result<Data, Failure>,
 }
 type Notify = Box<dyn Fn(Reply) + Send + 'static>;
 #[derive(Default)]
@@ -367,18 +445,46 @@ fn drive(shared: Arc<Shared>, notify: Notify) {
         let data = Sidecar::Catalog
             .installed()
             .ok_or(Failure::HelperMissing)
-            .and_then(|w| execute(&r.path, &w, matches));
+            .and_then(|w| {
+                if let Some(sample) = r.sample {
+                    let spec = sample.command(&w, &r.path).ok_or(Failure::WorkerFailed)?;
+                    sample.response(execute(spec, matches)?).map(Data::Rows)
+                } else {
+                    let spec = catalog_command(&w, &r.path).ok_or(Failure::WorkerFailed)?;
+                    response(execute(spec, matches)?).map(Data::Catalog)
+                }
+            });
         if matches() {
             notify(Reply { key: r.key, data });
         }
     }
 }
 
-#[derive(Default, PartialEq, Eq, Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum List {
-    #[default]
     Tables,
     Columns,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Focus {
+    #[default]
+    Tables,
+    Detail,
+    Action,
+}
+impl Focus {
+    pub fn list(self) -> Option<List> {
+        match self {
+            Self::Tables => Some(List::Tables),
+            Self::Detail => Some(List::Columns),
+            Self::Action => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Preview,
+    Back,
 }
 #[derive(Default)]
 pub enum State {
@@ -389,12 +495,25 @@ pub enum State {
     Error(Failure),
 }
 #[derive(Default)]
+pub enum Rows {
+    #[default]
+    Off,
+    Loading,
+    Ready(Sample),
+    Refused(Failure),
+}
+#[derive(Default)]
 pub struct Selection {
-    pub list: List,
     pub table: usize,
     pub column: usize,
     pub table_start: usize,
     pub column_start: usize,
+}
+#[derive(Default)]
+pub struct Position {
+    pub row: usize,
+    pub field: usize,
+    pub first_field: usize,
 }
 impl Selection {
     fn reveal(start: &mut usize, index: usize, total: usize, rows: usize) {
@@ -410,22 +529,30 @@ impl Selection {
 
 pub struct Viewer {
     key: Option<Key>,
+    snapshot: Option<Snapshot>,
+    focus: Focus,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     notify: Option<Notify>,
     pub state: State,
     pub selection: Selection,
+    pub rows: Rows,
+    pub position: Position,
     pub snapshot_name: String,
 }
 impl Viewer {
     pub fn new(notify: impl Fn(Reply) + Send + 'static) -> Self {
         Self {
             key: None,
+            snapshot: None,
+            focus: Focus::Tables,
             shared: Arc::default(),
             worker: None,
             notify: Some(Box::new(notify)),
             state: State::Closed,
             selection: Selection::default(),
+            rows: Rows::Off,
+            position: Position::default(),
             snapshot_name: String::new(),
         }
     }
@@ -453,41 +580,200 @@ impl Viewer {
                 }
             }
         }
-        let key = Key {
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        self.snapshot = Some(Snapshot {
             tab,
-            epoch: self.shared.epoch.load(Ordering::Acquire),
-        };
-        self.key = Some(key);
+            catalog: epoch,
+            path: path.clone(),
+        });
         self.state = State::Loading;
+        self.enqueue(Request {
+            key: Key {
+                tab,
+                catalog: epoch,
+                epoch,
+                target: Target::Catalog,
+            },
+            path,
+            sample: None,
+        });
+    }
+    fn enqueue(&mut self, r: Request) {
+        self.key = Some(r.key);
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.latest = Some(Request { key, path });
+        q.latest = Some(r);
         self.shared.changed.notify_one();
     }
-    pub fn close(&mut self) {
+    fn invalidate(&mut self) -> u64 {
         self.key = None;
-        self.state = State::Closed;
-        self.snapshot_name.clear();
-        self.selection = Selection::default();
-        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        let epoch = self
+            .shared
+            .epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         self.shared
             .queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .latest = None;
+        epoch
+    }
+    pub fn close(&mut self) {
+        self.invalidate();
+        self.snapshot = None;
+        self.state = State::Closed;
+        self.rows = Rows::Off;
+        self.position = Position::default();
+        self.snapshot_name.clear();
+        self.selection = Selection::default();
+        self.focus = Focus::Tables;
     }
     pub fn accept(&mut self, live_tab: TabId, reply: Reply) -> bool {
-        if self.key != Some(reply.key)
-            || live_tab != reply.key.tab
-            || !matches!(self.state, State::Loading)
+        let key = reply.key;
+        if self.key != Some(key)
+            || live_tab != key.tab
+            || !self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.tab == key.tab && s.catalog == key.catalog)
         {
             return false;
         }
+        match key.target {
+            Target::Catalog if matches!(self.state, State::Loading) => match reply.data {
+                Ok(Data::Catalog(tables)) => self.state = State::Ready(tables),
+                Err(failure) => self.state = State::Error(failure),
+                Ok(_) => return false,
+            },
+            Target::Rows(table)
+                if matches!(self.rows, Rows::Loading)
+                    && self.selection.table == table
+                    && self.tables().get(table).is_some() =>
+            {
+                match reply.data {
+                    Ok(Data::Rows(sample)) => self.rows = Rows::Ready(sample),
+                    Err(failure) => self.rows = Rows::Refused(failure),
+                    Ok(_) => return false,
+                }
+            }
+            _ => return false,
+        }
         self.key = None;
-        self.state = match reply.data {
-            Ok(tables) => State::Ready(tables),
-            Err(failure) => State::Error(failure),
-        };
         true
+    }
+    pub fn showing_rows(&self) -> bool {
+        !matches!(self.rows, Rows::Off)
+    }
+    pub fn can_sample_selection(&self) -> bool {
+        self.tables()
+            .get(self.selection.table)
+            .is_some_and(|t| t.sampleable)
+    }
+    pub fn action(&self, usable: bool) -> Option<Action> {
+        if self.showing_rows() {
+            Some(Action::Back)
+        } else if usable && self.can_sample_selection() {
+            Some(Action::Preview)
+        } else {
+            None
+        }
+    }
+    pub fn keyboard_action(&self, usable: bool, repeat: bool, modified: bool) -> Option<Action> {
+        if repeat || modified || self.focus(usable) != Focus::Action {
+            return None;
+        }
+        self.action(usable)
+    }
+    pub fn activate(&mut self, live_tab: TabId, usable: bool, action: Action) -> bool {
+        if self.action(usable) != Some(action) {
+            return false;
+        }
+        let Some(s) = self.snapshot.as_ref().filter(|s| s.tab == live_tab) else {
+            return false;
+        };
+        match action {
+            Action::Back => self.leave_rows(),
+            Action::Preview => {
+                let table = self.selection.table;
+                let Some(sample) = self.tables().get(table).and_then(sample::Request::new) else {
+                    return false;
+                };
+                let (catalog, path) = (s.catalog, s.path.clone());
+                let epoch = self.invalidate();
+                self.rows = Rows::Loading;
+                self.position = Position::default();
+                self.enqueue(Request {
+                    key: Key {
+                        tab: live_tab,
+                        catalog,
+                        epoch,
+                        target: Target::Rows(table),
+                    },
+                    path,
+                    sample: Some(sample),
+                });
+            }
+        }
+        self.focus = Focus::Detail;
+        true
+    }
+    fn leave_rows(&mut self) {
+        if self.showing_rows() {
+            self.invalidate();
+            self.rows = Rows::Off;
+            self.position = Position::default();
+        }
+    }
+    pub fn focus(&self, usable: bool) -> Focus {
+        if self.focus == Focus::Action && self.action(usable).is_none() {
+            Focus::Detail
+        } else {
+            self.focus
+        }
+    }
+    pub fn focus_list(&mut self, list: List) {
+        self.focus = match list {
+            List::Tables => Focus::Tables,
+            List::Columns => Focus::Detail,
+        };
+    }
+    pub fn cycle_focus(&mut self, back: bool, usable: bool) {
+        let action = self.action(usable).is_some();
+        self.focus = match (self.focus(usable), back, action) {
+            (Focus::Tables, true, true) | (Focus::Detail, false, true) => Focus::Action,
+            (Focus::Tables | Focus::Action, _, false)
+            | (Focus::Tables, false, true)
+            | (Focus::Action, true, true) => Focus::Detail,
+            _ => Focus::Tables,
+        };
+    }
+    pub fn row_count(&self) -> usize {
+        match &self.rows {
+            Rows::Ready(data) => data.rows.len(),
+            _ => 0,
+        }
+    }
+    pub fn step_row(&mut self, delta: isize) {
+        self.position.row = self
+            .position
+            .row
+            .saturating_add_signed(delta)
+            .min(self.row_count().saturating_sub(1));
+    }
+    pub fn step_field(&mut self, delta: i64, visible: usize) {
+        if self.row_count() == 0 {
+            return;
+        }
+        let total = self
+            .tables()
+            .get(self.selection.table)
+            .map_or(0, |t| t.columns.len());
+        let p = &mut self.position;
+        p.field = p
+            .field
+            .saturating_add_signed(delta as isize)
+            .min(total.saturating_sub(1));
+        Selection::reveal(&mut p.first_field, p.field, total, visible);
     }
     pub fn tables(&self) -> &[Table] {
         if let State::Ready(t) = &self.state {
@@ -501,13 +787,14 @@ impl Viewer {
         if index >= count {
             return;
         }
-        let s = &mut self.selection;
-        s.list = List::Tables;
-        if s.table != index {
-            s.table = index;
-            s.column = 0;
-            s.column_start = 0;
+        if self.selection.table != index {
+            self.leave_rows();
+            self.focus = Focus::Tables;
+            self.selection.table = index;
+            self.selection.column = 0;
+            self.selection.column_start = 0;
         }
+        let s = &mut self.selection;
         Selection::reveal(&mut s.table_start, index, count, visible);
     }
     pub fn select_column(&mut self, index: usize, visible: usize) {
@@ -515,15 +802,14 @@ impl Viewer {
             .tables()
             .get(self.selection.table)
             .map_or(0, |t| t.columns.len());
-        if index >= count {
+        if index >= count || self.showing_rows() {
             return;
         }
         let s = &mut self.selection;
-        s.list = List::Columns;
         s.column = index;
         Selection::reveal(&mut s.column_start, index, count, visible);
     }
-    pub fn reflow(&mut self, left: usize, right: usize) {
+    pub fn reflow(&mut self, left: usize, right: usize, usable: bool) {
         let total = self.tables().len();
         let n = self
             .tables()
@@ -532,6 +818,10 @@ impl Viewer {
         let s = &mut self.selection;
         Selection::reveal(&mut s.table_start, s.table, total, left);
         Selection::reveal(&mut s.column_start, s.column, n, right);
+        if usable && self.showing_rows() {
+            self.step_field(0, right);
+        }
+        self.focus = self.focus(usable);
     }
     pub fn step(&mut self, list: List, delta: i64, visible: usize) {
         let s = &self.selection;

@@ -1,7 +1,7 @@
-//! Carbon catalog overlay. Metadata uses uncached text runs, stays in this
-//! overlay, and has no access to the editor clipboard or export pathways.
+//! Carbon snapshot overlay. Catalog identifiers and the optional bounded cells
+//! use uncached text runs and have no editor clipboard or export pathways.
 use super::*;
-use crate::db_schema::{self, List, State, Viewer};
+use crate::db_schema::{self, Action, Focus, List, Rows, State, Viewer};
 
 const ROW: f32 = 26.;
 const HEAD: f32 = 26.;
@@ -38,6 +38,27 @@ impl Geometry {
             tables,
             columns,
         }
+    }
+    pub(crate) fn preview_fits(self) -> bool {
+        // Unlike the schema's keyboard fallback, preview must fit a full
+        // painted table row and at least one complete detail field.
+        self.tables.h >= HEAD + ROW && self.columns.h >= HEAD + ROW && self.columns.w >= 240.
+    }
+    fn footer(self) -> Rect {
+        let p = self.panel;
+        Rect::new(p.x + 14., p.bottom() - 26., p.w - 28., 23.)
+    }
+    fn action(self) -> Rect {
+        let r = self.footer();
+        let w = r.w.min(144.);
+        Rect::new(r.right() - w, r.y, w, r.h)
+    }
+    fn row_buttons(self) -> [Rect; 2] {
+        let a = self.columns;
+        [
+            Rect::new(a.right() - 55., a.y + 3., 22., HEAD - 6.),
+            Rect::new(a.right() - 28., a.y + 3., 22., HEAD - 6.),
+        ]
     }
     pub(crate) fn rows(self, list: List) -> usize {
         let area = match list {
@@ -185,11 +206,19 @@ pub(super) fn show(f: &mut Frame, t: &mut Text, m: &Model, v: &Viewer, i: &mut I
         t,
         f,
         Rect::new(p.x + 15., p.y + 49., p.w - 30., 20.),
-        l.t(
-            "READ-ONLY SNAPSHOT · SCHEMA ONLY",
-            "СНИМОК ТОЛЬКО ДЛЯ ЧТЕНИЯ · СХЕМА",
-            "只读快照 · 仅架构",
-        ),
+        if v.showing_rows() {
+            l.t(
+                "READ-ONLY · ROW PREVIEW",
+                "ТОЛЬКО ЧТЕНИЕ · СТРОКИ",
+                "只读 · 行预览",
+            )
+        } else {
+            l.t(
+                "READ-ONLY SNAPSHOT · SCHEMA ONLY",
+                "СНИМОК ТОЛЬКО ДЛЯ ЧТЕНИЯ · СХЕМА",
+                "只读快照 · 仅架构",
+            )
+        },
         AMBER,
     );
 
@@ -255,23 +284,283 @@ pub(super) fn show(f: &mut Frame, t: &mut Text, m: &Model, v: &Viewer, i: &mut I
         State::Ready(tables) => {
             tables_list(f, t, m, v, i, dt, g, tables);
             if let Some(table) = tables.get(v.selection.table) {
-                columns_list(f, t, m, v, i, dt, g, table);
+                if v.showing_rows() {
+                    row_inspector(f, t, l, v, i, g, table);
+                } else {
+                    columns_list(f, t, m, v, i, dt, g, table);
+                }
             }
         }
     }
-    f.scene.clip(p);
-    ui(
-        t,
-        f,
-        Rect::new(p.x + 15., p.bottom() - 26., p.w - 30., 23.),
+    footer(f, t, l, v, i, g);
+    f.scene.full_clip();
+}
+
+fn footer(f: &mut Frame, t: &mut Text, l: Lang, v: &Viewer, i: &Interact, g: Geometry) {
+    f.scene.clip(g.panel);
+    let mut r = g.footer();
+    let usable = g.preview_fits();
+    let compact = g.panel.w < 550.;
+    let footer_action = v.action(usable);
+    if let Some(action) = footer_action {
+        let (cmd, caption) = match action {
+            Action::Preview => (
+                Cmd::DatabasePreview,
+                l.t("Preview rows", "Показать строки", "预览行"),
+            ),
+            Action::Back => (
+                Cmd::DatabaseBackToSchema,
+                l.t("Back to schema", "К схеме", "返回架构"),
+            ),
+        };
+        let a = g.action();
+        control(f, i, a, cmd, true, v.focus(usable) == Focus::Action);
+        ui(t, f, a.inset(9., 0.), caption, TEXT);
+        r.w = (a.x - r.x - 8.).max(0.);
+    }
+    let help = if let Some(Action::Preview) = footer_action {
+        if compact {
+            l.t("Reopens snapshot", "Читает снимок снова", "重新读取快照")
+        } else {
+            l.t(
+                "Reads the same path again · Tab moves focus",
+                "Снова читает по тому же пути · Tab меняет фокус",
+                "重新读取同一路径 · Tab 切换焦点",
+            )
+        }
+    } else if v.showing_rows() && !usable {
+        l.t("Enlarge to see rows", "Увеличьте окно", "放大窗口查看行")
+    } else if let Rows::Ready(sample) = &v.rows {
+        if sample.truncated {
+            if compact {
+                l.t(
+                    "First 16 · more",
+                    "Первые 16 · есть ещё",
+                    "前 16 行 · 还有更多",
+                )
+            } else {
+                l.t(
+                    "First 16 rows · More rows not loaded",
+                    "Первые 16 строк · Остальные не загружены",
+                    "仅前 16 行 · 未加载其余行",
+                )
+            }
+        } else {
+            l.t(
+                "← → rows · ↑ ↓ fields",
+                "← → строки · ↑ ↓ поля",
+                "← → 行 · ↑ ↓ 字段",
+            )
+        }
+    } else if v.showing_rows() {
+        l.t("Esc closes", "Esc закрывает", "Esc 关闭")
+    } else if v.can_sample_selection() && !usable {
+        l.t(
+            "Enlarge to preview rows",
+            "Увеличьте окно для просмотра строк",
+            "放大窗口以预览行",
+        )
+    } else if !v.tables().is_empty() {
+        l.t(
+            "Preview unavailable for this table or its catalog size",
+            "Просмотр недоступен для этой таблицы или размера её схемы",
+            "此表或其架构大小不支持行预览",
+        )
+    } else {
         l.t(
             "↑↓ navigate · Tab changes list · Esc closes",
             "↑↓ выбор · Tab меняет список · Esc закрывает",
             "↑↓ 导航 · Tab 切换列表 · Esc 关闭",
-        ),
-        MUTED,
+        )
+    };
+    ui(t, f, r, help, MUTED);
+}
+fn control(f: &mut Frame, i: &Interact, r: Rect, cmd: Cmd, enabled: bool, focus: bool) {
+    let hover = enabled && r.contains(i.pointer.0, i.pointer.1);
+    if enabled {
+        f.hits.push(Hit {
+            rect: r,
+            cmd,
+            enabled,
+        });
+    }
+    let fill = if hover && i.pressed == Some(cmd) {
+        PRESS
+    } else if hover {
+        HOVER
+    } else if enabled {
+        RAISED
+    } else {
+        CHROME
+    };
+    let focus = enabled && focus;
+    f.scene.border(
+        r,
+        5.,
+        if focus { 2. } else { 1. },
+        if focus { AMBER } else { BORDER },
+        fill,
     );
-    f.scene.full_clip();
+}
+fn pane(f: &mut Frame, r: Rect, focus: bool) {
+    f.scene.clip(r);
+    f.scene.border(
+        r,
+        6.,
+        if focus { 2. } else { 1. },
+        if focus { AMBER } else { BORDER },
+        CHROME,
+    );
+}
+fn row_inspector(
+    f: &mut Frame,
+    t: &mut Text,
+    l: Lang,
+    v: &Viewer,
+    i: &Interact,
+    g: Geometry,
+    table: &db_schema::Table,
+) {
+    let a = g.columns;
+    let fits = g.preview_fits();
+    if a.h < HEAD + 12. {
+        return;
+    }
+    pane(f, a, v.focus(fits) == Focus::Detail);
+    let msg = Rect::new(a.x + 10., a.y + 5., a.w - 20., a.h - 10.);
+    if !fits {
+        report_line(
+            t,
+            f,
+            msg,
+            l.t(
+                "Enlarge to see row preview.",
+                "Увеличьте окно для просмотра строк.",
+                "放大窗口以查看行预览。",
+            ),
+            13.,
+            SECONDARY,
+        );
+        return;
+    }
+    let sample = match &v.rows {
+        Rows::Off => return,
+        Rows::Loading => {
+            report_line(
+                t,
+                f,
+                msg,
+                l.t(
+                    "Reading rows from the selected snapshot…",
+                    "Чтение строк из выбранного снимка…",
+                    "正在从所选快照中读取行…",
+                ),
+                13.,
+                SECONDARY,
+            );
+            return;
+        }
+        Rows::Refused(failure) => {
+            report_line(t, f, msg, failure.sample_text(l), 13., ERROR);
+            return;
+        }
+        Rows::Ready(sample) => sample,
+    };
+    let p = &v.position;
+    let Some(row) = sample.rows.get(p.row) else {
+        report_line(
+            t,
+            f,
+            msg,
+            l.t(
+                "No rows in this table.",
+                "В таблице нет строк.",
+                "此表中没有行。",
+            ),
+            13.,
+            SECONDARY,
+        );
+        return;
+    };
+    let total = sample.rows.len();
+    let caption = format!(
+        "{} {} / {}{}",
+        l.t("Row", "Строка", "行"),
+        p.row + 1,
+        total,
+        if sample.truncated { "+" } else { "" },
+    );
+    let [back, next] = g.row_buttons();
+    private_line(
+        t,
+        f,
+        Rect::new(a.x + 10., a.y, back.x - a.x - 17., HEAD),
+        &caption,
+        TEXT,
+    );
+    f.scene.clip(a);
+    control(f, i, back, Cmd::DatabasePreviousRow, p.row > 0, false);
+    ico(
+        f,
+        Icon::LeftChevron,
+        back,
+        13.,
+        if p.row > 0 { SECONDARY } else { MUTED },
+    );
+    control(f, i, next, Cmd::DatabaseNextRow, p.row + 1 < total, false);
+    ico(
+        f,
+        Icon::Chevron,
+        next,
+        13.,
+        if p.row + 1 < total { SECONDARY } else { MUTED },
+    );
+    f.scene.box_(
+        Rect::new(a.x + 2., a.y + HEAD - 1., a.w - 4., 1.),
+        0.,
+        BORDER,
+    );
+
+    let split = a.x + a.w * 0.35;
+    for (n, cell) in row
+        .iter()
+        .enumerate()
+        .skip(p.first_field)
+        .take(g.rows(List::Columns))
+    {
+        let r = Rect::new(
+            a.x + 3.,
+            a.y + HEAD + (n - p.first_field) as f32 * ROW,
+            a.w - 6.,
+            ROW,
+        );
+        f.scene.clip(a);
+        if n == p.field {
+            f.scene.box_(r, 3., CURRENT);
+            f.scene
+                .box_(Rect::new(r.x + 1., r.y + 6., 2., ROW - 12.), 1., MUTED);
+        }
+        let name = &table.columns[n].name;
+        let name = if name.is_empty() {
+            "\"\"".to_owned()
+        } else {
+            db_schema::display(name)
+        };
+        private_line(
+            t,
+            f,
+            Rect::new(r.x + 7., r.y, split - r.x - 13., ROW).intersection(a),
+            &name,
+            TEXT,
+        );
+        private_line(
+            t,
+            f,
+            Rect::new(split + 8., r.y, a.right() - split - 16., ROW).intersection(a),
+            &cell.display(l),
+            SECONDARY,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,10 +579,7 @@ fn tables_list(
         return;
     }
     let l = m.lang;
-    f.scene.clip(a);
-    let active = v.selection.list == List::Tables;
-    f.scene
-        .border(a, 6., 1., if active { AMBER } else { BORDER }, CHROME);
+    pane(f, a, v.focus(g.preview_fits()) == Focus::Tables);
     bold(
         t,
         f,
@@ -358,10 +644,7 @@ fn columns_list(
     }
     let l = m.lang;
     let split = a.x + a.w * 0.53;
-    let active = v.selection.list == List::Columns;
-    f.scene.clip(a);
-    f.scene
-        .border(a, 6., 1., if active { AMBER } else { BORDER }, CHROME);
+    pane(f, a, v.focus(g.preview_fits()) == Focus::Detail);
     bold(
         t,
         f,
@@ -405,7 +688,7 @@ fn columns_list(
             dt,
             r,
             Cmd::DatabaseColumn(idx),
-            if active && idx == v.selection.column {
+            if idx == v.selection.column {
                 Style::Active
             } else {
                 Style::Plain
@@ -451,5 +734,25 @@ mod tests {
             assert!(!g.tables.intersects(g.columns));
             assert!(g.rows(List::Tables) >= 1 && g.rows(List::Columns) >= 1);
         }
+    }
+
+    #[test]
+    fn preview_actions_fit_a_real_row_and_never_overlap_the_catalog() {
+        for (w, h) in [(1180., 740.), (600., 450.), (480., 350.), (330., 245.)] {
+            let g = Geometry::new(Rect::new(0., 0., w, h));
+            assert!(g.preview_fits(), "{w} x {h}");
+            let a = g.action();
+            assert_eq!(a.intersection(g.panel), a);
+            for area in [g.tables, g.columns] {
+                assert!(!a.intersects(area));
+            }
+            let [prev, next] = g.row_buttons();
+            assert!(!prev.intersects(next));
+            assert_eq!(prev.intersection(g.columns), prev);
+            assert_eq!(next.intersection(g.columns), next);
+        }
+        let tiny = Geometry::new(Rect::new(0., 0., 280., 200.));
+        assert!(!tiny.preview_fits());
+        assert_eq!(tiny.action().intersection(tiny.panel), tiny.action());
     }
 }

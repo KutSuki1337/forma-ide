@@ -1320,14 +1320,8 @@ impl Shell {
                 self.project.select(index, rows);
             }
             DatabaseOpen => self.db_prompt(),
-            DatabaseTable(index) => {
-                let rows = self.db_geometry().rows(db_schema::List::Tables);
-                self.db_viewer.select_table(index, rows);
-            }
-            DatabaseColumn(index) => {
-                let rows = self.db_geometry().rows(db_schema::List::Columns);
-                self.db_viewer.select_column(index, rows);
-            }
+            DatabaseTable(_) | DatabaseColumn(_) | DatabasePreview | DatabaseBackToSchema
+            | DatabasePreviousRow | DatabaseNextRow => self.db_click(c),
             TerminalPanel => {
                 if self.terminal.open {
                     self.hide_terminal();
@@ -2538,11 +2532,12 @@ impl Shell {
         self.sync_picker();
         self.sync_folding();
         self.sync_replace();
-        if matches!(self.m.overlay, Some(Overlay::DatabaseSchema)) {
+        if self.db_viewing() {
             let g = self.db_geometry();
             self.db_viewer.reflow(
                 g.rows(db_schema::List::Tables),
                 g.rows(db_schema::List::Columns),
+                g.preview_fits(),
             );
         }
         if matches!(self.m.overlay, Some(Overlay::ProjectPreview)) {
@@ -2675,9 +2670,7 @@ impl ApplicationHandler<Complete> for Shell {
                 }
             }
             Complete::Database(reply) => {
-                if !matches!(self.m.overlay, Some(Overlay::DatabaseSchema))
-                    || !self.db_viewer.accept(self.tabs.active(), reply)
-                {
+                if !self.db_viewing() || !self.db_viewer.accept(self.tabs.active(), reply) {
                     return;
                 }
             }
@@ -2881,6 +2874,10 @@ impl ApplicationHandler<Complete> for Shell {
             WindowEvent::RedrawRequested => self.redraw(el),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.form_ungrab();
+                if self.db_viewing() {
+                    self.interaction.pressed = None;
+                    self.frame = None;
+                }
                 self.hex_reflow(true);
                 if self.m.minimap {
                     self.frame = None;
@@ -2927,6 +2924,7 @@ impl ApplicationHandler<Complete> for Shell {
             WindowEvent::Ime(Ime::Commit(s)) => {
                 if std::mem::take(&mut self.non_editor_ime_pending)
                     || self.in_form()
+                    || self.db_viewing()
                     || self.minimap_focused()
                 {
                     self.clear_preedit();
@@ -2938,7 +2936,7 @@ impl ApplicationHandler<Complete> for Shell {
                 self.notify();
             }
             WindowEvent::Ime(Ime::Preedit(s, _)) => {
-                if self.in_form() || self.minimap_focused() {
+                if self.in_form() || self.db_viewing() || self.minimap_focused() {
                     self.non_editor_ime_pending |= !s.is_empty();
                     return;
                 }

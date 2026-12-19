@@ -150,23 +150,143 @@ fn mutating_or_hidden_characters_stay_inert_and_distinct() {
     assert_eq!(display("ε \t名"), "ε \\t名");
 }
 
+fn snapshot(v: &mut Viewer, tab: TabId, epoch: u64) {
+    v.snapshot = Some(Snapshot {
+        tab,
+        catalog: epoch,
+        path: PathBuf::from("synthetic.sqlite"),
+    });
+    v.shared.epoch.store(epoch, Ordering::Release);
+}
+fn key(tab: TabId, catalog: u64, epoch: u64, target: Target) -> Key {
+    Key {
+        tab,
+        catalog,
+        epoch,
+        target,
+    }
+}
+fn rows(key: Key) -> Reply {
+    Reply {
+        key,
+        data: Ok(Data::Rows(Sample {
+            rows: vec![],
+            truncated: false,
+        })),
+    }
+}
+fn ready(tab: TabId) -> Viewer {
+    let mut v = Viewer::new(|_| {});
+    snapshot(&mut v, tab, 8);
+    v.state = State::Ready(
+        catalog(&ok(serde_json::json!([
+            table("A", vec![row("a", ""), row("b", "TEXT")]),
+            table("B", vec![row("c", "INTEGER")]),
+            table("C", (0..33).map(|i| row(&format!("v{i}"), "")).collect())
+        ])))
+        .unwrap(),
+    );
+    v
+}
+
 #[test]
 fn tab_changed_away_back_same_snapshot_and_duplicate_are_stale() {
     let mut v = Viewer::new(|_| {});
     let r = |tab, epoch| Reply {
-        key: Key { tab, epoch },
-        data: Ok(vec![]),
+        key: key(tab, epoch, epoch, Target::Catalog),
+        data: Ok(Data::Catalog(vec![])),
     };
-    v.key = Some(Key { tab: 4, epoch: 8 });
+    snapshot(&mut v, 4, 8);
+    v.key = Some(key(4, 8, 8, Target::Catalog));
     v.state = State::Loading;
     assert!(!v.accept(5, r(4, 8)));
     v.close();
     assert!(!v.accept(4, r(4, 8)));
+    snapshot(&mut v, 4, 9);
     v.state = State::Loading;
-    v.key = Some(Key { tab: 4, epoch: 9 });
+    v.key = Some(key(4, 9, 9, Target::Catalog));
     assert!(!v.accept(4, r(4, 8)));
     assert!(v.accept(4, r(4, 9)));
     assert!(!v.accept(4, r(4, 9)));
+}
+
+#[test]
+fn focus_navigation_and_disabled_table_never_queue_rows() {
+    let mut v = ready(4);
+    assert_eq!(v.focus(true), Focus::Tables);
+    assert_eq!(v.keyboard_action(true, false, false), None);
+    v.cycle_focus(false, true);
+    assert_eq!(v.focus(true), Focus::Detail);
+    assert_eq!(v.keyboard_action(true, false, false), None);
+    v.cycle_focus(false, true);
+    assert_eq!(v.keyboard_action(true, false, false), Some(Action::Preview));
+    assert_eq!(v.keyboard_action(true, true, false), None);
+    assert_eq!(v.keyboard_action(true, false, true), None);
+    assert_eq!(v.keyboard_action(false, false, false), None);
+    assert!(!v.activate(4, false, Action::Preview));
+    assert!(!v.activate(9, true, Action::Preview));
+    v.cycle_focus(false, true);
+    assert_eq!(v.focus(true), Focus::Tables);
+    v.cycle_focus(true, true);
+    assert_eq!(v.focus(true), Focus::Action);
+    v.reflow(2, 2, false);
+    assert_eq!(v.focus(true), Focus::Detail);
+    v.select_table(2, 2);
+    assert!(!v.can_sample_selection());
+    assert!(!v.activate(4, true, Action::Preview));
+    assert!(v.key.is_none());
+    assert!(v.shared.queue.lock().unwrap().latest.is_none());
+}
+
+#[test]
+fn explicit_rows_bound_to_kind_tab_catalog_selection_and_latest_epoch() {
+    let mut v = ready(4);
+    v.select_column(1, 1);
+    assert!(v.activate(4, true, Action::Preview));
+    let old = v.key.unwrap();
+    assert_eq!((old.catalog, old.target), (8, Target::Rows(0)));
+    assert!(matches!(v.rows, Rows::Loading));
+    assert_eq!(v.focus(true), Focus::Detail);
+    assert!(!v.activate(4, true, Action::Preview));
+    assert!(!v.accept(5, rows(old)));
+    assert!(!v.accept(4, rows(Key { catalog: 7, ..old })));
+    assert!(!v.accept(
+        4,
+        rows(Key {
+            target: Target::Rows(1),
+            ..old
+        })
+    ));
+    assert!(!v.accept(
+        4,
+        Reply {
+            key: old,
+            data: Ok(Data::Catalog(vec![]))
+        }
+    ));
+    assert!(v.activate(4, false, Action::Back));
+    assert!(!v.showing_rows());
+    assert_eq!((v.selection.column, v.selection.column_start), (1, 1));
+    assert_ne!(v.shared.epoch.load(Ordering::Acquire), old.epoch);
+    assert!(v.shared.queue.lock().unwrap().latest.is_none());
+    assert!(!v.accept(4, rows(old)));
+
+    assert!(v.activate(4, true, Action::Preview));
+    let before_reselect = v.key.unwrap();
+    v.select_table(1, 2);
+    v.select_table(0, 2);
+    assert!(!v.accept(4, rows(before_reselect)));
+    assert!(v.activate(4, true, Action::Preview));
+    let current = v.key.unwrap();
+    assert_ne!(current.epoch, before_reselect.epoch);
+    v.reflow(1, 1, false);
+    assert_eq!(v.key, Some(current)); // resize alone never starts a new read
+    assert!(v.accept(4, rows(current)));
+    assert!(!v.accept(4, rows(current)));
+    assert!(matches!(v.rows, Rows::Ready(_)));
+    v.close();
+    assert!(!v.showing_rows() && v.snapshot.is_none());
+    assert!(!v.accept(4, rows(current)));
 }
 
 #[test]
@@ -182,6 +302,7 @@ fn navigating_real_rows_resets_column_view_and_keeps_index_visible() {
                         declared_type: "TEXT".to_owned(),
                     })
                     .collect(),
+                sampleable: true,
             })
             .collect(),
     );
