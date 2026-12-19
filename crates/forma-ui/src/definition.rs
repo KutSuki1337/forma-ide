@@ -1,4 +1,4 @@
-//! An explicit local-definition request against one immutable text snapshot.
+//! Explicit local name navigation against one immutable text snapshot.
 //! Structural analysis stays in the already-installed language worker.
 use crate::{
     highlights,
@@ -18,7 +18,30 @@ use std::{
 };
 
 pub(super) const MAX_FRAME_BYTES: usize = 4096;
+mod next_use;
+
 const COORDS: &str = "normalized-utf8-bytes;half-open";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Operation {
+    Definition,
+    NextPythonUse,
+}
+impl Operation {
+    pub fn supports(self, language: Language) -> bool {
+        match self {
+            Self::Definition => matches!(language, Language::Rust | Language::Python),
+            Self::NextPythonUse => language == Language::Python,
+        }
+    }
+
+    pub fn arg(self) -> &'static str {
+        match self {
+            Self::Definition => "definition-stdin",
+            Self::NextPythonUse => "next-local-use-stdin",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Key {
@@ -65,6 +88,7 @@ impl Key {
 struct Ticket {
     serial: u64,
     key: Key,
+    operation: Operation,
 }
 #[derive(Default)]
 struct Gate {
@@ -72,11 +96,12 @@ struct Gate {
     pending: Option<Ticket>,
 }
 impl Gate {
-    fn issue(&mut self, key: Key) -> Option<Ticket> {
+    fn issue(&mut self, key: Key, operation: Operation) -> Option<Ticket> {
         self.serial = self.serial.checked_add(1)?;
         let ticket = Ticket {
             serial: self.serial,
             key,
+            operation,
         };
         self.pending = Some(ticket);
         Some(ticket)
@@ -202,13 +227,18 @@ struct Frame<'a> {
 pub(super) enum Outcome {
     Jump(Range<u64>),
     Refused(Reason),
+    NoOtherUse,
     Unavailable,
 }
 impl Outcome {
-    pub fn note(&self, l: Lang, language: Language) -> Option<&'static str> {
+    pub fn note(&self, l: Lang, language: Language, operation: Operation) -> Option<&'static str> {
+        if operation == Operation::NextPythonUse {
+            return next_use::note(self, l);
+        }
+
         if language == Language::Rust {
             return Some(match self {
-                Self::Jump(_) => return None,
+                Self::Jump(_) | Self::NoOtherUse => return None,
                 Self::Refused(Reason::NotAReference) => l.t(
                     "Place the caret in a Rust name use or select the whole name",
                     "Поставьте курсор внутри используемого имени Rust или выделите имя целиком",
@@ -245,7 +275,7 @@ impl Outcome {
             return None;
         }
         Some(match self {
-            Self::Jump(_) => return None,
+            Self::Jump(_) | Self::NoOtherUse => return None,
             Self::Refused(Reason::NotAReference) => l.t(
                 "Place the caret inside a Python name or select the whole name",
                 "Поставьте курсор внутри имени Python или выделите имя целиком",
@@ -280,15 +310,24 @@ impl Outcome {
     }
 }
 
+fn valid_input(key: Key, normalized: &str, data: &[u8]) -> bool {
+    normalized.len() <= MAX_INPUT_BYTES
+        && data.len() <= MAX_FRAME_BYTES
+        && normalized.len() == key.bytes as usize
+        && !normalized.starts_with('\u{feff}')
+        && !normalized.contains('\r')
+        && normalized.is_char_boundary(key.cursor as usize)
+        && normalized.is_char_boundary(key.anchor as usize)
+}
+
+fn python_scope(text: &str) -> bool {
+    text.strip_prefix("def")
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(|next| !unicode_ident::is_xid_continue(next))
+}
+
 fn read(key: Key, normalized: &str, data: &[u8]) -> Option<Outcome> {
-    if normalized.len() > MAX_INPUT_BYTES
-        || data.len() > MAX_FRAME_BYTES
-        || normalized.len() != key.bytes as usize
-        || normalized.starts_with('\u{feff}')
-        || normalized.contains('\r')
-        || !normalized.is_char_boundary(key.cursor as usize)
-        || !normalized.is_char_boundary(key.anchor as usize)
-    {
+    if !valid_input(key, normalized, data) {
         return None;
     }
     let wire: Frame<'_> = serde_json::from_slice(data).ok()?;
@@ -323,12 +362,7 @@ fn read(key: Key, normalized: &str, data: &[u8]) -> Option<Outcome> {
     let scope_text = normalized.get(scope.start as usize..scope.end as usize)?;
     match key.language {
         Language::Python => {
-            if scope_text
-                .strip_prefix("def")?
-                .chars()
-                .next()
-                .is_none_or(unicode_ident::is_xid_continue)
-            {
+            if !python_scope(scope_text) {
                 return None;
             }
             if definition.whole_identifier(normalized)? != reference.whole_identifier(normalized)? {
@@ -406,7 +440,10 @@ impl Jobs {
         self.gate.pending.is_some()
     }
 
-    pub fn start(&mut self, key: Key, doc: Document) -> bool {
+    pub fn start(&mut self, key: Key, operation: Operation, doc: Document) -> bool {
+        if !operation.supports(key.language) {
+            return false;
+        }
         self.cancel();
         if self.worker.is_none() {
             let Some(notify) = self.notify.take() else {
@@ -421,7 +458,7 @@ impl Jobs {
             };
             self.worker = Some(handle);
         }
-        let Some(ticket) = self.gate.issue(key) else {
+        let Some(ticket) = self.gate.issue(key, operation) else {
             return false;
         };
         let mut slot = self.shared.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -449,13 +486,21 @@ impl Jobs {
         }
     }
 
-    pub fn accept(&mut self, active: Option<Key>, reply: Reply) -> Option<(Language, Outcome)> {
+    pub fn accept(
+        &mut self,
+        active: Option<Key>,
+        reply: Reply,
+    ) -> Option<(Language, Operation, Outcome)> {
         self.observe(active);
         if !self.gate.consume(active, reply.ticket) {
             return None;
         }
         self.shared.active.store(0, Ordering::Release);
-        Some((reply.ticket.key.language, reply.outcome))
+        Some((
+            reply.ticket.key.language,
+            reply.ticket.operation,
+            reply.outcome,
+        ))
     }
 }
 impl Drop for Jobs {
@@ -488,10 +533,18 @@ fn drive(shared: Arc<Shared>, notify: Notify) {
         };
         let t = request.ticket;
         let current = || t.serial == shared.active.load(Ordering::Acquire);
-        let outcome =
-            highlights::local_definition(&request.doc, t.key.language, t.key.query(), &current)
-                .and_then(|(source, output)| read(t.key, &source, &output))
-                .unwrap_or(Outcome::Unavailable);
+        let outcome = highlights::local_navigation(
+            &request.doc,
+            t.key.language,
+            t.operation,
+            t.key.query(),
+            &current,
+        )
+        .and_then(|(source, output)| match t.operation {
+            Operation::Definition => read(t.key, &source, &output),
+            Operation::NextPythonUse => next_use::read(t.key, &source, &output),
+        })
+        .unwrap_or(Outcome::Unavailable);
         if current() {
             notify(Reply { ticket: t, outcome });
         }

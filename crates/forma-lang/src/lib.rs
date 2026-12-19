@@ -5,6 +5,7 @@ pub mod folds;
 pub mod highlight;
 mod python;
 mod rust;
+pub use python::local_definition::next_use::{python_next_local_use, NextUseReply, NextUseResult};
 pub use python::local_definition::{
     python_local_definition, BindingKind, DefinitionError, DefinitionRange, DefinitionReply,
     DefinitionResult, NoDefinition,

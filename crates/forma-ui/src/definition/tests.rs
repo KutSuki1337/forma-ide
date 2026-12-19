@@ -157,11 +157,15 @@ fn same_length_text_with_different_reference_never_accepts_old_frame() {
 }
 
 fn arm(jobs: &mut Jobs, key: Key) -> Ticket {
+    arm_operation(jobs, key, Operation::Definition)
+}
+fn arm_operation(jobs: &mut Jobs, key: Key, operation: Operation) -> Ticket {
     jobs.cancel();
-    let t = jobs.gate.issue(key).unwrap();
+    let t = jobs.gate.issue(key, operation).unwrap();
     jobs.shared.active.store(t.serial, Ordering::Release);
     t
 }
+
 fn reply(ticket: Ticket) -> Reply {
     Reply {
         ticket,
@@ -181,7 +185,7 @@ fn ignores_old_or_replayed_reply_and_only_consumes_the_latest_live_request() {
     assert!(jobs.pending());
     assert_eq!(
         jobs.accept(Some(k), reply(current)),
-        Some((Language::Python, Outcome::Jump(4..8)))
+        Some((Language::Python, Operation::Definition, Outcome::Jump(4..8)))
     );
     assert!(jobs.accept(Some(k), reply(current)).is_none());
     assert!(!jobs.pending());
@@ -244,6 +248,10 @@ fn model_schedules_only_rust_or_python_normal_buffers_with_single_editor_selecti
         assert_eq!(
             m.can(Cmd::RustLocalDefinition),
             language == Some(Language::Rust)
+        );
+        assert_eq!(
+            m.can(Cmd::PythonNextUse),
+            language == Some(Language::Python)
         );
     }
     let p = dir.path().join("fixture.py");
@@ -402,7 +410,192 @@ fn rust_generation_and_mode_changes_retire_same_byte_or_away_and_back_replies() 
     let pending = arm(&mut jobs, edited);
     assert_eq!(
         jobs.accept(Some(edited), reply(pending)),
-        Some((Language::Rust, Outcome::Jump(4..8)))
+        Some((Language::Rust, Operation::Definition, Outcome::Jump(4..8)))
     );
     assert!(jobs.accept(Some(edited), reply(pending)).is_none());
+}
+
+const PY_USES: &str = concat!(
+    "# Ж猫🙂\n",
+    "def f(local: str):\n",
+    "    left = local\n",
+    "    return left + local"
+);
+
+fn py_use_offsets(text: &str) -> (u32, u32, u32) {
+    (
+        text.find("local").unwrap() as u32,
+        (text.find("left = ").unwrap() + "left = ".len()) as u32,
+        text.rfind("local").unwrap() as u32,
+    )
+}
+fn use_frame(text: &str, key: Key, origin: u32, dest: u32) -> Value {
+    let (definition, _, _) = py_use_offsets(text);
+    json!({
+        "schema_version": 1, "operation": "next-local-use", "language": "python",
+        "coordinate_system": COORDS, "source_bytes": text.len(), "query_byte": key.query(),
+        "result": {
+            "status":"found",
+            "origin":{"start":origin, "end":origin+5},
+            "target":{"start":dest, "end":dest+5},
+            "definition":{"start":definition,"end":definition+5},
+            "scope":{"start":text.find("def ").unwrap(),"end":text.len()}
+        }
+    })
+}
+
+#[test]
+fn next_use_menu_is_reachable_without_displacing_the_established_tail_shortcuts() {
+    use crate::model::Menu;
+
+    assert!(Menu::Edit.commands().contains(&Cmd::PythonNextUse));
+    assert!(Menu::All.commands().ends_with(&[
+        Cmd::PythonNextUse,
+        Cmd::NewFormStarter,
+        Cmd::RustLocalDefinition,
+    ]));
+}
+
+#[test]
+fn next_use_wire_full_selection_directions_and_wrap_on_normalized_utf16() {
+    let physical = PY_USES
+        .replacen('\n', "\r\n", 1)
+        .replace("str):\n", "str):\r");
+    let mut bytes = vec![255, 254];
+    for unit in physical.encode_utf16() {
+        bytes.extend(unit.to_le_bytes());
+    }
+    let doc = Document::from_bytes(&bytes).unwrap();
+    let text = doc.text();
+    assert_eq!(text, PY_USES);
+    let (definition, first, last) = py_use_offsets(&text);
+    for (origin, target) in [(definition, first), (first, last), (last, first)] {
+        for (cursor, anchor) in [
+            (origin + 1, origin + 1),
+            (origin, origin + 5),
+            (origin + 5, origin),
+        ] {
+            let k = key(&text, cursor, anchor);
+            let wire = raw(&use_frame(&text, k, origin, target));
+            assert_eq!(
+                next_use::read(k, &text, &wire),
+                Some(Outcome::Jump(u64::from(target)..u64::from(target + 5)))
+            );
+            assert!(read(k, &text, &wire).is_none());
+        }
+    }
+    let partial = key(&text, first, first + 2);
+    assert_eq!(
+        next_use::read(
+            partial,
+            &text,
+            &raw(&use_frame(&text, partial, first, last))
+        ),
+        Some(Outcome::Refused(Reason::NotAReference))
+    );
+    assert_eq!(doc.to_bytes().unwrap(), bytes);
+}
+
+#[test]
+fn next_use_wire_rejects_repeated_origin_destination_definition_bad_metadata_and_ranges() {
+    let (definition, first, last) = py_use_offsets(PY_USES);
+    let k = key(PY_USES, first + 1, first + 1);
+    let good = use_frame(PY_USES, k, first, last);
+    for (field, invalid) in [
+        ("/operation", json!("definition")),
+        ("/language", json!("rust")),
+        ("/schema_version", json!(2)),
+        ("/query_byte", json!(first)),
+        ("/source_bytes", json!(PY_USES.len() + 1)),
+        ("/coordinate_system", json!("utf16")),
+        (
+            "/result/origin/start",
+            json!(PY_USES.find('猫').unwrap() + 1),
+        ),
+        ("/result/target", json!({"start":first, "end":first+5})),
+        (
+            "/result/target",
+            json!({"start":definition, "end":definition+5}),
+        ),
+        ("/result/target/end", json!(last + 1000)),
+        ("/result/target/start", json!(last + 1)),
+        ("/result/scope/start", json!(0)),
+        ("/result/scope/end", json!(last)),
+    ] {
+        let mut frame = good.clone();
+        *frame.pointer_mut(field).unwrap() = invalid;
+        assert!(
+            next_use::read(k, PY_USES, &raw(&frame)).is_none(),
+            "{field}"
+        );
+    }
+    let mut wrong = good.clone();
+    wrong["path"] = json!("not a protocol field");
+    assert!(next_use::read(k, PY_USES, &raw(&wrong)).is_none());
+    let rust = Key {
+        language: Language::Rust,
+        ..k
+    };
+    assert!(next_use::read(rust, PY_USES, &raw(&good)).is_none());
+    let changed = PY_USES.replace(" + local", " + other");
+    assert_eq!(changed.len(), PY_USES.len());
+    assert!(next_use::read(k, &changed, &raw(&good)).is_none());
+    let mut empty = good.clone();
+    empty["result"] = json!({"status":"no_other_use"});
+    assert_eq!(
+        next_use::read(k, PY_USES, &raw(&empty)),
+        Some(Outcome::NoOtherUse)
+    );
+    empty["result"]["target"] = good["result"]["target"].clone();
+    assert!(next_use::read(k, PY_USES, &raw(&empty)).is_none());
+}
+
+#[test]
+fn next_use_and_f12_cannot_consume_each_others_replies_even_at_the_same_position() {
+    let (_, first, _) = py_use_offsets(PY_USES);
+    let k = key(PY_USES, first, first);
+    let mut j = Jobs::new(|_| panic!("this gate test starts no process"));
+    let old = arm_operation(&mut j, k, Operation::NextPythonUse);
+    let new = arm(&mut j, k);
+    assert!(j.accept(Some(k), reply(old)).is_none());
+    assert!(j.pending());
+    assert_eq!(
+        j.accept(Some(k), reply(new)),
+        Some((Language::Python, Operation::Definition, Outcome::Jump(4..8)))
+    );
+    let old = arm(&mut j, k);
+    let new = arm_operation(&mut j, k, Operation::NextPythonUse);
+    assert!(j.accept(Some(k), reply(old)).is_none());
+    assert_eq!(
+        j.accept(Some(k), reply(new)),
+        Some((
+            Language::Python,
+            Operation::NextPythonUse,
+            Outcome::Jump(4..8)
+        ))
+    );
+    assert!(j.accept(Some(k), reply(new)).is_none());
+    for stale in [
+        Key {
+            generation: k.generation + 1,
+            ..k
+        },
+        Key { tab: 2, ..k },
+        Key {
+            cursor: k.cursor + 1,
+            ..k
+        },
+        Key {
+            anchor: k.anchor + 1,
+            ..k
+        },
+    ] {
+        let t = arm_operation(&mut j, k, Operation::NextPythonUse);
+        j.observe(Some(stale));
+        j.observe(Some(k));
+        assert!(j.accept(Some(k), reply(t)).is_none());
+    }
+    let t = arm_operation(&mut j, k, Operation::NextPythonUse);
+    j.cancel();
+    assert!(j.accept(Some(k), reply(t)).is_none());
 }

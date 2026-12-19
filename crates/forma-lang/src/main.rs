@@ -3,14 +3,14 @@
 #![forbid(unsafe_code)]
 use forma_lang::{
     analyze, detect, folds::folds, highlight::highlight, python_local_definition,
-    rust_local_definition, Language, LANGUAGES, MAX_SOURCE_BYTES,
+    python_next_local_use, rust_local_definition, Language, LANGUAGES, MAX_SOURCE_BYTES,
 };
 use forma_text::{Document, PagedDocument};
 use serde::Serialize;
 use serde_json::json;
 use std::{
     error::Error,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, Read, Write},
     path::Path,
     process::ExitCode,
@@ -18,7 +18,7 @@ use std::{
 };
 
 const COORDS: &str = "normalized-utf8-bytes;half-open;one-based-lines-and-scalar-columns";
-const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python|javascript|typescript|c|cpp | folds-stdin rust|python | definition-stdin python|rust OFFSET";
+const USAGE:&str="forma-lang languages | symbols FILE | diagnostics FILE | goto FILE NAME | highlight FILE | folds FILE | analyze-stdin rust|python | highlight-stdin rust|python|javascript|typescript|c|cpp | folds-stdin rust|python | definition-stdin python|rust OFFSET | next-local-use-stdin python OFFSET";
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     serde_json::to_writer(&mut out, value)?;
@@ -36,6 +36,13 @@ fn read_snapshot() -> Result<Vec<u8>, Box<dyn Error>> {
         return Err("source exceeds 1 MiB UTF-8".into());
     }
     Ok(raw)
+}
+
+fn snapshot_offset(raw: &OsStr) -> Option<u32> {
+    raw.to_str()
+        .filter(|s| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|offset| *offset <= MAX_SOURCE_BYTES as u32)
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -59,14 +66,23 @@ fn run() -> Result<(), Box<dyn Error>> {
             } else {
                 return Err("only Python and explicit Rust local bindings are supported".into());
             };
-            let offset = offset
-                .to_str()
-                .filter(|s| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|offset| *offset <= MAX_SOURCE_BYTES as u32)
+            let offset = snapshot_offset(offset)
                 .ok_or("offset must be a decimal byte within the bounded snapshot")?;
             let raw = read_snapshot()?;
             return emit(&local_definition(
+                std::str::from_utf8(&raw)?,
+                offset,
+                &cancel,
+            )?);
+        }
+        if cmd == "next-local-use-stdin" {
+            if language != "python" {
+                return Err("next local use supports Python only".into());
+            }
+            let offset = snapshot_offset(offset)
+                .ok_or("offset must be a decimal byte within the bounded snapshot")?;
+            let raw = read_snapshot()?;
+            return emit(&python_next_local_use(
                 std::str::from_utf8(&raw)?,
                 offset,
                 &cancel,

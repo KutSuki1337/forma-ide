@@ -12,7 +12,7 @@ mod project_io;
 mod terminal_io;
 use crate::bytes::{self, Grid};
 use crate::db_schema;
-use crate::definition;
+use crate::definition::{self, Operation as LocalNavigation};
 use crate::fold_jobs::{self, Action as FoldAction, Intent as FoldIntent};
 use crate::folding::{SourcePosition, Status as FoldStatus};
 use crate::highlights::{self, Hub};
@@ -1033,12 +1033,18 @@ impl Shell {
             self.definition.observe(key);
         }
     }
-    fn jump_to_definition(&mut self, language: SourceLanguage) {
-        if !self.definition_editor_active() {
+    fn jump_to_local_name(&mut self, language: SourceLanguage, operation: LocalNavigation) {
+        if !operation.supports(language) || !self.definition_editor_active() {
             return;
         }
         if self.m.doc.len_bytes() > crate::lexical::MAX_INPUT_BYTES as u64 {
-            let note = if language == SourceLanguage::Rust {
+            let note = if operation == LocalNavigation::NextPythonUse {
+                self.m.lang.t(
+                    "Next Python local use supports files up to 1 MiB",
+                    "Переход к следующему локальному использованию Python доступен в файлах до 1 МиБ",
+                    "查找 Python 局部用法支持最大 1 MiB 的文件",
+                )
+            } else if language == SourceLanguage::Rust {
                 self.m.lang.t(
                     "Rust local binding supports files up to 1 MiB",
                     "Переход к локальной привязке Rust доступен в файлах до 1 МиБ",
@@ -1057,14 +1063,19 @@ impl Shell {
             .filter(|key| key.language() == language)
         {
             self.m.notice = None;
-            if !self.definition.start(key, self.m.doc.clone()) {
-                self.accept_definition_outcome(language, definition::Outcome::Unavailable);
+            if !self.definition.start(key, operation, self.m.doc.clone()) {
+                self.accept_definition_outcome(
+                    language,
+                    operation,
+                    definition::Outcome::Unavailable,
+                );
             }
         }
     }
     fn accept_definition_outcome(
         &mut self,
         language: SourceLanguage,
+        operation: LocalNavigation,
         outcome: definition::Outcome,
     ) {
         match outcome {
@@ -1075,7 +1086,7 @@ impl Shell {
             }
             other => {
                 self.m.notice = other
-                    .note(self.m.lang, language)
+                    .note(self.m.lang, language, operation)
                     .map(|note| (note.into(), false))
             }
         }
@@ -1311,8 +1322,15 @@ impl Shell {
                 self.prompt(Prompt::Symbols);
                 self.picker.open(self.tabs.active(), &self.m);
             }
-            LocalDefinition => self.jump_to_definition(SourceLanguage::Python),
-            RustLocalDefinition => self.jump_to_definition(SourceLanguage::Rust),
+            LocalDefinition => {
+                self.jump_to_local_name(SourceLanguage::Python, LocalNavigation::Definition)
+            }
+            RustLocalDefinition => {
+                self.jump_to_local_name(SourceLanguage::Rust, LocalNavigation::Definition)
+            }
+            PythonNextUse => {
+                self.jump_to_local_name(SourceLanguage::Python, LocalNavigation::NextPythonUse)
+            }
             SymbolRow(i) => self.pick(i),
             ProjectFind => self.project_prompt(),
             ProjectRow(index) => {
@@ -2048,9 +2066,13 @@ impl Shell {
             return;
         }
         if self.m.overlay.is_none() {
-            if self.mods.is_empty() && k == Key::Named(NamedKey::F12) {
+            if (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
+                && k == Key::Named(NamedKey::F12)
+            {
                 if !e.repeat {
-                    let action = if self
+                    let action = if shift {
+                        Cmd::PythonNextUse
+                    } else if self
                         .m
                         .doc
                         .path()
@@ -2805,8 +2827,9 @@ impl ApplicationHandler<Complete> for Shell {
             }
             Complete::Definition(reply) => {
                 let active = self.definition_key();
-                if let Some((language, outcome)) = self.definition.accept(active, reply) {
-                    self.accept_definition_outcome(language, outcome);
+                if let Some((language, operation, outcome)) = self.definition.accept(active, reply)
+                {
+                    self.accept_definition_outcome(language, operation, outcome);
                 }
                 return;
             }
@@ -2830,7 +2853,7 @@ impl ApplicationHandler<Complete> for Shell {
         }
         // A live-position check on reply is not enough: the user can move
         // away and back to the same caret/selection before the reply arrives.
-        // Retire the ticket at input time; ignore a held F12 or passive hover.
+        // Retire the ticket at input time; ignore held navigation keys and passive hover.
         let retire_definition = match &event {
             WindowEvent::KeyboardInput {
                 event,
@@ -2839,7 +2862,7 @@ impl ApplicationHandler<Complete> for Shell {
             } => {
                 event.state == ElementState::Pressed
                     && !(event.repeat
-                        && self.mods.is_empty()
+                        && (self.mods.is_empty() || self.mods == ModifiersState::SHIFT)
                         && event.logical_key.as_ref() == Key::Named(NamedKey::F12))
             }
             WindowEvent::MouseInput {

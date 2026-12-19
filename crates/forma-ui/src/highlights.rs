@@ -2,7 +2,7 @@
 //! is a bounded immutable snapshot on a pipe, never a project path or tempfile.
 use crate::{
     bundled::Sidecar,
-    definition::MAX_FRAME_BYTES,
+    definition::{Operation, MAX_FRAME_BYTES},
     lexical::{Language, Lexical, MAX_INPUT_BYTES, MAX_REPLY_BYTES},
     model::Model,
     tabs::TabId,
@@ -88,7 +88,7 @@ enum Query {
     Folds,
     Highlight,
     Symbols,
-    Definition(u32),
+    Navigation(Operation, u32),
 }
 fn response(
     mode: Query,
@@ -97,10 +97,12 @@ fn response(
     worker: &Path,
     current: impl Fn() -> bool,
 ) -> Option<(String, Vec<u8>)> {
-    if (!matches!(mode, Query::Highlight) && !language.supports_structure())
-        || (matches!(mode, Query::Definition(_))
-            && !matches!(language, Language::Python | Language::Rust))
-    {
+    let supported = match mode {
+        Query::Highlight => true,
+        Query::Navigation(operation, _) => operation.supports(language),
+        Query::Symbols | Query::Folds => language.supports_structure(),
+    };
+    if !supported {
         return None;
     }
     if !current() || doc.len_bytes() > MAX_INPUT_BYTES as u64 {
@@ -114,11 +116,11 @@ fn response(
         Query::Folds => ("folds-stdin", MAX_REPLY_BYTES),
         Query::Highlight => ("highlight-stdin", MAX_REPLY_BYTES),
         Query::Symbols => ("analyze-stdin", MAX_REPLY_BYTES),
-        Query::Definition(_) => ("definition-stdin", MAX_FRAME_BYTES),
+        Query::Navigation(operation, _) => (operation.arg(), MAX_FRAME_BYTES),
     };
     let spec = CommandSpec::new(worker).args([arg, language.arg()]);
     let spec = match mode {
-        Query::Definition(at) => spec.arg(at.to_string()),
+        Query::Navigation(_, at) => spec.arg(at.to_string()),
         _ => spec,
     };
     let spec = spec
@@ -173,20 +175,28 @@ pub(super) fn analyze_symbols(
     let worker = Sidecar::Language.installed()?;
     response(Query::Symbols, doc, language, &worker, current)
 }
-pub(super) fn local_definition(
+pub(super) fn local_navigation(
     doc: &Document,
     language: Language,
+    operation: Operation,
     at: u32,
     current: &impl Fn() -> bool,
 ) -> Option<(String, Vec<u8>)> {
-    if !current()
+    if !operation.supports(language)
+        || !current()
         || u64::from(at) > doc.len_bytes()
         || doc.path().and_then(Language::for_structure_path) != Some(language)
     {
         return None;
     }
     let worker = Sidecar::Language.installed()?;
-    response(Query::Definition(at), doc, language, &worker, current)
+    response(
+        Query::Navigation(operation, at),
+        doc,
+        language,
+        &worker,
+        current,
+    )
 }
 pub(super) fn analyze_folds(
     doc: &Document,
@@ -395,7 +405,28 @@ mod tests {
             Language::Cpp,
         ] {
             assert!(response(
-                Query::Definition(17),
+                Query::Navigation(Operation::Definition, 17),
+                &doc,
+                language,
+                Path::new("not an installed worker"),
+                || panic!("wrong language reached transport work"),
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn next_use_rejects_all_non_python_modes_before_read_or_launch() {
+        let doc = Document::from_bytes(b"def f(x): return x").unwrap();
+        for language in [
+            Language::Rust,
+            Language::JavaScript,
+            Language::TypeScript,
+            Language::C,
+            Language::Cpp,
+        ] {
+            assert!(response(
+                Query::Navigation(Operation::NextPythonUse, 17),
                 &doc,
                 language,
                 Path::new("not an installed worker"),

@@ -1,5 +1,7 @@
 //! Single-snapshot, deliberately conservative Python local binding navigation.
 //! Declaration lists and written names cannot establish reference identity.
+pub(crate) mod next_use;
+
 use super::{parse, Parsed};
 use crate::{active, check_analysis_source, parse_on_bounded_stack, Error, Language, MAX_DEPTH};
 use rustpython_parser::{
@@ -149,6 +151,24 @@ fn resolve(
     module: &[Stmt],
     cancel: &AtomicBool,
 ) -> Result<DefinitionResult, Error> {
+    Ok(match scan(source, query, module, cancel, false)? {
+        Scan::Walk(walk) => walk.definition(),
+        Scan::Refused(reason) => missing(reason),
+    })
+}
+
+enum Scan<'a> {
+    Walk(Walk<'a>),
+    Refused(NoDefinition),
+}
+
+fn scan<'a>(
+    source: &'a str,
+    query: u32,
+    module: &'a [Stmt],
+    cancel: &'a AtomicBool,
+    collect_uses: bool,
+) -> Result<Scan<'a>, Error> {
     for statement in module {
         active(cancel)?;
         let scope = DefinitionRange::checked(source, statement.range())?;
@@ -156,18 +176,18 @@ fn resolve(
             continue;
         }
         let Stmt::FunctionDef(function) = statement else {
-            return Ok(missing(NoDefinition::UnsupportedScope));
+            return Ok(Scan::Refused(NoDefinition::UnsupportedScope));
         };
         if !function.decorator_list.is_empty() || !function.type_params.is_empty() {
-            return Ok(missing(NoDefinition::UnsupportedScope));
+            return Ok(Scan::Refused(NoDefinition::UnsupportedScope));
         }
         let first = function.body.first().ok_or(Error::InvalidSpan)?;
         let first = DefinitionRange::checked(source, first.range())?;
         if !scope.contains(first) {
             return Err(Error::InvalidSpan);
         }
-        if query < first.start {
-            return Ok(missing(NoDefinition::NotAReference));
+        if query < first.start && !collect_uses {
+            return Ok(Scan::Refused(NoDefinition::NotAReference));
         }
         let scan = Walk {
             source,
@@ -177,14 +197,15 @@ fn resolve(
             visits: 0,
             bindings: BTreeMap::new(),
             reference: None,
+            uses: collect_uses.then(Uses::default),
         };
         return match scan.function(function, first.start) {
-            Ok(result) => Ok(result),
-            Err(Stop::Unsupported) => Ok(missing(NoDefinition::UnsupportedScope)),
+            Ok(walk) => Ok(Scan::Walk(walk)),
+            Err(Stop::Unsupported) => Ok(Scan::Refused(NoDefinition::UnsupportedScope)),
             Err(Stop::Error(error)) => Err(error),
         };
     }
-    Ok(missing(NoDefinition::NotAReference))
+    Ok(Scan::Refused(NoDefinition::NotAReference))
 }
 
 struct Binding {
@@ -193,6 +214,15 @@ struct Binding {
     kind: BindingKind,
     repeated: bool,
 }
+type LocatedName<'a> = (&'a str, DefinitionRange);
+
+#[derive(Default)]
+struct Uses<'a> {
+    origin_binding: Option<LocatedName<'a>>,
+    // The existing visited-node cap bounds this to one record per name load.
+    loads: Vec<LocatedName<'a>>,
+}
+
 struct Walk<'a> {
     source: &'a str,
     scope: DefinitionRange,
@@ -200,7 +230,8 @@ struct Walk<'a> {
     cancel: &'a AtomicBool,
     visits: usize,
     bindings: BTreeMap<&'a str, Binding>,
-    reference: Option<(&'a str, DefinitionRange)>,
+    reference: Option<LocatedName<'a>>,
+    uses: Option<Uses<'a>>,
 }
 enum Stop {
     Unsupported,
@@ -279,6 +310,12 @@ impl<'a> Walk<'a> {
         if identifier.end > available || available > self.scope.end {
             return Err(Error::InvalidSpan.into());
         }
+        if let Some(uses) = &mut self.uses {
+            if identifier.has(self.query) && uses.origin_binding.replace((id, identifier)).is_some()
+            {
+                return Err(Error::InvalidSpan.into());
+            }
+        }
         match self.bindings.entry(id) {
             Entry::Vacant(slot) => {
                 slot.insert(Binding {
@@ -304,7 +341,7 @@ impl<'a> Walk<'a> {
         mut self,
         function: &'a ast::StmtFunctionDef,
         body_start: u32,
-    ) -> Result<DefinitionResult, Stop> {
+    ) -> Result<Self, Stop> {
         let args = &function.args;
         for param in args
             .posonlyargs
@@ -351,24 +388,34 @@ impl<'a> Walk<'a> {
             }
         }
         active(self.cancel)?;
-        let Some((id, reference)) = self.reference else {
-            return Ok(missing(NoDefinition::NotAReference));
-        };
-        let Some(target) = self.bindings.get(id) else {
-            return Ok(missing(NoDefinition::NoLocalBinding));
-        };
+        Ok(self)
+    }
+
+    fn unique_binding(&self, id: &str) -> Result<&Binding, NoDefinition> {
+        let target = self.bindings.get(id).ok_or(NoDefinition::NoLocalBinding)?;
         if target.repeated {
-            return Ok(missing(NoDefinition::AmbiguousBinding));
+            return Err(NoDefinition::AmbiguousBinding);
         }
+        Ok(target)
+    }
+
+    fn definition(&self) -> DefinitionResult {
+        let Some((id, reference)) = self.reference else {
+            return missing(NoDefinition::NotAReference);
+        };
+        let target = match self.unique_binding(id) {
+            Ok(target) => target,
+            Err(reason) => return missing(reason),
+        };
         if target.available > reference.start {
-            return Ok(missing(NoDefinition::BeforeBinding));
+            return missing(NoDefinition::BeforeBinding);
         }
-        Ok(DefinitionResult::Found {
+        DefinitionResult::Found {
             reference,
             definition: target.identifier,
             scope: self.scope,
             binding: target.kind,
-        })
+        }
     }
 
     fn expr(&mut self, expr: &'a Expr, depth: usize) -> Result<(), Stop> {
@@ -383,6 +430,9 @@ impl<'a> Walk<'a> {
                 let range = self.identifier(id, name.range, false)?;
                 if range.has(self.query) && self.reference.replace((id, range)).is_some() {
                     return Err(Error::InvalidSpan.into());
+                }
+                if let Some(uses) = &mut self.uses {
+                    uses.loads.push((id, range));
                 }
             }
             Expr::Constant(_) => (),
