@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use forma_data::ollama_ask::{
-    ask_local, validate_target, End, Error as AskError, Limits, MAX_QUESTION_BYTES,
+    ask_local, validate_target, End, Error as AskError, Limits, Statistics, MAX_QUESTION_BYTES,
 };
 use forma_data::provider_fixture::{self, Error as FixtureError, Protocol};
 use std::{
@@ -10,7 +10,7 @@ use std::{
 };
 
 type Error = Box<dyn std::error::Error>;
-const HELP:&str="forma-ask http://127.0.0.1:PORT MODEL:TAG --trust-local [--timeout-ms N] [--max-bytes N] [--max-tokens N]\nforma-ask inspect-response PROTOCOL EXPECTED_MODEL FIXTURE.json\n\nOne typed question to a selected, already installed text model. Use only a trusted Ollama server whose operator has disabled cloud mode (OLLAMA_NO_CLOUD=1). An interactive terminal is required. No prompt arguments, project/file reads, tools, downloads, credentials, history, or provider fallback. Ctrl+C cancels.\n\ninspect-response  Inspect one local synthetic completed-text JSON fixture without contacting a provider. Select anthropic-messages, openai-responses, or compatible-chat-completions explicitly. Shows only a reported model match and reported token counts; cost unknown, execution disabled. Not a complete protocol validator or identity proof.";
+const HELP:&str="forma-ask http://127.0.0.1:PORT MODEL:TAG --trust-local [--timeout-ms N] [--max-bytes N] [--max-tokens N] [--usage-json]\nforma-ask inspect-response PROTOCOL EXPECTED_MODEL FIXTURE.json\n\nOne typed question to a selected, already installed text model. Use only a trusted Ollama server whose operator has disabled cloud mode (OLLAMA_NO_CLOUD=1). An interactive terminal is required. No prompt arguments, project/file reads, tools, downloads, credentials, history, or provider fallback. Ctrl+C cancels.\n\n--usage-json  After successful Ask completion, write a single versioned JSON line to stderr, not stdout. Reported token counts are decimal strings, or null if unknown; cost is unknown. Failures still use normal diagnostics and do not emit a usage record.\n\ninspect-response  Inspect one local synthetic completed-text JSON fixture without contacting a provider. Select anthropic-messages, openai-responses, or compatible-chat-completions explicitly. Shows only a reported model match and reported token counts; cost unknown, execution disabled. Not a complete protocol validator or identity proof.";
 
 fn main() -> ExitCode {
     match run() {
@@ -56,10 +56,12 @@ fn run() -> Result<(), Error> {
         .into_string()
         .map_err(|_| "invalid model name")?;
     let mut trusted = false;
+    let mut usage_json = false;
     let mut limits = Limits::default();
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--trust-local") => trusted = true,
+            Some("--usage-json") => usage_json = true,
             Some("--timeout-ms") => {
                 limits.timeout_ms = args
                     .next()
@@ -131,8 +133,32 @@ fn run() -> Result<(), Error> {
         out.flush()?;
     }
     let stats = answer?;
-    if stats.end == End::Length {
+    if usage_json {
+        write_usage_json(stats, io::stderr().lock())?;
+    } else if stats.end == End::Length {
         eprintln!("forma-ask: the model stopped at its generation limit");
     }
     Ok(())
+}
+
+fn write_usage_json(stats: Statistics, mut out: impl Write) -> io::Result<()> {
+    let end = match stats.end {
+        End::Stop => "stop",
+        End::Length => "length",
+        End::Other => "other",
+    };
+    // Use decimal strings for exact u64 round-trips even in JSON consumers
+    // with limited number precision. Missing counters are not estimated.
+    let mut line = serde_json::to_vec(&serde_json::json!({
+        "format":"forma-ollama-usage", "version":1, "end":end,
+        "reported_usage":{
+            "input_tokens":stats.input_tokens.map(|count| count.to_string()),
+            "output_tokens":stats.output_tokens.map(|count| count.to_string()),
+        },
+        "cost":"unknown",
+    }))
+    .map_err(io::Error::from)?;
+    line.push(b'\n');
+    out.write_all(&line)?;
+    out.flush()
 }

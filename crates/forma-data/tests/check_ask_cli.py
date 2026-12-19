@@ -18,6 +18,17 @@ from pathlib import Path
 
 QUESTION = 'Скажи «привет» на китайском 🦀'
 MARK = 'opaque-fictional-fixture-content'
+PROMPT = b'Type one non-sensitive question for the selected local model:\n'
+USAGE_FINAL = {
+    'usage-missing': {'eval_count': None},
+    'usage-zero': {'prompt_eval_count': 0, 'eval_count': 0},
+    'usage-exact': {'prompt_eval_count': (1 << 64) - 1, 'eval_count': 4},
+    'usage-length': {'prompt_eval_count': 5, 'eval_count': 512, 'done_reason': 'length'},
+    'usage-other': {'prompt_eval_count': 7, 'done_reason': MARK},
+    'usage-bad-counter': {'prompt_eval_count': '4', 'eval_count': 1},
+    'usage-over-cap': {'prompt_eval_count': 5, 'eval_count': 513},
+    'usage-after-done': {'prompt_eval_count': 8, 'eval_count': 2},
+}
 
 
 class Api(BaseHTTPRequestHandler):
@@ -25,6 +36,12 @@ class Api(BaseHTTPRequestHandler):
 
     def log_message(self, *_):
         pass
+
+    def parse_request(self):
+        accepted = super().parse_request()
+        if accepted:
+            self.server.requests.append((self.command, self.path))
+        return accepted
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -76,6 +93,8 @@ class Api(BaseHTTPRequestHandler):
                 self.chunk(pieces('incomplete text'))
             elif mode == 'huge':
                 self.chunk(pieces('x' * 4000))
+            elif mode in USAGE_FINAL:
+                self.usage_chat(mode)
             else:
                 # Fragment the UTF-8 bytes themselves, not just JSON lines.
                 first = pieces('你好 🦀')
@@ -100,6 +119,20 @@ class Api(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
+    def usage_chat(self, mode):
+        def record(content, done, fields):
+            data = {'done': done, 'model': MARK,
+                    'message': {'role': 'assistant', 'content': content, 'thinking': MARK},
+                    **fields}
+            self.chunk(json.dumps(data, ensure_ascii=False).encode() + b'\n')
+
+        # Counters on a nonterminal frame must not become final observations.
+        record('你好 🦀', False, {'prompt_eval_count': 59, 'eval_count': 9})
+        record('!\x1b[0m', True, {'done_reason': 'stop', **USAGE_FINAL[mode]})
+        if mode == 'usage-after-done':
+            # Even valid final counters are withheld if the stream fails later.
+            self.chunk(json.dumps({'error': MARK}).encode() + b'\n')
+
     def chunk(self, data):
         self.wfile.write(f'{len(data):x}\r\n'.encode() + data + b'\r\n')
 
@@ -123,6 +156,7 @@ def verify(binary):
 
         before = snapshot_paths()
         server.visits = []
+        server.requests = []
         server.release = threading.Event()
         server.transport_closed = threading.Event()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -131,32 +165,40 @@ def verify(binary):
         env = {k: os.environ[k] for k in ('PATH', 'SystemRoot', 'TEMP', 'TMP') if k in os.environ}
         env.update({'API_KEY': MARK, 'AUTHORIZATION': MARK, 'HTTP_PROXY': 'http://127.0.0.1:1', 'HOME': home, 'XDG_CACHE_HOME': str(isolated / 'cache'), 'XDG_CONFIG_HOME': str(isolated / 'config'), 'XDG_STATE_HOME': str(isolated / 'state'), 'TMPDIR': home})
 
-        def cli(mode, *flags, cancel=False, partial=False, addr=origin):
+        def cli(mode, *flags, cancel=False, partial=False, addr=origin, split_stderr=False):
             master, slave = pty.openpty()
             tty.setraw(slave)
             cmd = [str(binary), addr, 'fixture:' + mode, '--trust-local', *flags]
-            visits_before_enter = len(server.visits)
-            child = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=project, close_fds=True)
+            requests_before_enter = len(server.requests)
+            child = subprocess.Popen(cmd, stdin=slave, stdout=slave,
+                                     stderr=subprocess.PIPE if split_stderr else slave,
+                                     env=env, cwd=project, close_fds=True)
             os.close(slave)
             received = bytearray()
+            diagnostics = bytearray()
+            readers = {master: received}
+            if child.stderr is not None:
+                readers[child.stderr.fileno()] = diagnostics
             entered = False
             action = False
             try:
                 end = time.monotonic() + 7
-                while time.monotonic() < end:
-                    if not select.select([master], [], [], max(0, end-time.monotonic()))[0]:
-                        break
-                    try:
-                        chunk = os.read(master, 16384)
-                    except OSError as e:
-                        if e.errno == errno.EIO:
-                            break
-                        raise
-                    if not chunk:
-                        break
-                    received.extend(chunk)
-                    if not entered and b'Type one non-sensitive question' in received:
-                        assert len(server.visits) == visits_before_enter, 'client contacted backend before user input'
+                while readers and time.monotonic() < end:
+                    ready, _, _ = select.select(readers, [], [], max(0, end-time.monotonic()))
+                    for fd in ready:
+                        try:
+                            chunk = os.read(fd, 16384)
+                        except OSError as e:
+                            if fd != master or e.errno != errno.EIO:
+                                raise
+                            chunk = b''
+                        if not chunk:
+                            del readers[fd]
+                            continue
+                        readers[fd].extend(chunk)
+                        assert len(readers[fd]) <= 64 * 1024, 'unexpected excess fixture output'
+                    if not entered and PROMPT in received:
+                        assert len(server.requests) == requests_before_enter, 'client contacted backend before user input'
                         os.write(master, (QUESTION + '\n').encode())
                         entered = True
                     if not action and '你好 🦀'.encode() in received:
@@ -166,21 +208,33 @@ def verify(binary):
                         if cancel:
                             child.send_signal(signal.SIGINT)
                         action = True
+                assert not readers, 'fixture did not close its output pipes'
                 if partial:
                     assert action, 'fixture should have delivered one visible partial result'
                 code = child.wait(timeout=2)
-                answer = received.decode('utf-8')
-                assert MARK not in answer and QUESTION not in answer and '\x1b' not in answer
-                return code, answer
+                combined = received + diagnostics
+                assert MARK.encode() not in combined and QUESTION.encode() not in combined and b'\x1b' not in combined
+                if split_stderr:
+                    return code, bytes(received), bytes(diagnostics)
+                return code, received.decode('utf-8', 'strict')
             finally:
                 os.close(master)
                 if child.poll() is None:
                     child.kill()
                     child.wait(timeout=2)
+                if child.stderr is not None:
+                    child.stderr.close()
 
         try:
             noninteractive = subprocess.run([str(binary), origin, 'fixture:live', '--trust-local'], input=QUESTION + '\n', capture_output=True, encoding='utf-8', timeout=3, env=env, cwd=project)
             assert noninteractive.returncode != 0 and not server.visits
+            noninteractive_usage = subprocess.run(
+                [str(binary), origin, 'fixture:usage-zero', '--trust-local', '--usage-json'],
+                input=(QUESTION + '\n').encode(), capture_output=True, timeout=3, env=env, cwd=project,
+            )
+            assert noninteractive_usage.returncode == 1 and not noninteractive_usage.stdout
+            assert noninteractive_usage.stderr == b'forma-ask: an interactive terminal is required; piped questions/output are disabled\n'
+            assert not server.requests
             assert cli('live', addr='http://192.0.2.1:8000')[0] != 0 and not server.visits
             code, answer = cli('live', '--max-tokens', '12', partial=True)
             assert code == 0 and '你好 🦀!�[0m' in answer, answer
@@ -199,6 +253,7 @@ def verify(binary):
             server.transport_closed.clear()
             code, answer = cli('cancel', cancel=True, partial=True)
             assert code == 130 and 'cancelled' in answer and server.transport_closed.wait(2)
+            verify_usage(cli, server)
             for path, body, headers in server.visits:
                 assert not {'authorization', 'cookie', 'proxy-authorization', 'x-api-key'} & headers
                 assert MARK not in json.dumps(body)
@@ -215,6 +270,62 @@ def verify(binary):
             server.release.set()
             server.shutdown()
             thread.join(timeout=3)
+
+
+def verify_usage(cli, server):
+    expected_answer = PROMPT + '你好 🦀!�[0m\n'.encode()
+    both = [('POST', '/api/show'), ('POST', '/api/chat')]
+
+    def unique_fields(pairs):
+        record = dict(pairs)
+        assert len(record) == len(pairs)
+        return record
+
+    def counted(mode, *flags, paths=both, **kwargs):
+        start = len(server.requests)
+        result = cli(mode, *flags, split_stderr=True, **kwargs)
+        assert server.requests[start:] == paths, 'usage option changed HTTP request count or route'
+        return result
+
+    for mode, inputs, outputs, end in (
+        ('usage-missing', None, None, 'stop'),
+        ('usage-zero', '0', '0', 'stop'),
+        ('usage-exact', '18446744073709551615', '4', 'stop'),
+        ('usage-length', '5', '512', 'length'),
+        ('usage-other', '7', None, 'other'),
+    ):
+        legacy = b'forma-ask: the model stopped at its generation limit\n' if end == 'length' else b''
+        assert counted(mode) == (0, expected_answer, legacy)
+        code, stdout, stderr = counted(mode, '--usage-json')
+        assert code == 0 and stdout == expected_answer
+        assert 0 < len(stderr) <= 256 and stderr.endswith(b'\n') and len(stderr.splitlines()) == 1
+        assert b'fixture:' not in stderr and b'localhost' not in stderr and b'127.0.0.1' not in stderr
+        assert json.loads(stderr.decode('ascii'), object_pairs_hook=unique_fields) == {
+            'format': 'forma-ollama-usage', 'version': 1, 'end': end, 'cost': 'unknown',
+            'reported_usage': {'input_tokens': inputs, 'output_tokens': outputs},
+        }
+
+    for mode, paths, diagnostic in (
+        ('reroute', both[:1], b'local Ollama Preflight returned HTTP 302; raw payload withheld'),
+        ('tool', both, b'Ollama returned a tool or non-assistant message; not executed'),
+        ('error', both, b'Ollama reported a stream error; raw message withheld'),
+        ('torn', both, b'Ollama response ended before a valid final record'),
+        ('usage-bad-counter', both, b'invalid or unsupported Ollama response; raw payload withheld'),
+        ('usage-over-cap', both, b'Ollama reported a token count above the requested generation cap'),
+        ('usage-after-done', both, b'invalid or unsupported Ollama response; raw payload withheld'),
+    ):
+        code, _, stderr = counted(mode, '--usage-json', paths=paths)
+        assert code == 1 and stderr == b'forma-ask: ' + diagnostic + b'\n'
+    for mode, opts, cancel, code, diagnostic in (
+        ('cancel', (), True, 130, b'Ollama Ask cancelled; output may be incomplete'),
+        ('deadline', ('--timeout-ms', '750'), False, 1, b'Ollama Ask deadline expired; output may be incomplete'),
+    ):
+        server.transport_closed.clear()
+        outcome, _, stderr = counted(mode, '--usage-json', *opts, cancel=cancel, partial=True)
+        assert outcome == code and stderr == b'forma-ask: ' + diagnostic + b'\n'
+        assert server.transport_closed.wait(2)
+    print('PASS: opt-in usage JSON exactly one stderr record on success; identical stdout, '
+          'unknown/zero/exact counts, no failure usage, exact POST count and route.')
 
 
 if __name__ == '__main__':
