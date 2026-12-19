@@ -226,9 +226,15 @@ fn focus_navigation_and_disabled_table_never_queue_rows() {
     assert!(!v.activate(4, false, Action::Preview));
     assert!(!v.activate(9, true, Action::Preview));
     v.cycle_focus(false, true);
+    assert_eq!(v.focus(true), Focus::Relationships);
+    assert_eq!(
+        v.keyboard_action(true, false, false),
+        Some(Action::InspectRelationships)
+    );
+    v.cycle_focus(false, true);
     assert_eq!(v.focus(true), Focus::Tables);
     v.cycle_focus(true, true);
-    assert_eq!(v.focus(true), Focus::Action);
+    assert_eq!(v.focus(true), Focus::Relationships);
     v.reflow(2, 2, false);
     assert_eq!(v.focus(true), Focus::Detail);
     v.select_table(2, 2);
@@ -303,6 +309,7 @@ fn navigating_real_rows_resets_column_view_and_keeps_index_visible() {
                     })
                     .collect(),
                 sampleable: true,
+                inspectable: true,
             })
             .collect(),
     );
@@ -319,4 +326,50 @@ fn navigating_real_rows_resets_column_view_and_keeps_index_visible() {
         ),
         (0, 0, 0)
     );
+}
+
+#[test]
+fn relationship_action_never_queries_on_selection_or_accepts_stale_and_wrong_result() {
+    let mut viewer = ready(4);
+    for selection in [1, 2, 0] {
+        viewer.select_table(selection, 3);
+        assert!(viewer.key.is_none() && viewer.shared.queue.lock().unwrap().latest.is_none());
+        assert!(!viewer.showing_detail());
+    }
+    assert!(!viewer.activate(4, false, Action::InspectRelationships));
+    assert!(!viewer.activate(9, true, Action::InspectRelationships));
+    viewer.select_table(2, 3);
+    assert!(!viewer.can_sample_selection());
+    assert!(viewer.relationship_action(true)); // metadata works on a wide catalog selection
+    assert!(viewer.activate(4, true, Action::InspectRelationships));
+    let old = viewer.key.unwrap();
+    let refusal = |key| Reply {
+        key,
+        data: Err(Failure::SelectionMismatch),
+    };
+    assert_eq!(old.target, Target::Relationships(2));
+    assert!(matches!(viewer.relationships, Relationships::Loading));
+    assert!(!viewer.activate(4, true, Action::InspectRelationships));
+    assert!(!viewer.accept(4, rows(old)));
+    assert!(!viewer.accept(9, refusal(old)));
+    viewer.select_table(1, 3);
+    assert!(!viewer.showing_detail() && viewer.shared.queue.lock().unwrap().latest.is_none());
+    assert!(!viewer.accept(4, refusal(old)));
+    assert!(viewer.activate(4, true, Action::InspectRelationships));
+    let new = viewer.key.unwrap();
+    viewer.reflow(2, 2, false);
+    assert_eq!(viewer.key, Some(new));
+    assert!(viewer.accept(4, refusal(new)));
+    assert!(matches!(
+        viewer.relationships,
+        Relationships::Refused(Failure::SelectionMismatch)
+    ));
+    assert!(!viewer.accept(4, refusal(new)));
+    assert!(viewer.activate(4, false, Action::Back));
+    assert!(!viewer.showing_detail());
+    assert!(viewer.activate(4, true, Action::Preview));
+    assert!(!viewer.accept(4, refusal(new)));
+    let last = viewer.key.unwrap();
+    viewer.close();
+    assert!(!viewer.accept(4, rows(last)));
 }

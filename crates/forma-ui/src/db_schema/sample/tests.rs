@@ -9,6 +9,7 @@ fn table() -> Table {
             declared_type: "NUMERIC(9,2)".into(),
         }],
         sampleable: true,
+        inspectable: true,
     }
 }
 fn encode(rows: Vec<Vec<Value>>, truncated: bool) -> Vec<u8> {

@@ -1,7 +1,9 @@
 //! Carbon snapshot overlay. Catalog identifiers and the optional bounded cells
 //! use uncached text runs and have no editor clipboard or export pathways.
 use super::*;
-use crate::db_schema::{self, Action, Focus, List, Rows, State, Viewer};
+use crate::db_schema::{
+    self, Action, Focus, List, RelationshipEntry, Relationships, Rows, State, TermKind, Viewer,
+};
 
 const ROW: f32 = 26.;
 const HEAD: f32 = 26.;
@@ -286,6 +288,8 @@ pub(super) fn show(f: &mut Frame, t: &mut Text, m: &Model, v: &Viewer, i: &mut I
             if let Some(table) = tables.get(v.selection.table) {
                 if v.showing_rows() {
                     row_inspector(f, t, l, v, i, g, table);
+                } else if v.showing_relationships() {
+                    relationship_inspector(f, t, l, v, g);
                 } else {
                     columns_list(f, t, m, v, i, dt, g, table);
                 }
@@ -308,6 +312,7 @@ fn footer(f: &mut Frame, t: &mut Text, l: Lang, v: &Viewer, i: &Interact, g: Geo
                 Cmd::DatabasePreview,
                 l.t("Preview rows", "Показать строки", "预览行"),
             ),
+            Action::InspectRelationships => unreachable!("not the primary footer action"),
             Action::Back => (
                 Cmd::DatabaseBackToSchema,
                 l.t("Back to schema", "К схеме", "返回架构"),
@@ -318,7 +323,26 @@ fn footer(f: &mut Frame, t: &mut Text, l: Lang, v: &Viewer, i: &Interact, g: Geo
         ui(t, f, a.inset(9., 0.), caption, TEXT);
         r.w = (a.x - r.x - 8.).max(0.);
     }
-    let help = if let Some(Action::Preview) = footer_action {
+    if v.relationship_action(usable) {
+        let width = r.w.min(158.);
+        let a = Rect::new(r.right() - width, r.y, width, r.h);
+        control(
+            f,
+            i,
+            a,
+            Cmd::DatabaseRelationships,
+            true,
+            v.focus(usable) == Focus::Relationships,
+        );
+        let caption = if width >= 137. {
+            l.t("Indexes & keys", "Индексы и связи", "索引与外键")
+        } else {
+            l.t("Relations", "Связи", "索引与外键")
+        };
+        ui(t, f, a.inset(9., 0.), caption, TEXT);
+        r.w = (a.x - r.x - 8.).max(0.);
+    }
+    let help = if matches!(footer_action, Some(Action::Preview)) || v.relationship_action(usable) {
         if compact {
             l.t("Reopens snapshot", "Читает снимок снова", "重新读取快照")
         } else {
@@ -350,6 +374,20 @@ fn footer(f: &mut Frame, t: &mut Text, l: Lang, v: &Viewer, i: &Interact, g: Geo
                 "← → rows · ↑ ↓ fields",
                 "← → строки · ↑ ↓ поля",
                 "← → 行 · ↑ ↓ 字段",
+            )
+        }
+    } else if v.showing_relationships() {
+        if usable {
+            l.t(
+                "Metadata only · ↑ ↓ navigate",
+                "Только схема · ↑ ↓ выбор",
+                "仅元数据 · ↑ ↓ 导航",
+            )
+        } else {
+            l.t(
+                "Enlarge to see relationships",
+                "Увеличьте окно для просмотра связей",
+                "放大窗口查看关系",
             )
         }
     } else if v.showing_rows() {
@@ -412,6 +450,144 @@ fn pane(f: &mut Frame, r: Rect, focus: bool) {
         CHROME,
     );
 }
+fn relationship_inspector(f: &mut Frame, t: &mut Text, l: Lang, v: &Viewer, g: Geometry) {
+    let a = g.columns;
+    let fits = g.preview_fits();
+    pane(f, a, v.focus(fits) == Focus::Detail);
+    if !fits {
+        return;
+    }
+    ui(
+        t,
+        f,
+        Rect::new(a.x + 10., a.y, a.w - 20., HEAD),
+        l.t(
+            "Indexes & foreign keys",
+            "Индексы и внешние ключи",
+            "索引与外键",
+        ),
+        TEXT,
+    );
+    let report = match &v.relationships {
+        Relationships::Off => return,
+        Relationships::Loading => {
+            ui(
+                t,
+                f,
+                Rect::new(a.x + 10., a.y + HEAD, a.w - 20., ROW),
+                l.t("Reading relationships…", "Чтение связей…", "正在读取关系…"),
+                SECONDARY,
+            );
+            return;
+        }
+        Relationships::Refused(failure) => {
+            report_line(
+                t,
+                f,
+                Rect::new(a.x + 10., a.y + HEAD, a.w - 20., a.h - HEAD),
+                failure.relationship_text(l),
+                13.,
+                ERROR,
+            );
+            return;
+        }
+        Relationships::Ready(report) => report,
+    };
+    for (offset, line) in report
+        .lines()
+        .skip(v.relationship_start)
+        .take(g.rows(List::Columns))
+        .enumerate()
+    {
+        let y = a.y + HEAD + offset as f32 * ROW;
+        let position = v.relationship_start + offset;
+        f.scene.clip(a);
+        if position == v.relationship_entry {
+            f.scene
+                .box_(Rect::new(a.x + 3., y, a.w - 6., ROW), 3., RAISED);
+        }
+        let (left, right, section) = relationship_line(l, line);
+        let x = a.x + 10.;
+        let split = a.x + a.w * 0.53;
+        if section {
+            ui(t, f, Rect::new(x, y, a.w - 20., ROW), &left, SECONDARY);
+        } else {
+            private_line(t, f, Rect::new(x, y, split - x - 5., ROW), &left, TEXT);
+            private_line(
+                t,
+                f,
+                Rect::new(split, y, a.right() - split - 10., ROW),
+                &right,
+                SECONDARY,
+            );
+        }
+    }
+}
+
+fn relationship_line(l: Lang, line: RelationshipEntry<'_>) -> (String, String, bool) {
+    // Quote each identifier independently, escape controls first, then shape
+    // without adding the inspected names to the shared text cache.
+    let name = |s: &str| format!("\"{}\"", db_schema::display(s).replace('"', "\"\""));
+    let section = |label: &str, count| (format!("{label} · {count}"), String::new(), true);
+    use RelationshipEntry::*;
+    let (left, right) = match line {
+        Indexes(n) => return section(l.t("Indexes", "Индексы", "索引"), n),
+        ForeignKeys(n) => {
+            return section(l.t("Outgoing foreign keys", "Внешние ключи", "出站外键"), n)
+        }
+        Index(i) => {
+            let mut labels = i.origin.label().to_owned();
+            if i.unique && !matches!(i.origin.label(), "UNIQUE" | "PRIMARY KEY") {
+                labels.push_str(" · UNIQUE");
+            }
+            if i.partial {
+                labels.push_str(l.t(" · Partial", " · Частичный", " · 部分"));
+            }
+            (name(&i.name), labels)
+        }
+        Term(term) => {
+            let value = match term.kind {
+                TermKind::Column => name(term.name.as_deref().unwrap_or_default()),
+                TermKind::Rowid => String::from("ROWID"),
+                TermKind::Expression => l
+                    .t("Expression (hidden)", "Выражение скрыто", "表达式已隐藏")
+                    .to_owned(),
+            };
+            let kind = if term.key {
+                if term.descending {
+                    "DESC"
+                } else {
+                    "ASC"
+                }
+            } else {
+                l.t("Auxiliary", "Служебное", "辅助")
+            };
+            let detail = term.collation.as_deref().map_or_else(
+                || kind.to_owned(),
+                |collation| format!("{kind} · {}", name(collation)),
+            );
+            (format!("  {}. {value}", term.position + 1), detail)
+        }
+        ForeignKey(k) => (format!("→ {}", name(&k.references_table)), String::new()),
+        Update(a) => (String::from("  ON UPDATE"), a.label().to_owned()),
+        Delete(a) => (String::from("  ON DELETE"), a.label().to_owned()),
+        KeyColumn(c) => {
+            let target = c.to.as_deref().map_or_else(
+                || {
+                    l.t("Target primary key", "Первичный ключ цели", "目标主键")
+                        .to_owned()
+                },
+                name,
+            );
+            (
+                format!("  {}. {}", c.position + 1, name(&c.from)),
+                format!("→ {target}"),
+            )
+        }
+    };
+    (left, right, false)
+}
+
 fn row_inspector(
     f: &mut Frame,
     t: &mut Text,

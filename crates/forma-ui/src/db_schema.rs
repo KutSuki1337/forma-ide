@@ -3,10 +3,16 @@
 //! no DB handles, DDL, row editing or persistent results in the UI.
 use crate::{bundled::Sidecar, model::Lang, tabs::TabId};
 use forma_tools::{CommandSpec, RunResult, TaskRunner};
-use serde::Deserialize;
+use serde::{
+    de::{value::MapAccessDeserializer, MapAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use std::{
     collections::HashSet,
     ffi::OsStr,
+    fmt,
+    io::{self, Write},
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -15,11 +21,15 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+mod relationships;
 mod sample;
+pub(crate) use relationships::{Entry as RelationshipEntry, TermKind};
 pub use sample::Sample;
 
 const MAX_FRAME: usize = 256 * 1024;
 const MAX_ERROR: usize = 1024;
+const MAX_DRAFT: usize = 32 * 1024;
+const MAX_FIELD: usize = 1024;
 const MAX_TABLES: usize = 128;
 const MAX_COLUMNS: usize = 256;
 const MAX_TOTAL_COLUMNS: usize = 1024;
@@ -164,6 +174,37 @@ impl Failure {
             _ => self.text(l),
         }
     }
+    pub fn relationship_text(self, l: Lang) -> &'static str {
+        use Failure::*;
+        match self {
+            WorkerFailed => l.t(
+                "The SQLite relationships worker could not run.",
+                "Не удалось запустить просмотр связей SQLite.",
+                "SQLite 关系助手未能运行。",
+            ),
+            Timeout => l.t(
+                "Relationship preview timed out. No metadata is shown.",
+                "Время просмотра истекло. Связи не показаны.",
+                "关系预览超时，不显示元数据。",
+            ),
+            SourceChanged => l.t(
+                "The snapshot changed. No relationships are shown.",
+                "Снимок изменился. Связи не показаны.",
+                "快照已更改，不显示关系。",
+            ),
+            LimitsExceeded => l.t(
+                "Relationship metadata exceeded a limit. No partial result is shown.",
+                "Связи превысили лимит. Частичный результат скрыт.",
+                "关系元数据超出限制，不显示部分结果。",
+            ),
+            SqliteError => l.t(
+                "SQLite could not read this table’s relationships.",
+                "SQLite не смог прочитать связи этой таблицы.",
+                "SQLite 无法读取此表的关系。",
+            ),
+            _ => self.text(l),
+        }
+    }
     pub fn journal_policy(self) -> bool {
         matches!(
             self,
@@ -185,6 +226,8 @@ pub struct Table {
     pub columns: Vec<Column>,
     #[serde(skip)]
     sampleable: bool,
+    #[serde(skip)]
+    inspectable: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,6 +278,73 @@ impl From<RejectionCode> for Failure {
     }
 }
 
+struct Bounded<W> {
+    target: W,
+    bytes: usize,
+}
+impl<W: Write> Write for Bounded<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_DRAFT.saturating_sub(self.bytes) {
+            return Err(io::Error::other("SQLite table request limit"));
+        }
+        let count = self.target.write(data)?;
+        self.bytes += count;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.target.flush()
+    }
+}
+
+// Use the same exact encoding for the capability flag and the eventual
+// selection, including JSON escapes from legal identifier/type characters.
+fn write_selection(table: &Table, target: impl Write, tag: &str, max_columns: usize) -> Option<()> {
+    let name = &table.name;
+    if name.is_empty()
+        || name.len() > MAX_FIELD
+        || name.contains('\0')
+        || name
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("sqlite_"))
+        || !(1..=max_columns).contains(&table.columns.len())
+    {
+        return None;
+    }
+    let columns = table
+        .columns
+        .iter()
+        .map(|column| {
+            let (n, t) = (column.name.as_str(), column.declared_type.as_str());
+            (n.len() <= MAX_FIELD && t.len() <= MAX_FIELD && !n.contains('\0') && !t.contains('\0'))
+                .then_some((n, t))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    serde_json::to_writer(Bounded { target, bytes: 0 }, &(tag, 1, name, columns)).ok()
+}
+
+// Serde accepts positional arrays for structs; this protocol only permits
+// named JSON objects. MapAccess keeps duplicate and unknown fields visible
+// to the derived typed decoder instead of flattening them into maps.
+struct Object<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Map<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Map<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        d.deserialize_map(Map(PhantomData))
+    }
+}
 fn frame(raw: &[u8], limit: usize) -> Result<&[u8], Failure> {
     if raw.len() > limit {
         return Err(Failure::LimitsExceeded);
@@ -286,6 +396,7 @@ fn catalog(raw: &[u8]) -> Result<Vec<Table>, Failure> {
     }
     for table in &mut b.tables {
         table.sampleable = sample::write_draft(table, std::io::sink()).is_some();
+        table.inspectable = relationships::write_draft(table, std::io::sink()).is_some();
     }
     Ok(b.tables)
 }
@@ -383,6 +494,7 @@ fn execute(spec: CommandSpec, current: impl Fn() -> bool) -> Result<RunResult, F
 enum Target {
     Catalog,
     Rows(usize),
+    Relationships(usize),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Key {
@@ -399,11 +511,17 @@ struct Snapshot {
 struct Request {
     key: Key,
     path: PathBuf,
-    sample: Option<sample::Request>,
+    work: Work,
+}
+enum Work {
+    Catalog,
+    Rows(sample::Request),
+    Relationships(relationships::Request),
 }
 enum Data {
     Catalog(Vec<Table>),
     Rows(Sample),
+    Relationships(relationships::Report),
 }
 pub struct Reply {
     key: Key,
@@ -445,13 +563,20 @@ fn drive(shared: Arc<Shared>, notify: Notify) {
         let data = Sidecar::Catalog
             .installed()
             .ok_or(Failure::HelperMissing)
-            .and_then(|w| {
-                if let Some(sample) = r.sample {
-                    let spec = sample.command(&w, &r.path).ok_or(Failure::WorkerFailed)?;
-                    sample.response(execute(spec, matches)?).map(Data::Rows)
-                } else {
+            .and_then(|w| match r.work {
+                Work::Catalog => {
                     let spec = catalog_command(&w, &r.path).ok_or(Failure::WorkerFailed)?;
                     response(execute(spec, matches)?).map(Data::Catalog)
+                }
+                Work::Rows(sample) => {
+                    let spec = sample.command(&w, &r.path).ok_or(Failure::WorkerFailed)?;
+                    sample.response(execute(spec, matches)?).map(Data::Rows)
+                }
+                Work::Relationships(request) => {
+                    let spec = request.command(&w, &r.path).ok_or(Failure::WorkerFailed)?;
+                    request
+                        .response(execute(spec, matches)?)
+                        .map(Data::Relationships)
                 }
             });
         if matches() {
@@ -471,19 +596,21 @@ pub enum Focus {
     Tables,
     Detail,
     Action,
+    Relationships,
 }
 impl Focus {
     pub fn list(self) -> Option<List> {
         match self {
             Self::Tables => Some(List::Tables),
             Self::Detail => Some(List::Columns),
-            Self::Action => None,
+            Self::Action | Self::Relationships => None,
         }
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Preview,
+    InspectRelationships,
     Back,
 }
 #[derive(Default)]
@@ -500,6 +627,14 @@ pub enum Rows {
     Off,
     Loading,
     Ready(Sample),
+    Refused(Failure),
+}
+#[derive(Default)]
+pub enum Relationships {
+    #[default]
+    Off,
+    Loading,
+    Ready(relationships::Report),
     Refused(Failure),
 }
 #[derive(Default)]
@@ -537,6 +672,9 @@ pub struct Viewer {
     pub state: State,
     pub selection: Selection,
     pub rows: Rows,
+    pub relationships: Relationships,
+    pub relationship_entry: usize,
+    pub relationship_start: usize,
     pub position: Position,
     pub snapshot_name: String,
 }
@@ -552,6 +690,9 @@ impl Viewer {
             state: State::Closed,
             selection: Selection::default(),
             rows: Rows::Off,
+            relationships: Relationships::Off,
+            relationship_entry: 0,
+            relationship_start: 0,
             position: Position::default(),
             snapshot_name: String::new(),
         }
@@ -595,7 +736,7 @@ impl Viewer {
                 target: Target::Catalog,
             },
             path,
-            sample: None,
+            work: Work::Catalog,
         });
     }
     fn enqueue(&mut self, r: Request) {
@@ -623,6 +764,9 @@ impl Viewer {
         self.snapshot = None;
         self.state = State::Closed;
         self.rows = Rows::Off;
+        self.relationships = Relationships::Off;
+        self.relationship_entry = 0;
+        self.relationship_start = 0;
         self.position = Position::default();
         self.snapshot_name.clear();
         self.selection = Selection::default();
@@ -656,6 +800,19 @@ impl Viewer {
                     Ok(_) => return false,
                 }
             }
+            Target::Relationships(table)
+                if matches!(self.relationships, Relationships::Loading)
+                    && self.selection.table == table
+                    && self.tables().get(table).is_some() =>
+            {
+                match reply.data {
+                    Ok(Data::Relationships(report)) => {
+                        self.relationships = Relationships::Ready(report)
+                    }
+                    Err(failure) => self.relationships = Relationships::Refused(failure),
+                    Ok(_) => return false,
+                }
+            }
             _ => return false,
         }
         self.key = None;
@@ -664,13 +821,27 @@ impl Viewer {
     pub fn showing_rows(&self) -> bool {
         !matches!(self.rows, Rows::Off)
     }
+    pub fn showing_relationships(&self) -> bool {
+        !matches!(self.relationships, Relationships::Off)
+    }
+    pub fn showing_detail(&self) -> bool {
+        self.showing_rows() || self.showing_relationships()
+    }
+    pub fn relationship_action(&self, usable: bool) -> bool {
+        usable
+            && !self.showing_detail()
+            && self
+                .tables()
+                .get(self.selection.table)
+                .is_some_and(|t| t.inspectable)
+    }
     pub fn can_sample_selection(&self) -> bool {
         self.tables()
             .get(self.selection.table)
             .is_some_and(|t| t.sampleable)
     }
     pub fn action(&self, usable: bool) -> Option<Action> {
-        if self.showing_rows() {
+        if self.showing_detail() {
             Some(Action::Back)
         } else if usable && self.can_sample_selection() {
             Some(Action::Preview)
@@ -679,56 +850,85 @@ impl Viewer {
         }
     }
     pub fn keyboard_action(&self, usable: bool, repeat: bool, modified: bool) -> Option<Action> {
-        if repeat || modified || self.focus(usable) != Focus::Action {
+        if repeat || modified {
             return None;
         }
-        self.action(usable)
+        match self.focus(usable) {
+            Focus::Action => self.action(usable),
+            Focus::Relationships => Some(Action::InspectRelationships),
+            _ => None,
+        }
     }
     pub fn activate(&mut self, live_tab: TabId, usable: bool, action: Action) -> bool {
-        if self.action(usable) != Some(action) {
+        if action == Action::InspectRelationships {
+            if !self.relationship_action(usable) {
+                return false;
+            }
+        } else if self.action(usable) != Some(action) {
             return false;
         }
         let Some(s) = self.snapshot.as_ref().filter(|s| s.tab == live_tab) else {
             return false;
         };
-        match action {
-            Action::Back => self.leave_rows(),
+        let (catalog, path) = (s.catalog, s.path.clone());
+        let table = self.selection.table;
+        let (target, work) = match action {
+            Action::Back => {
+                self.leave_detail();
+                self.focus = Focus::Detail;
+                return true;
+            }
             Action::Preview => {
-                let table = self.selection.table;
                 let Some(sample) = self.tables().get(table).and_then(sample::Request::new) else {
                     return false;
                 };
-                let (catalog, path) = (s.catalog, s.path.clone());
-                let epoch = self.invalidate();
                 self.rows = Rows::Loading;
                 self.position = Position::default();
-                self.enqueue(Request {
-                    key: Key {
-                        tab: live_tab,
-                        catalog,
-                        epoch,
-                        target: Target::Rows(table),
-                    },
-                    path,
-                    sample: Some(sample),
-                });
+                (Target::Rows(table), Work::Rows(sample))
             }
-        }
+            Action::InspectRelationships => {
+                let Some(request) = self
+                    .tables()
+                    .get(table)
+                    .and_then(relationships::Request::new)
+                else {
+                    return false;
+                };
+                self.relationships = Relationships::Loading;
+                self.relationship_entry = 0;
+                self.relationship_start = 0;
+                (Target::Relationships(table), Work::Relationships(request))
+            }
+        };
+        let epoch = self.invalidate();
+        self.enqueue(Request {
+            key: Key {
+                tab: live_tab,
+                catalog,
+                epoch,
+                target,
+            },
+            path,
+            work,
+        });
         self.focus = Focus::Detail;
         true
     }
-    fn leave_rows(&mut self) {
-        if self.showing_rows() {
+    fn leave_detail(&mut self) {
+        if self.showing_detail() {
             self.invalidate();
             self.rows = Rows::Off;
+            self.relationships = Relationships::Off;
             self.position = Position::default();
+            self.relationship_entry = 0;
+            self.relationship_start = 0;
         }
     }
     pub fn focus(&self, usable: bool) -> Focus {
-        if self.focus == Focus::Action && self.action(usable).is_none() {
-            Focus::Detail
-        } else {
-            self.focus
+        match self.focus {
+            Focus::Action if self.action(usable).is_none() => Focus::Detail,
+            Focus::Relationships if !self.relationship_action(usable) => Focus::Detail,
+            focus => focus,
         }
     }
     pub fn focus_list(&mut self, list: List) {
@@ -738,14 +938,42 @@ impl Viewer {
         };
     }
     pub fn cycle_focus(&mut self, back: bool, usable: bool) {
-        let action = self.action(usable).is_some();
-        self.focus = match (self.focus(usable), back, action) {
-            (Focus::Tables, true, true) | (Focus::Detail, false, true) => Focus::Action,
-            (Focus::Tables | Focus::Action, _, false)
-            | (Focus::Tables, false, true)
-            | (Focus::Action, true, true) => Focus::Detail,
-            _ => Focus::Tables,
+        let mut order = [
+            Focus::Tables,
+            Focus::Detail,
+            Focus::Action,
+            Focus::Relationships,
+        ];
+        let mut len = 2;
+        if self.action(usable).is_some() {
+            len += 1;
+        }
+        if self.relationship_action(usable) {
+            order[len] = Focus::Relationships;
+            len += 1;
+        }
+        let order = &order[..len];
+        let index = order
+            .iter()
+            .position(|f| *f == self.focus(usable))
+            .unwrap_or(0);
+        self.focus = order[(index + if back { len - 1 } else { 1 }) % len];
+    }
+    pub fn step_relationship(&mut self, delta: i64, visible: usize) {
+        let Relationships::Ready(report) = &self.relationships else {
+            return;
         };
+        let total = report.len();
+        self.relationship_entry = self
+            .relationship_entry
+            .saturating_add_signed(delta as isize)
+            .min(total.saturating_sub(1));
+        Selection::reveal(
+            &mut self.relationship_start,
+            self.relationship_entry,
+            total,
+            visible,
+        );
     }
     pub fn row_count(&self) -> usize {
         match &self.rows {
@@ -788,7 +1016,7 @@ impl Viewer {
             return;
         }
         if self.selection.table != index {
-            self.leave_rows();
+            self.leave_detail();
             self.focus = Focus::Tables;
             self.selection.table = index;
             self.selection.column = 0;
@@ -802,7 +1030,7 @@ impl Viewer {
             .tables()
             .get(self.selection.table)
             .map_or(0, |t| t.columns.len());
-        if index >= count || self.showing_rows() {
+        if index >= count || self.showing_detail() {
             return;
         }
         let s = &mut self.selection;
@@ -820,6 +1048,8 @@ impl Viewer {
         Selection::reveal(&mut s.column_start, s.column, n, right);
         if usable && self.showing_rows() {
             self.step_field(0, right);
+        } else if usable && self.showing_relationships() {
+            self.step_relationship(0, right);
         }
         self.focus = self.focus(usable);
     }

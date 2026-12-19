@@ -1338,8 +1338,13 @@ impl Shell {
                 self.project.select(index, rows);
             }
             DatabaseOpen => self.db_prompt(),
-            DatabaseTable(_) | DatabaseColumn(_) | DatabasePreview | DatabaseBackToSchema
-            | DatabasePreviousRow | DatabaseNextRow => self.db_click(c),
+            DatabaseTable(_)
+            | DatabaseColumn(_)
+            | DatabasePreview
+            | DatabaseRelationships
+            | DatabaseBackToSchema
+            | DatabasePreviousRow
+            | DatabaseNextRow => self.db_click(c),
             TerminalPanel => {
                 if self.terminal.open {
                     self.hide_terminal();

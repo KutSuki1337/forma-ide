@@ -123,7 +123,7 @@ pub struct ForeignKey {
     pub columns: Vec<ForeignKeyColumn>,
 }
 impl ForeignKey {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({
             "id": self.id, "references_table": self.references_table, "on_update": self.on_update,
             "on_delete": self.on_delete, "match": self.match_mode, "columns": self.columns.iter().map(|column| json!({
@@ -506,9 +506,66 @@ fn read_columns(
     Ok(result)
 }
 
+/// Strict callers have already proved exact physical table membership in
+/// `main`, and keep this lookup in that same read transaction. No `table_list`,
+/// virtual-module connection, predicate, expression, or FK-target lookup.
+pub(crate) fn physical_relationships(
+    db: &Connection,
+    table: &str,
+    budget: &mut Budget,
+) -> Result<(Vec<Index>, Vec<ForeignKey>)> {
+    Ok((
+        read_indexes(db, table, budget, physical_relationship_pragma)?,
+        read_foreign_keys(db, table, budget, physical_relationship_pragma)?,
+    ))
+}
+
+type PreparePragma = for<'db> fn(&'db Connection, CatalogPragma, &str) -> Result<Statement<'db>>;
+
+fn physical_relationship_pragma<'db>(
+    db: &'db Connection,
+    kind: CatalogPragma,
+    name: &str,
+) -> Result<Statement<'db>> {
+    let fields: &[&str] = match kind {
+        CatalogPragma::IndexList => &["seq", "name", "unique", "origin", "partial"],
+        CatalogPragma::IndexColumns => &["seqno", "cid", "name", "desc", "coll", "key"],
+        CatalogPragma::ForeignKeys => &[
+            "id",
+            "seq",
+            "table",
+            "from",
+            "to",
+            "on_update",
+            "on_delete",
+            "match",
+        ],
+        _ => return Err(BAD_METADATA),
+    };
+    let sql = pragma_with_argument(kind, name);
+    let statement = db.prepare_with_flags(&sql, PrepFlags::SQLITE_PREPARE_NO_VTAB)?;
+    if !statement.readonly()
+        || statement.is_explain() != 0
+        || statement.parameter_count() != 0
+        || !statement.column_names().eq(fields.iter().copied())
+    {
+        return Err(BAD_METADATA);
+    }
+    Ok(statement)
+}
+
 pub(crate) fn indexes(db: &Connection, table: &str, budget: &mut Budget) -> Result<Vec<Index>> {
+    read_indexes(db, table, budget, pragma)
+}
+
+fn read_indexes(
+    db: &Connection,
+    table: &str,
+    budget: &mut Budget,
+    prepare: PreparePragma,
+) -> Result<Vec<Index>> {
     let mut items = {
-        let mut statement = pragma(db, CatalogPragma::IndexList, table)?;
+        let mut statement = prepare(db, CatalogPragma::IndexList, table)?;
         let mut rows = statement.query([])?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
@@ -525,7 +582,7 @@ pub(crate) fn indexes(db: &Connection, table: &str, budget: &mut Budget) -> Resu
     };
     items.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     for item in &mut items {
-        let mut statement = pragma(db, CatalogPragma::IndexColumns, &item.name)?;
+        let mut statement = prepare(db, CatalogPragma::IndexColumns, &item.name)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             budget.row()?;
@@ -565,7 +622,16 @@ pub(crate) fn foreign_keys(
     table: &str,
     budget: &mut Budget,
 ) -> Result<Vec<ForeignKey>> {
-    let mut statement = pragma(db, CatalogPragma::ForeignKeys, table)?;
+    read_foreign_keys(db, table, budget, pragma)
+}
+
+fn read_foreign_keys(
+    db: &Connection,
+    table: &str,
+    budget: &mut Budget,
+    prepare: PreparePragma,
+) -> Result<Vec<ForeignKey>> {
+    let mut statement = prepare(db, CatalogPragma::ForeignKeys, table)?;
     let mut rows = statement.query([])?;
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {

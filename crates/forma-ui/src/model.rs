@@ -134,6 +134,7 @@ pub enum Cmd {
     DatabaseTable(usize),
     DatabaseColumn(usize),
     DatabasePreview,
+    DatabaseRelationships,
     DatabaseBackToSchema,
     DatabasePreviousRow,
     DatabaseNextRow,
@@ -322,8 +323,13 @@ impl Cmd {
             ProjectFind => l.t("Find in Project…", "Найти в проекте…", "在项目中查找…"),
             ProjectRow(_) => "",
             DatabaseOpen => l.t("SQLite schema…", "Схема SQLite…", "SQLite 架构…"),
-            DatabaseTable(_) | DatabaseColumn(_) | DatabasePreview | DatabaseBackToSchema
-            | DatabasePreviousRow | DatabaseNextRow => "",
+            DatabaseTable(_)
+            | DatabaseColumn(_)
+            | DatabasePreview
+            | DatabaseRelationships
+            | DatabaseBackToSchema
+            | DatabasePreviousRow
+            | DatabaseNextRow => "",
             TerminalPanel => l.t("Terminal panel", "Панель терминала", "终端面板"),
             TerminalPrepare => l.t("Set up terminal…", "Настроить терминал…", "设置终端…"),
             TerminalStop => l.t("Stop terminal", "Остановить терминал", "停止终端"),

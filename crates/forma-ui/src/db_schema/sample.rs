@@ -1,71 +1,22 @@
 //! Strict v1 wire for one explicit, bounded snapshot read. No free-form SQL,
 //! path in either response, raw binary, or partially trusted rows.
-use super::{frame, run_state, Column, Failure, RejectionCode, Table, LIMIT, MAX_ERROR};
+use super::{
+    frame, run_state, write_selection, Column, Failure, Object, RejectionCode, Table, LIMIT,
+    MAX_ERROR,
+};
 use crate::model::Lang;
 use forma_tools::{CommandSpec, RunResult};
-use serde::{
-    de::{value::MapAccessDeserializer, MapAccess, Visitor},
-    Deserialize, Deserializer,
-};
-use std::{
-    ffi::OsStr,
-    fmt,
-    io::{self, Write},
-    marker::PhantomData,
-    path::Path,
-};
+use serde::{Deserialize, Deserializer};
+use std::{ffi::OsStr, io::Write, path::Path};
 
-const MAX_DRAFT: usize = 32 * 1024;
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_COLUMNS: usize = 32;
 const MAX_ROWS: usize = 16;
-const MAX_FIELD: usize = 1024;
 const MAX_TEXT: usize = 256;
 const TAG: &str = "FORMA-SQLITE-TABLE-SAMPLE";
 
-struct Bounded<W> {
-    target: W,
-    bytes: usize,
-}
-impl<W: Write> Write for Bounded<W> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > MAX_DRAFT.saturating_sub(self.bytes) {
-            return Err(io::Error::other("SQLite sample request limit"));
-        }
-        let count = self.target.write(data)?;
-        self.bytes += count;
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.target.flush()
-    }
-}
-
-// Use the same exact encoding for the capability flag and the eventual
-// selection, including JSON escapes from legal identifier/type characters.
 pub(super) fn write_draft(table: &Table, target: impl Write) -> Option<()> {
-    let name = &table.name;
-    if name.is_empty()
-        || name.len() > MAX_FIELD
-        || name.contains('\0')
-        || name
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("sqlite_"))
-        || !(1..=MAX_COLUMNS).contains(&table.columns.len())
-    {
-        return None;
-    }
-    let columns = table
-        .columns
-        .iter()
-        .map(|column| {
-            let (n, t) = (column.name.as_str(), column.declared_type.as_str());
-            (n.len() <= MAX_FIELD && t.len() <= MAX_FIELD && !n.contains('\0') && !t.contains('\0'))
-                .then_some((n, t))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    serde_json::to_writer(Bounded { target, bytes: 0 }, &(TAG, 1, name, columns)).ok()
+    write_selection(table, target, TAG, MAX_COLUMNS)
 }
 
 pub(super) struct Request {
@@ -157,28 +108,6 @@ impl Cell {
     }
 }
 
-// Serde accepts positional arrays for structs; this protocol only permits
-// named JSON objects. MapAccess keeps duplicate and unknown fields visible
-// to the derived typed decoder instead of flattening them into maps.
-struct Object<T>(T);
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Map<T>(PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for Map<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-
-        d.deserialize_map(Map(PhantomData))
-    }
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {

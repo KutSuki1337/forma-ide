@@ -143,7 +143,9 @@ impl Shell {
                     List::Columns
                 });
             }
-            Key::Named(NamedKey::Enter | NamedKey::Space) if focus == Focus::Action => {
+            Key::Named(NamedKey::Enter | NamedKey::Space)
+                if matches!(focus, Focus::Action | Focus::Relationships) =>
+            {
                 if let Some(action) =
                     self.db_viewer
                         .keyboard_action(usable, e.repeat, !mods.is_empty())
@@ -155,7 +157,7 @@ impl Shell {
                 self.db_viewer.focus_list(List::Columns);
             }
             Key::Named(NamedKey::ArrowLeft)
-                if focus == Focus::Detail && !self.db_viewer.showing_rows() =>
+                if focus == Focus::Detail && !self.db_viewer.showing_detail() =>
             {
                 self.db_viewer.focus_list(List::Tables);
             }
@@ -176,6 +178,12 @@ impl Shell {
                                     return true;
                                 }
                             }
+                        }
+                    }
+                } else if list == List::Columns && self.db_viewer.showing_relationships() {
+                    if usable {
+                        if let Some(delta) = delta(key, visible) {
+                            self.db_viewer.step_relationship(delta, visible);
                         }
                     }
                 } else if let Some(delta) = delta(key, visible) {
@@ -211,11 +219,12 @@ impl Shell {
                 self.db_viewer.select_table(index, g.rows(List::Tables));
                 self.db_viewer.focus_list(List::Tables);
             }
-            Cmd::DatabaseColumn(index) if !self.db_viewer.showing_rows() => {
+            Cmd::DatabaseColumn(index) if !self.db_viewer.showing_detail() => {
                 self.db_viewer.select_column(index, g.rows(List::Columns));
                 self.db_viewer.focus_list(List::Columns);
             }
             Cmd::DatabasePreview => self.db_activate(Action::Preview, g),
+            Cmd::DatabaseRelationships => self.db_activate(Action::InspectRelationships, g),
             Cmd::DatabaseBackToSchema => self.db_activate(Action::Back, g),
             Cmd::DatabasePreviousRow | Cmd::DatabaseNextRow
                 if g.preview_fits() && self.db_viewer.row_count() > 0 =>
@@ -251,6 +260,10 @@ impl Shell {
             if list == List::Columns && self.db_viewer.showing_rows() {
                 if g.preview_fits() {
                     self.db_viewer.step_field(delta, g.rows(list));
+                }
+            } else if list == List::Columns && self.db_viewer.showing_relationships() {
+                if g.preview_fits() {
+                    self.db_viewer.step_relationship(delta, g.rows(list));
                 }
             } else {
                 self.db_viewer.step(list, delta, g.rows(list));
