@@ -121,7 +121,7 @@ impl Catalog {
     }
 }
 
-fn configure(mut conn: Connection) -> crate::Result<SqliteSession> {
+pub(crate) fn configure(mut conn: Connection) -> crate::Result<SqliteSession> {
     // Install native caps before any schema read, rather than doing the
     // default session's eager count before this operation's limits apply.
     SqliteSession::configure_connection(&conn)?;
@@ -138,54 +138,59 @@ fn configure(mut conn: Connection) -> crate::Result<SqliteSession> {
     })
 }
 
+// Inspect only sqlite_schema metadata. Refuse an entire virtual/shadow
+// database before any table-specific PRAGMA or row statement is prepared.
+pub(crate) fn physical_table_names(
+    session: &SqliteSession,
+    db: &Connection,
+    budget: &mut Budget,
+    deadline: Instant,
+) -> crate::Result<Vec<String>> {
+    let _scope = session
+        .gate
+        .enter_with_checks(Mode::Read, Some(deadline), CHECKS);
+    let mut statement = read_statement(db, "SELECT type, name, rootpage FROM main.sqlite_schema")?;
+    let mut rows = statement.query([])?;
+    let mut names = Vec::new();
+    while let Some(row) = rows.next()? {
+        budget.row()?;
+        match row.get_ref("type")? {
+            ValueRef::Text(b"table") => (),
+            ValueRef::Text(b"view" | b"index" | b"trigger") => continue,
+            _ => return Err(BAD_CATALOG),
+        }
+        match row.get_ref("rootpage")? {
+            ValueRef::Integer(page) if page >= 2 => (),
+            ValueRef::Integer(0) | ValueRef::Null => return Err(crate::Error::Invalid(VIRTUAL)),
+            _ => return Err(BAD_CATALOG),
+        }
+        if matches!(row.get_ref("name")?, ValueRef::Text(text) if text.len() > MAX_FIELD_BYTES) {
+            return Err(crate::Error::Invalid(LIMIT));
+        }
+        let name = budget.text(row, "name")?;
+        if inspector::system_name(&name) {
+            continue;
+        }
+        if !inspector::valid_table_name(&name) {
+            return Err(BAD_CATALOG);
+        }
+        if names.len() == MAX_TABLES {
+            return Err(crate::Error::Invalid(LIMIT));
+        }
+        names.push(name);
+    }
+    names.sort_unstable();
+    if names.windows(2).any(|p| p[0] == p[1]) {
+        return Err(BAD_CATALOG);
+    }
+    Ok(names)
+}
+
 fn read_catalog(session: &SqliteSession, deadline: Instant) -> crate::Result<Catalog> {
     let mut budget = Budget::bounded(MAX_CATALOG_ROWS, MAX_OUTPUT_BYTES, deadline);
     budget.check()?;
     inspector::with_snapshot(session, deadline, |db| {
-        let names = {
-            let _scope = session
-                .gate
-                .enter_with_checks(Mode::Read, Some(deadline), CHECKS);
-            let mut statement =
-                read_statement(db, "SELECT type, name, rootpage FROM main.sqlite_schema")?;
-            let mut rows = statement.query([])?;
-            let mut names = Vec::new();
-            while let Some(row) = rows.next()? {
-                budget.row()?;
-                match row.get_ref("type")? {
-                    ValueRef::Text(b"table") => (),
-                    ValueRef::Text(b"view" | b"index" | b"trigger") => continue,
-                    _ => return Err(BAD_CATALOG),
-                }
-                match row.get_ref("rootpage")? {
-                    ValueRef::Integer(page) if page >= 2 => (),
-                    ValueRef::Integer(0) | ValueRef::Null => {
-                        return Err(crate::Error::Invalid(VIRTUAL))
-                    }
-                    _ => return Err(BAD_CATALOG),
-                }
-                if matches!(row.get_ref("name")?, ValueRef::Text(text) if text.len() > MAX_FIELD_BYTES)
-                {
-                    return Err(crate::Error::Invalid(LIMIT));
-                }
-                let name = budget.text(row, "name")?;
-                if inspector::system_name(&name) {
-                    continue;
-                }
-                if !inspector::valid_table_name(&name) {
-                    return Err(BAD_CATALOG);
-                }
-                if names.len() == MAX_TABLES {
-                    return Err(crate::Error::Invalid(LIMIT));
-                }
-                names.push(name);
-            }
-            names.sort_unstable();
-            if names.windows(2).any(|p| p[0] == p[1]) {
-                return Err(BAD_CATALOG);
-            }
-            names
-        };
+        let names = physical_table_names(session, db, &mut budget, deadline)?;
         let mut tables = Vec::with_capacity(names.len());
         {
             let _scope = session
@@ -221,7 +226,7 @@ fn read_catalog(session: &SqliteSession, deadline: Instant) -> crate::Result<Cat
     })
 }
 
-fn map_schema_limit(error: crate::Error) -> crate::Error {
+pub(crate) fn map_schema_limit(error: crate::Error) -> crate::Error {
     // Bundled SQLite uses primary SQLITE_ERROR for this specific limit.
     // Classify only the exact engine constant; no SQLite message is emitted.
     match &error {

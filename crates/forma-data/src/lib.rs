@@ -21,6 +21,7 @@ pub mod sql_completion;
 pub mod sse_fixture;
 pub mod strict_catalog;
 pub mod strict_read_only;
+pub mod strict_table_sample;
 pub mod table_inspector;
 pub mod table_viewer;
 pub mod typed_csv;
