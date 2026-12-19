@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Independent Python JSON oracle for the actual offline Forma Postman CLI."""
 
+import argparse
 from collections import Counter, deque
 import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -272,12 +274,62 @@ def check_bounds_and_refusals(exe, root):
         cli(exe, fifo, reason="ordinary file")
 
 
+def assert_postman_help_text(text):
+    entry, = (line.split(maxsplit=1)[1] for line in text.splitlines()
+              if line.split()[:1] == ["inspect-postman"])
+    normalized = " ".join(entry.casefold().split())
+    sentences = re.split(r"(?<=[.!?])\s+", normalized)
+    supported = next((s for s in sentences if re.search(r"\bv2\.1(?:\.0)?\b(?!\.\d)", s)), "")
+    rejected = next((s for s in sentences if re.search(r"\bv3\b", s)), "")
+    assert re.search(r"\bone\b", supported)
+    assert all(term in supported for term in ("selected", "json", "export"))
+    assert all(term in normalized for term in ("512 kib", "counts", "import", "execution"))
+    assert "native git" in rejected and "yaml" in rejected
+    assert re.search(r"\bdirector(?:y|ies)\b", rejected)
+    assert any(term in rejected for term in ("not supported", "unsupported", "does not open", "cannot open"))
+
+
+def check_postman_help(exe):
+    result = subprocess.run([str(exe), "--help"], capture_output=True,
+                            encoding="utf-8", timeout=6, check=False)
+    assert result.returncode == 0 and not result.stderr
+    assert_postman_help_text(result.stdout)
+
+
+def check_native_git_directory_refusal(exe, root):
+    directory = root / f"{OPAQUE}-native-git"
+    directory.mkdir()
+    child = directory / "definition.yaml"
+    child.write_text(f"info:\n  name: {OPAQUE}\n", encoding="utf-8")
+    with OpenWatch(child) as watch:
+        result = subprocess.run([str(exe), "inspect-postman", str(directory)],
+                                capture_output=True, timeout=6, check=False)
+        assert result.returncode != 0 and not result.stdout
+        assert result.stderr.splitlines() == [
+            b"forma-http: Postman fixture must be an ordinary file without aliases",
+        ]
+        if watch.fd is not None:
+            assert watch.has_open() is False
+            # Positive control: open (do not read) the child after the CLI exits.
+            with child.open("rb"):
+                pass
+            assert watch.has_open() is True
+
+
 if __name__ == "__main__":
-    executable = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--skip-help-check", action="store_true",
+                        help="run the fixture and refusal checks on a previously built CLI")
+    args = parser.parse_args()
+    executable = args.binary.resolve(strict=True)
+    if not args.skip_help_check:
+        check_postman_help(executable)
     with tempfile.TemporaryDirectory(prefix="forma-postman-oracle-") as temp:
         root = Path(temp).resolve()
         check_shapes_and_non_disclosure(executable, root)
         check_bounds_and_refusals(executable, root)
+        check_native_git_directory_refusal(executable, root)
     print("PASS: actual offline Postman CLI vs independent Python; exact counts, static refusals, "
-          "SHA/mtime/ctime/identity, no opaque values; unselected local reference open probe="
-          f"{sys.platform == 'linux'}")
+          "SHA/mtime/ctime/identity, no opaque values; reference and YAML directory child open probes="
+          f"{sys.platform == 'linux'}; executable help contract checked={not args.skip_help_check}")

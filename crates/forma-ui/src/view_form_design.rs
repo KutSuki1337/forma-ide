@@ -34,16 +34,28 @@ fn control(
     f.scene.border(
         r,
         5.,
-        1.,
-        if focus || active { AMBER } else { BORDER },
+        if focus { 2. } else { 1. },
+        if focus { AMBER } else { BORDER },
         if pressed {
             PRESS
         } else if hover {
             HOVER
+        } else if active {
+            BORDER
         } else {
             RAISED
         },
     );
+    // Mode selection is a persistent interior mark, not a second focus ring.
+    // It survives hover/press, does not rely on color, and changes no hit box.
+    let mark = (r.w - 10.).clamp(0., 18.);
+    if active && mark >= 4. && r.h >= 10. {
+        f.scene.box_(
+            Rect::new(r.x + (r.w - mark) * 0.5, r.bottom() - 5., mark, 2.),
+            1.,
+            SECONDARY,
+        );
+    }
     label(
         t,
         &mut f.scene,
