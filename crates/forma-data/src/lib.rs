@@ -12,6 +12,7 @@ pub mod ollama_ask;
 pub mod openapi_fixture;
 mod policy;
 pub mod postman_fixture;
+pub mod provider_fixture;
 pub mod query_plan;
 pub mod reviewed_edit;
 pub mod schema_compare;

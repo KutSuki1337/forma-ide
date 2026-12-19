@@ -2,6 +2,7 @@
 use forma_data::ollama_ask::{
     ask_local, validate_target, End, Error as AskError, Limits, MAX_QUESTION_BYTES,
 };
+use forma_data::provider_fixture::{self, Error as FixtureError, Protocol};
 use std::{
     env,
     io::{self, BufRead, IsTerminal, Read, Write},
@@ -9,7 +10,7 @@ use std::{
 };
 
 type Error = Box<dyn std::error::Error>;
-const HELP:&str="forma-ask http://127.0.0.1:PORT MODEL:TAG --trust-local [--timeout-ms N] [--max-bytes N] [--max-tokens N]\n\nOne typed question to a selected, already installed text model. Use only a trusted Ollama server whose operator has disabled cloud mode (OLLAMA_NO_CLOUD=1). An interactive terminal is required. No prompt arguments, project/file reads, tools, downloads, credentials, history, or provider fallback. Ctrl+C cancels.";
+const HELP:&str="forma-ask http://127.0.0.1:PORT MODEL:TAG --trust-local [--timeout-ms N] [--max-bytes N] [--max-tokens N]\nforma-ask inspect-response PROTOCOL EXPECTED_MODEL FIXTURE.json\n\nOne typed question to a selected, already installed text model. Use only a trusted Ollama server whose operator has disabled cloud mode (OLLAMA_NO_CLOUD=1). An interactive terminal is required. No prompt arguments, project/file reads, tools, downloads, credentials, history, or provider fallback. Ctrl+C cancels.\n\ninspect-response  Inspect one local synthetic completed-text JSON fixture without contacting a provider. Select anthropic-messages, openai-responses, or compatible-chat-completions explicitly. Shows only a reported model match and reported token counts; cost unknown, execution disabled. Not a complete protocol validator or identity proof.";
 
 fn main() -> ExitCode {
     match run() {
@@ -30,6 +31,21 @@ fn run() -> Result<(), Error> {
     let origin = args.next().ok_or("expected origin (see --help)")?;
     if origin == "--help" || origin == "-h" {
         writeln!(out, "{HELP}")?;
+        out.flush()?;
+        return Ok(());
+    }
+    if origin == "inspect-response" {
+        let protocol = args.next().ok_or(FixtureError::Arguments)?;
+        let protocol = Protocol::parse(protocol.to_str().ok_or(FixtureError::Arguments)?)?;
+        let expected = args.next().ok_or(FixtureError::Arguments)?;
+        let expected = expected.to_str().ok_or(FixtureError::ExpectedModel)?;
+        let file = args.next().ok_or(FixtureError::Arguments)?;
+        if args.next().is_some() {
+            return Err(FixtureError::Arguments.into());
+        }
+        let report = provider_fixture::inspect_file(protocol, expected, file)?;
+        out.write_all(&report.to_json()?)?;
+        writeln!(out)?;
         out.flush()?;
         return Ok(());
     }
