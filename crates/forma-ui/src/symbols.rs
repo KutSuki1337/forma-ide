@@ -228,14 +228,11 @@ fn parse(lang: Language, text: &str, bytes: &[u8]) -> Option<Catalog> {
     {
         return None;
     }
-    let diagnostic = wire
-        .diagnostics
-        .first()
-        .map(|d| SyntaxLocation {
-            line: d.range.start.line,
-            column: d.range.start.column,
-            range: d.range.start.byte..d.range.end.byte,
-        });
+    let diagnostic = wire.diagnostics.first().map(|d| SyntaxLocation {
+        line: d.range.start.line,
+        column: d.range.start.column,
+        range: d.range.start.byte..d.range.end.byte,
+    });
     Some(Catalog { rows, diagnostic })
 }
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -647,10 +644,22 @@ mod tests {
     fn diagnostic_jump_uses_validated_utf8_and_rejects_stale_results() {
         let dir = tempfile::tempdir().unwrap();
         for (name, language, code, text, target, column) in [
-            ("fixture.py", Language::Python, "PY-SYNTAX",
-             "print(\"😀e\u{301}Ж中\", , 1)", ",", 16),
-            ("fixture.rs", Language::Rust, "RS-SYNTAX",
-             "fn main() { let _ = \"😀e\u{301}Ж中\"; let x = ; }", ";", 38),
+            (
+                "fixture.py",
+                Language::Python,
+                "PY-SYNTAX",
+                "print(\"😀e\u{301}Ж中\", , 1)",
+                ",",
+                16,
+            ),
+            (
+                "fixture.rs",
+                Language::Rust,
+                "RS-SYNTAX",
+                "fn main() { let _ = \"😀e\u{301}Ж中\"; let x = ; }",
+                ";",
+                38,
+            ),
         ] {
             let at = if language == Language::Python {
                 text.find(", ,").unwrap() + 2
@@ -675,7 +684,11 @@ mod tests {
             picker.key = Some(key);
             picker.epoch = 5;
             picker.accept(
-                Reply { key, epoch: 5, rows: Some(rows) },
+                Reply {
+                    key,
+                    epoch: 5,
+                    rows: Some(rows),
+                },
                 2,
                 &model,
             );
@@ -691,7 +704,11 @@ mod tests {
             assert_eq!(model.doc.len_bytes(), text.len() as u64);
             picker.validate_current(2, &model);
             picker.accept(
-                Reply { key, epoch: 5, rows: read(language, text, &wire) },
+                Reply {
+                    key,
+                    epoch: 5,
+                    rows: read(language, text, &wire),
+                },
                 2,
                 &model,
             );
@@ -724,7 +741,9 @@ mod tests {
                 picker.key = Some(key);
                 picker.epoch = 12;
                 let reply = |epoch| Reply {
-                    key, epoch, rows: read(Language::Python, text, &wire),
+                    key,
+                    epoch,
+                    rows: read(Language::Python, text, &wire),
                 };
                 picker.accept(reply(11), 2, &model);
                 assert!(picker.diagnostic_jump(2, &model).is_none());
