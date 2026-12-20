@@ -329,6 +329,7 @@ struct Shell {
     form: Option<crate::form_design::Panel>,
     non_editor_ime_pending: bool,
     picker: Picker,
+    suppress_symbol_enter_repeat: [bool; 2],
     definition: definition::Jobs,
     definition_occluded: bool,
     fold_jobs: fold_jobs::Jobs,
@@ -384,6 +385,7 @@ impl Shell {
             form: None,
             non_editor_ime_pending: false,
             picker,
+            suppress_symbol_enter_repeat: [false; 2],
             definition,
             definition_occluded: false,
             fold_jobs,
@@ -987,12 +989,15 @@ impl Shell {
     fn pick(&mut self, idx: usize) {
         self.sync_picker();
         if let Some(r) = self.picker.jump(idx, self.tabs.active(), &self.m) {
-            self.m.preedit.clear();
-            self.m.overlay = None;
-            self.picker.close();
-            self.interaction.focus = None;
-            self.select_source_name(r);
+            self.follow_picker_range(r);
         }
+    }
+    fn follow_picker_range(&mut self, range: std::ops::Range<u64>) {
+        self.m.preedit.clear();
+        self.m.overlay = None;
+        self.picker.close();
+        self.interaction.focus = None;
+        self.select_source_name(range);
     }
     fn select_source_name(&mut self, r: std::ops::Range<u64>) {
         self.m.select_to(r.end, false);
@@ -1596,7 +1601,11 @@ impl Shell {
                 }
                 if matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Symbols, _))) {
                     self.sync_picker();
-                    self.pick(self.picker.selected);
+                    if let Some(range) = self.picker.diagnostic_jump(self.tabs.active(), &self.m) {
+                        self.follow_picker_range(range);
+                    } else {
+                        self.pick(self.picker.selected);
+                    }
                     return;
                 }
                 match self.m.overlay.take() {
@@ -1836,6 +1845,23 @@ impl Shell {
         }
     }
     fn key(&mut self, e: KeyEvent, el: &ActiveEventLoop) {
+        if e.logical_key.as_ref() == Key::Named(NamedKey::Enter) {
+            let keypad = matches!(
+                e.physical_key,
+                winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::NumpadEnter)
+            );
+            let slot = &mut self.suppress_symbol_enter_repeat[keypad as usize];
+            let in_picker = matches!(self.m.overlay, Some(Overlay::Prompt(Prompt::Symbols, _)));
+            if e.state == ElementState::Released {
+                *slot = false;
+            } else if e.repeat && (*slot || in_picker) {
+                // A prior physical hold may already be repeating when the picker opens.
+                *slot = true;
+                return;
+            } else if !e.repeat {
+                *slot = in_picker;
+            }
+        }
         if e.state != ElementState::Pressed
             || self.hex_key(&e, el)
             || self.form_key(&e, el)

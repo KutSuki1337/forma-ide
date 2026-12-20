@@ -84,9 +84,15 @@ pub struct Symbol {
     pub column: u32,
     folded: String,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub struct SyntaxLocation {
+    pub line: u32,
+    pub column: u32,
+    range: Range<u64>,
+}
 struct Catalog {
     rows: Vec<Symbol>,
-    diagnostic: Option<(u32, u32)>,
+    diagnostic: Option<SyntaxLocation>,
 }
 fn display(s: &str) -> String {
     s.chars()
@@ -225,7 +231,11 @@ fn parse(lang: Language, text: &str, bytes: &[u8]) -> Option<Catalog> {
     let diagnostic = wire
         .diagnostics
         .first()
-        .map(|d| (d.range.start.line, d.range.start.column));
+        .map(|d| SyntaxLocation {
+            line: d.range.start.line,
+            column: d.range.start.column,
+            range: d.range.start.byte..d.range.end.byte,
+        });
     Some(Catalog { rows, diagnostic })
 }
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -282,7 +292,7 @@ pub struct Picker {
     pub matches: Vec<usize>,
     pub selected: usize,
     last_query: Option<String>,
-    pub diagnostic: Option<(u32, u32)>,
+    pub diagnostic: Option<SyntaxLocation>,
 }
 impl Picker {
     pub fn new(notify: impl Fn(Reply) + Send + Sync + 'static) -> Self {
@@ -385,6 +395,7 @@ impl Picker {
             self.key = None;
             self.rows.clear();
             self.matches.clear();
+            self.diagnostic = None;
             self.phase = Phase::Stale;
         }
     }
@@ -441,6 +452,15 @@ impl Picker {
             return None;
         }
         self.row(i).map(|s| s.name_range.clone())
+    }
+
+    pub fn diagnostic_jump(&self, tab: TabId, m: &Model) -> Option<Range<u64>> {
+        if self.phase != Phase::Ready || self.key != Key::get(tab, m) || !self.rows.is_empty() {
+            return None;
+        }
+        self.diagnostic
+            .as_ref()
+            .map(|location| location.range.clone())
     }
 }
 impl Drop for Picker {
@@ -563,7 +583,14 @@ mod tests {
         assert!(read(Language::Python, s, &v).unwrap().diagnostic.is_none());
         v["diagnostics"] = json!([{"code":"PY-SYNTAX","severity":"error","message":"fixture","range":span(s,8,8)}]);
         let c = read(Language::Python, s, &v).unwrap();
-        assert_eq!(c.diagnostic, Some((1, 9)));
+        assert_eq!(
+            c.diagnostic,
+            Some(SyntaxLocation {
+                line: 1,
+                column: 9,
+                range: 8..8,
+            })
+        );
         assert!(c.rows.is_empty());
         v["symbols"] = json!([decl(s, "bad", "bad", "bad")]);
         assert!(read(Language::Python, s, &v).is_none());
@@ -614,6 +641,103 @@ mod tests {
         picker.close();
         picker.accept(reply(5), 2, &m);
         assert!(picker.rows.is_empty());
+    }
+
+    #[test]
+    fn diagnostic_jump_uses_validated_utf8_and_rejects_stale_results() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, language, code, text, target, column) in [
+            ("fixture.py", Language::Python, "PY-SYNTAX",
+             "print(\"😀e\u{301}Ж中\", , 1)", ",", 16),
+            ("fixture.rs", Language::Rust, "RS-SYNTAX",
+             "fn main() { let _ = \"😀e\u{301}Ж中\"; let x = ; }", ";", 38),
+        ] {
+            let at = if language == Language::Python {
+                text.find(", ,").unwrap() + 2
+            } else {
+                text.rfind(target).unwrap()
+            };
+            assert_eq!(at, if language == Language::Python { 22 } else { 44 });
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let mut model = Model::new();
+            model.doc = Document::open(&path).unwrap();
+            let key = Key::get(2, &model).unwrap();
+            let mut picker = Picker::new(|_| {});
+            let mut wire = frame(language.arg(), vec![]);
+            wire["diagnostics"] = json!([{
+                "code":code, "severity":"error", "message":"fixture",
+                "range":span(text,at,at+1)
+            }]);
+            let rows = read(language, text, &wire).unwrap();
+            assert_eq!(rows.diagnostic.as_ref().unwrap().column, column);
+            picker.phase = Phase::Reading;
+            picker.key = Some(key);
+            picker.epoch = 5;
+            picker.accept(
+                Reply { key, epoch: 5, rows: Some(rows) },
+                2,
+                &model,
+            );
+            assert_eq!(
+                picker.diagnostic_jump(2, &model),
+                Some(at as u64..at as u64 + 1),
+            );
+            assert!(picker.jump(0, 2, &model).is_none());
+            assert!(picker.diagnostic_jump(3, &model).is_none());
+            model.select_to(1, false);
+            model.select_to(0, true);
+            model.insert("X");
+            assert_eq!(model.doc.len_bytes(), text.len() as u64);
+            picker.validate_current(2, &model);
+            picker.accept(
+                Reply { key, epoch: 5, rows: read(language, text, &wire) },
+                2,
+                &model,
+            );
+            assert!(picker.diagnostic.is_none() && picker.diagnostic_jump(2, &model).is_none());
+        }
+    }
+
+    #[test]
+    fn diagnostic_jump_preserves_zero_width_and_wide_normalized_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, text) in ["α😀\n中", "α😀\n中\n"].into_iter().enumerate() {
+            let path = dir.path().join(format!("case-{i}.py"));
+            let physical = text.replace('\n', "\r\n");
+            let mut raw = vec![0xfe, 0xff];
+            for unit in physical.encode_utf16() {
+                raw.extend_from_slice(&unit.to_be_bytes());
+            }
+            std::fs::write(&path, raw).unwrap();
+            let mut model = Model::new();
+            model.doc = Document::open(&path).unwrap();
+            let key = Key::get(2, &model).unwrap();
+            for expected in [text.len()..text.len(), "α".len()..text.len()] {
+                let mut wire = frame("python", vec![]);
+                wire["diagnostics"] = json!([{
+                    "code":"PY-SYNTAX", "severity":"error", "message":"fixture",
+                    "range":span(text,expected.start,expected.end)
+                }]);
+                let mut picker = Picker::new(|_| {});
+                picker.phase = Phase::Reading;
+                picker.key = Some(key);
+                picker.epoch = 12;
+                let reply = |epoch| Reply {
+                    key, epoch, rows: read(Language::Python, text, &wire),
+                };
+                picker.accept(reply(11), 2, &model);
+                assert!(picker.diagnostic_jump(2, &model).is_none());
+                picker.accept(reply(12), 2, &model);
+                assert_eq!(
+                    picker.diagnostic_jump(2, &model),
+                    Some(expected.start as u64..expected.end as u64),
+                );
+                picker.validate_current(3, &model);
+                picker.accept(reply(12), 2, &model);
+                assert!(picker.diagnostic_jump(2, &model).is_none());
+            }
+        }
     }
 
     #[test]

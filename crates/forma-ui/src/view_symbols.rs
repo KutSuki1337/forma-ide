@@ -152,10 +152,12 @@ pub(super) fn show(
             .to_owned(),
         ),
         Phase::Ready if picker.matches.is_empty() => {
-            Some(if let Some((line, col)) = picker.diagnostic {
+            Some(if let Some(location) = &picker.diagnostic {
                 format!(
-                    "{} {line}:{col}",
-                    l.t("Syntax error at", "Синтаксическая ошибка:", "语法错误：")
+                    "{} {}:{}",
+                    l.t("Syntax error at", "Синтаксическая ошибка:", "语法错误："),
+                    location.line,
+                    location.column,
                 )
             } else if picker.total() == 0 {
                 l.t(
@@ -286,11 +288,19 @@ pub(super) fn show(
             if w > 380. { footer.w - 90. } else { footer.w },
             footer.h,
         ),
-        l.t(
-            "↑ ↓  Select     Enter  Jump     Esc  Close",
-            "↑ ↓  Выбор    Enter  Перейти    Esc  Закрыть",
-            "↑ ↓ 选择     Enter 跳转     Esc 关闭",
-        ),
+        if picker.phase == Phase::Ready && picker.diagnostic.is_some() {
+            l.t(
+                "Enter  Go to syntax error     Esc  Close",
+                "Enter  К ошибке    Esc  Закрыть",
+                "Enter 跳到语法错误     Esc 关闭",
+            )
+        } else {
+            l.t(
+                "↑ ↓  Select     Enter  Jump     Esc  Close",
+                "↑ ↓  Выбор    Enter  Перейти    Esc  Закрыть",
+                "↑ ↓ 选择     Enter 跳转     Esc 关闭",
+            )
+        },
         MUTED,
     );
     f.scene.full_clip();
