@@ -51,13 +51,22 @@ def child(mode, directory):
         command += ["--out", str(directory / "native")]
     if mode == "hex":
         command += ["--fixture-parent", str(directory)]
-    return subprocess.run(command, timeout=240, check=False).returncode
+    status = subprocess.run(command, timeout=240, check=False).returncode
+    if status != 0 or mode != "cpu":
+        return status
+    stage(directory, "DIAGNOSTIC_JUMP")
+    binary = driver.resolve().parents[1] / "target" / "release" / "forma-ide"
+    diagnostic = driver.with_name("native_diagnostic_jump.py")
+    return subprocess.run([sys.executable, str(diagnostic), "--binary", str(binary)],
+                          timeout=75, check=False).returncode
 
 
 def failure(directory):
     status = (directory / "phase").read_text(encoding="ascii") if (
         directory / "phase"
     ).is_file() else "DISPLAY_START"
+    if status == "DIAGNOSTIC_JUMP":
+        return status
     if status in {"DISPLAY_START", "X11_CONNECTION", "XKB_RUNTIME"}:
         if status == "DISPLAY_START":
             log = (directory / "display.log")
@@ -143,7 +152,7 @@ def run(mode):
         try:
             with (directory / "check.log").open("xb") as log:
                 code = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
-                                      timeout=280, check=False).returncode
+                                      timeout=330, check=False).returncode
         except subprocess.TimeoutExpired:
             return "QA_TIMEOUT"
         except OSError:
@@ -167,5 +176,7 @@ if __name__ == "__main__":
         problem = run(args.scenario)
     except Exception:
         problem = "QA_INFRASTRUCTURE"
+    if args.scenario == "cpu" and not problem:
+        print("FORMA_QA diagnostic-jump: PASS (Rust/Python, UTF-8/UTF-16BE)", flush=True)
     print(f"FORMA_QA {args.scenario}: {'FAIL ' + problem if problem else 'PASS'}", flush=True)
     raise SystemExit(1 if problem else 0)
