@@ -291,7 +291,8 @@ jobs:
             HOME="$work/home" TMPDIR="$work" /bin/bash "$work/check.sh" \
             "$work" "$host_net" "$app_pin" "$worker_pin" >"$work/test.log" 2>&1; then
             test -f "$work/setup.ready" || blocked
-            echo "FORMA_QA analyzer-recovery: FAIL NATIVE"
+            phase="$(grep -Ex 'FORMA_LOSS_PHASE (INPUT_PREFLIGHT|GENUINE_ANALYZER|OPEN_WINDOW|HEALTHY_JUMP|INJECT_FAILURE|WAIT_REAP|OBSERVE_UNAVAILABLE|CHECK_FAILED_JUMP|SECOND_TAB|RECOVERY_JUMP)' "$work/test.log" | tail -n 1 || true)"
+            echo "FORMA_QA analyzer-recovery: FAIL NATIVE ${phase#FORMA_LOSS_PHASE }"
             exit 1
           fi
           if test "$(cat "$work/suite.result")" = pass; then

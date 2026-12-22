@@ -217,6 +217,7 @@ def suite(root, source_app, source_worker, fixture, qa, mode, capture):
     path = work / "analyzer-loss.py"
     exact = on_disk(CLEAN.decode(), "utf16be")
     path.write_bytes(exact)
+    print("FORMA_LOSS_PHASE GENUINE_ANALYZER", flush=True)
     ends = {raw: real_worker(genuine, "python", raw, punctuation(raw), "PY-SYNTAX")
             for raw in (CLEAN, DIRTY)}
     d = Desktop(app, work, work, "cpu", 1.0, {"passed": [], "renderers": []}, (1180, 740))
@@ -282,7 +283,9 @@ def suite(root, source_app, source_worker, fixture, qa, mode, capture):
         d.record("second tab edit, Undo/Redo, explicit Save and actual close/reopen preserve physical bytes")
 
     try:
+        print("FORMA_LOSS_PHASE OPEN_WINDOW", flush=True)
         window = d.start(path, "analyzer-loss")
+        print("FORMA_LOSS_PHASE HEALTHY_JUMP", flush=True)
         jump_and_splice(CLEAN, "FORMA_JUMP_BEFORE_LOSS")
         d.expect_title(window, path)
         d.record("genuine analyzer jump before loss")
@@ -291,22 +294,28 @@ def suite(root, source_app, source_worker, fixture, qa, mode, capture):
         d.expect_title(window, path, dirty=True)
         copy_is(DIRTY, all_text=True)
 
+        print("FORMA_LOSS_PHASE INJECT_FAILURE", flush=True)
         install_worker(install, fixture)
         d.keys("ctrl+Home", "shift+End")
         overlay()
+        print("FORMA_LOSS_PHASE WAIT_REAP", flush=True)
         observe_failure(install, wait_until)
         time.sleep(4.5)
+        print("FORMA_LOSS_PHASE OBSERVE_UNAVAILABLE", flush=True)
         inspect_unavailable(d, window, mode, capture, invoke, wait_until)
+        print("FORMA_LOSS_PHASE CHECK_FAILED_JUMP", flush=True)
         d.keys("Return", "Escape")
         copy_is(DIRTY.split(b"\n", 1)[0])
         copy_is(DIRTY, all_text=True)
         d.expect_title(window, path, dirty=True)
         require(path.read_bytes() == exact, "analyzer failure wrote original bytes")
         d.record("failed analyzer accepted dirty snapshot, was reaped and did not move or edit editor")
+        print("FORMA_LOSS_PHASE SECOND_TAB", flush=True)
         exercise_second_tab(window)
 
         install_worker(install, genuine)
         require(digest(install / "forma-lang") == digest(genuine), "restored sibling differs")
+        print("FORMA_LOSS_PHASE RECOVERY_JUMP", flush=True)
         jump_and_splice(DIRTY, "FORMA_JUMP_AFTER_LOSS")
         d.expect_title(window, path, dirty=True)
         d.record("reopening picker after restoring real sibling jumps to the still-dirty byte offset")
@@ -342,6 +351,7 @@ def main():
         pinned(qa / name, sha)
     app = pinned(a.binary, a.app_sha256)
     worker = pinned(a.binary.with_name("forma-lang"), a.worker_sha256)
+    print("FORMA_LOSS_PHASE INPUT_PREFLIGHT", flush=True)
     local_display()
     if a.unavailable != "unchecked":
         require(shutil.which("magick") or shutil.which("import"), "ImageMagick capture tool required")
