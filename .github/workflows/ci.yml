@@ -244,6 +244,62 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
         run: python3 qa/ci_x11.py cpu
 
+      - name: Native Linux analyzer failure and recovery
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d /tmp/forma-recovery-ci.XXXXXXXX)"
+          trap 'rm -rf -- "$work"' EXIT
+          blocked() { echo "FORMA_QA analyzer-recovery: BLOCKED SETUP"; exit 1; }
+          if ! sudo -n apt-get install -y --no-install-recommends \
+            x11-xserver-utils tesseract-ocr tesseract-ocr-eng >"$work/setup.log" 2>&1; then
+            blocked
+          fi
+          install -m 0700 target/release/forma-ide target/release/forma-lang "$work/"
+          install -m 0600 qa/loopback_xvfb.py qa/native_x11.py qa/native_diagnostic_jump.py \
+            qa/native_diagnostic_loss.py qa/diagnostic_failure_fixture.py "$work/"
+          mkdir "$work/home"
+          app_pin="$(sha256sum target/release/forma-ide | cut -d ' ' -f1)"
+          worker_pin="$(sha256sum target/release/forma-lang | cut -d ' ' -f1)"
+          host_net="$(readlink /proc/self/ns/net)"
+          cat >"$work/check.sh" <<'RECOVERY_QA'
+          set -euo pipefail
+          unit="$1"
+          test "$(id -u)" -ne 0
+          test "$(readlink /proc/self/ns/net)" != "$2"
+          test "$(awk -F: 'NF==2 {gsub(/[[:space:]]/, "", $1);print $1}' /proc/net/dev)" = lo
+          command -v Xvfb xauth xrandr xdotool xclip tesseract >/dev/null
+          tesseract --list-langs | grep -Fx eng >/dev/null
+          cd "$unit"
+          if command -v magick >/dev/null; then capture=(magick import); else capture=(import); fi
+          python3 -B loopback_xvfb.py --screen 1600x1000x24 -- \
+            "${capture[@]}" -window root -crop 16x16+0+0 png:preflight.png
+          test -s preflight.png
+          printf 'ready\n' > setup.ready
+          python3 -B loopback_xvfb.py --screen 1600x1000x24 -- \
+            python3 -B native_diagnostic_loss.py --fixture "$unit/diagnostic_failure_fixture.py" \
+            --qa "$unit" --binary "$unit/forma-ide" --app-sha256 "$3" --worker-sha256 "$4"
+          printf 'pass\n' > suite.result
+          RECOVERY_QA
+          if ! sudo -n systemd-run --wait --pipe --collect --quiet \
+            --property=PrivateNetwork=yes --property=ProtectHome=yes \
+            --property=NoNewPrivileges=yes --property=RuntimeMaxSec=200 \
+            --uid="$(id -u)" /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C.UTF-8 \
+            HOME="$work/home" TMPDIR="$work" /bin/bash "$work/check.sh" \
+            "$work" "$host_net" "$app_pin" "$worker_pin" >"$work/test.log" 2>&1; then
+            test -f "$work/setup.ready" || blocked
+            echo "FORMA_QA analyzer-recovery: FAIL NATIVE"
+            exit 1
+          fi
+          if test "$(cat "$work/suite.result")" = pass; then
+            echo "FORMA_QA analyzer-recovery: PASS"
+          else
+            blocked
+          fi
+
       - name: Linux X11 collapsed-code search (visible glyphs and selection)
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.x11_tools.outcome == 'success' }}
         run: python3 qa/ci_x11.py fold-find
