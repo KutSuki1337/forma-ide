@@ -224,8 +224,9 @@ def suite(root, source_app, source_worker, fixture, qa, mode, capture):
     d.env["HOME"] = str(work)
     d.env["FORMA_LANG"] = "en"
 
-    def copy_is(expected, *, all_text=False):
-        d.set_clipboard("unrelated clipboard sentinel")
+    def copy_is(expected, *, all_text=False, reseed=True):
+        if reseed:
+            d.set_clipboard("unrelated clipboard sentinel")
         if all_text:
             d.keys("ctrl+a")
         d.keys("ctrl+c")
@@ -236,18 +237,26 @@ def suite(root, source_app, source_worker, fixture, qa, mode, capture):
     def overlay():
         d.keys("ctrl+shift+o")
 
-    def jump_and_splice(raw, marker):
+    def jump_and_splice(window, raw, marker, *, first):
         d.keys("ctrl+Home")
         overlay()
         time.sleep(4.5)
         d.keys("Return")
+        phase = "HEALTHY" if first else "RECOVERY"
+        print(f"FORMA_LOSS_PHASE {phase}_PASTE", flush=True)
         d.set_clipboard(marker)
         d.keys("ctrl+v")
+        if first:
+            d.expect_title(window, path, dirty=True)
         at = punctuation(raw)
-        copy_is(raw[:at] + marker.encode() + raw[ends[raw]:], all_text=True)
+        print(f"FORMA_LOSS_PHASE {phase}_BYTES", flush=True)
+        # Keep the paste owner alive until Forma processes Ctrl+V. The marker
+        # and the full expected buffer differ, so stale clipboard cannot pass.
+        copy_is(raw[:at] + marker.encode() + raw[ends[raw]:], all_text=True, reseed=False)
         require(path.read_bytes() == exact, "navigation unexpectedly wrote the file")
+        print(f"FORMA_LOSS_PHASE {phase}_UNDO", flush=True)
         d.keys("ctrl+z")
-        copy_is(raw, all_text=True)
+        copy_is(raw, all_text=True, reseed=False)
 
     def exercise_second_tab(window):
         second = work / "separate-editor.txt"
@@ -286,7 +295,7 @@ def suite(root, source_app, source_worker, fixture, qa, mode, capture):
         print("FORMA_LOSS_PHASE OPEN_WINDOW", flush=True)
         window = d.start(path, "analyzer-loss")
         print("FORMA_LOSS_PHASE HEALTHY_JUMP", flush=True)
-        jump_and_splice(CLEAN, "FORMA_JUMP_BEFORE_LOSS")
+        jump_and_splice(window, CLEAN, "FORMA_JUMP_BEFORE_LOSS", first=True)
         d.expect_title(window, path)
         d.record("genuine analyzer jump before loss")
         d.set_clipboard(DIRTY.decode())
@@ -316,7 +325,7 @@ def suite(root, source_app, source_worker, fixture, qa, mode, capture):
         install_worker(install, genuine)
         require(digest(install / "forma-lang") == digest(genuine), "restored sibling differs")
         print("FORMA_LOSS_PHASE RECOVERY_JUMP", flush=True)
-        jump_and_splice(DIRTY, "FORMA_JUMP_AFTER_LOSS")
+        jump_and_splice(window, DIRTY, "FORMA_JUMP_AFTER_LOSS", first=False)
         d.expect_title(window, path, dirty=True)
         d.record("reopening picker after restoring real sibling jumps to the still-dirty byte offset")
         d.keys("ctrl+z")
